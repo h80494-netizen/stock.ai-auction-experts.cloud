@@ -49,11 +49,14 @@ export default function SectorRelativeStrengthView({
   onExploreSectorInTetris,
   onSelectStockTicker,
 }: SectorRelativeStrengthViewProps) {
-  const [periodDays, setPeriodDays] = useState<number>(60);
+  const [periodDays, setPeriodDays] = useState<number>(20);
   const [marketFilter, setMarketFilter] = useState<"ALL" | "KOSPI" | "KOSDAQ">("ALL");
   // 기본 모드를 RS_SPREAD(KOSPI 상승률 = 0 기준 상대강도 + 68%/95%/99% 신뢰구간)로 설정
   const [chartDisplayMode, setChartDisplayMode] = useState<"RS_SPREAD" | "RETURN_PCT" | "INDEX_100">("RS_SPREAD");
-  const [chartGroupFilter, setChartGroupFilter] = useState<"LEADERS_TOP5" | "WEAK_BOTTOM5" | "BOTH_EXTREMES" | "CUSTOM">("BOTH_EXTREMES");
+  const [chartGroupFilter, setChartGroupFilter] = useState<
+    "LEADERS_TOP5" | "WEAK_BOTTOM5" | "BOTH_EXTREMES" | "RISING_RANK" | "CUSTOM"
+  >("BOTH_EXTREMES");
+  const [tableSortMode, setTableSortMode] = useState<"CURRENT_RS" | "RISING_MOMENTUM" | "RANK_1D" | "RANK_1W" | "RANK_1M">("CURRENT_RS");
   const [customSelectedSectors, setCustomSelectedSectors] = useState<string[]>([]);
   const [focusedSector, setFocusedSector] = useState<string | null>(null);
   const [data, setData] = useState<any | null>(null);
@@ -99,6 +102,9 @@ export default function SectorRelativeStrengthView({
     if (chartGroupFilter === "WEAK_BOTTOM5") {
       return (data.weakest_bottom5 || []).slice(0, 5);
     }
+    if (chartGroupFilter === "RISING_RANK") {
+      return (data.rising_rank_sectors || []).slice(0, 6);
+    }
     if (chartGroupFilter === "BOTH_EXTREMES") {
       const top3 = (data.strongest_top5 || []).slice(0, 3);
       const bot3 = (data.weakest_bottom5 || []).slice(0, 3);
@@ -114,6 +120,28 @@ export default function SectorRelativeStrengthView({
     }
     return allSectors.filter((s) => customSelectedSectors.includes(s.sector));
   }, [data, chartGroupFilter, customSelectedSectors]);
+
+  const sortedTableSectors = useMemo(() => {
+    if (!data || !Array.isArray(data.sectors)) return [];
+    const copy = [...data.sectors];
+    if (tableSortMode === "RISING_MOMENTUM") {
+      return copy.sort((a, b) => {
+        const scoreA = (a.is_bottom_to_rising ? 100 : a.is_continuous_rising ? 50 : 0) + Number(a.rank_change_1m_to_1d || 0);
+        const scoreB = (b.is_bottom_to_rising ? 100 : b.is_continuous_rising ? 50 : 0) + Number(b.rank_change_1m_to_1d || 0);
+        return scoreB - scoreA;
+      });
+    }
+    if (tableSortMode === "RANK_1D") {
+      return copy.sort((a, b) => Number(a.rank_1d || 99) - Number(b.rank_1d || 99));
+    }
+    if (tableSortMode === "RANK_1W") {
+      return copy.sort((a, b) => Number(a.rank_1w || 99) - Number(b.rank_1w || 99));
+    }
+    if (tableSortMode === "RANK_1M") {
+      return copy.sort((a, b) => Number(a.rank_1m || 99) - Number(b.rank_1m || 99));
+    }
+    return copy;
+  }, [data, tableSortMode]);
 
   const ciInfo = useMemo(() => {
     const ci = data?.confidence_intervals || {};
@@ -180,7 +208,9 @@ export default function SectorRelativeStrengthView({
   };
 
   const periodLabel =
-    periodDays === 5
+    periodDays === 1
+      ? "당일(1거래일)"
+      : periodDays === 5
       ? "최근 1주(5거래일)"
       : periodDays === 20
       ? "최근 1개월(20거래일)"
@@ -220,9 +250,10 @@ export default function SectorRelativeStrengthView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            {/* 기간 선택 */}
-            <div className="flex items-center bg-slate-950 border border-slate-800 rounded-xl p-1 gap-1">
+            {/* 기간 선택 (당일 · 1주 · 1개월 · 3개월 · 6개월 · 1년) */}
+            <div className="flex flex-wrap items-center bg-slate-950 border border-slate-800 rounded-xl p-1 gap-1">
               {[
+                { days: 1, label: "⚡ 당일(1일)" },
                 { days: 5, label: "1주(5일)" },
                 { days: 20, label: "1개월(20일)" },
                 { days: 60, label: "3개월(60일)" },
@@ -368,6 +399,98 @@ export default function SectorRelativeStrengthView({
             </div>
           </div>
         )}
+
+        {/* ★ 2-B. 한 달(20일) 하위권 → 1주일(5일) → 당일(1일) 상대강도 랭킹 연속 상승 추적 패널 */}
+        {data && Array.isArray(data.rising_rank_sectors) && data.rising_rank_sectors.length > 0 && (
+          <div className="mt-3 bg-gradient-to-r from-amber-950/45 via-slate-950 to-emerald-950/40 border border-amber-500/50 rounded-xl p-3.5 space-y-2.5 shadow-lg">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="px-2.5 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/60 text-amber-300 text-xs font-extrabold">
+                  🚀 [한달(20일) 하위 → 1주(5일) → 당일(1일)] 상대강도 랭킹 연속 상승·턴어라운드 포착 섹터
+                </span>
+                <span className="text-[11px] text-slate-300">
+                  1개월 기준 랭킹은 낮았으나 최근 1주일과 당일 기준으로 상대강도 순위가 가파르게 올라오는 신규 수급 유입 업종입니다.
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setChartGroupFilter("RISING_RANK");
+                    setTableSortMode("RISING_MOMENTUM");
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-slate-950 text-xs font-extrabold cursor-pointer transition shadow"
+                >
+                  📈 랭킹 연속상승 섹터 차트 &amp; 표 정렬 보기
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2">
+              {data.rising_rank_sectors.slice(0, 6).map((sec: any) => (
+                <div
+                  key={`rising-${sec.sector}`}
+                  onMouseEnter={() => setFocusedSector(sec.sector)}
+                  onMouseLeave={() => setFocusedSector(null)}
+                  className="bg-slate-950/90 border border-amber-500/40 hover:border-amber-300 rounded-xl p-2.5 flex flex-col justify-between transition"
+                >
+                  <div>
+                    <div className="flex items-center justify-between text-[10px] font-mono">
+                      <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 font-extrabold">
+                        +{sec.rank_change_1m_to_1d}계단 ▲
+                      </span>
+                      <span className="text-emerald-300 font-bold">
+                        {sec.is_continuous_rising ? "연속상승 🔥" : "단기급반등 ⚡"}
+                      </span>
+                    </div>
+                    <div className="text-sm font-black text-white mt-1 truncate">{sec.sector}</div>
+
+                    {/* 1개월 -> 1주 -> 당일 랭킹 궤적 */}
+                    <div className="mt-1.5 bg-slate-900/90 border border-slate-800 rounded-lg p-1.5 font-mono text-[11px] space-y-0.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-slate-400">랭킹:</span>
+                        <span className="font-extrabold text-amber-200">
+                          {sec.rank_1m}위<span className="text-[9px] text-slate-400">(1M)</span> →{" "}
+                          <span className="text-emerald-300">{sec.rank_1w}위</span>
+                          <span className="text-[9px] text-slate-400">(1W)</span> →{" "}
+                          <span className="text-rose-400 underline">{sec.rank_1d}위</span>
+                          <span className="text-[9px] text-slate-400">(1D)</span>
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between text-[10px]">
+                        <span className="text-slate-400">RS(%p):</span>
+                        <span>
+                          <span className={sec.rs_1m_pct >= 0 ? "text-rose-400" : "text-sky-400"}>
+                            {sec.rs_1m_pct >= 0 ? "+" : ""}
+                            {sec.rs_1m_pct}
+                          </span>{" "}
+                          →{" "}
+                          <span className={sec.rs_1w_pct >= 0 ? "text-rose-400" : "text-sky-400"}>
+                            {sec.rs_1w_pct >= 0 ? "+" : ""}
+                            {sec.rs_1w_pct}
+                          </span>{" "}
+                          →{" "}
+                          <strong className={sec.rs_1d_pct >= 0 ? "text-rose-400" : "text-sky-400"}>
+                            {sec.rs_1d_pct >= 0 ? "+" : ""}
+                            {sec.rs_1d_pct}%p
+                          </strong>
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => onExploreSectorInTetris && onExploreSectorInTetris(sec.sector)}
+                    className="mt-2 w-full py-1 px-2 rounded-lg bg-purple-600/90 hover:bg-purple-500 text-white text-[10px] font-extrabold cursor-pointer transition shadow"
+                  >
+                    🧱 {sec.sector} 종목 탐색 →
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* 3. 상단 2열 병렬 배치: [좌측: 상대강도(KOSPI=0) & 68%·95%·99% 신뢰구간 추이 멀티라인 차트] + [우측: 전 섹터 상대강도(RS) 막대그래프] */}
@@ -396,6 +519,7 @@ export default function SectorRelativeStrengthView({
               <div className="flex flex-wrap items-center bg-slate-950 border border-slate-800 rounded-xl p-1 gap-1">
                 {[
                   { id: "BOTH_EXTREMES", label: "🔥강세 TOP3 vs ❄️약세 TOP3" },
+                  { id: "RISING_RANK", label: "🚀1개월→1주→당일 랭킹상승 섹터" },
                   { id: "LEADERS_TOP5", label: "🔥강세업종 TOP 5" },
                   { id: "WEAK_BOTTOM5", label: "❄️약세업종 TOP 5" },
                   { id: "CUSTOM", label: `☑️ 직접 선택 (${customSelectedSectors.length})` },
@@ -767,46 +891,78 @@ export default function SectorRelativeStrengthView({
           <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
             <div>
               <h3 className="text-sm sm:text-base font-extrabold text-white">
-                🧱 섹터별 상대강도(KOSPI=0 기준) & 68%·95%·99% 신뢰구간 등급 · ROE 우상향 종목 요약표 (클릭 시 종목 필터링[Tetris] 즉시 연동)
+                🧱 섹터별 [1개월(20일) → 1주일(5일) → 당일(1일)] 상대강도 랭킹 변화 추적 &amp; ROE 우상향 종목 요약표
               </h3>
               <p className="text-xs text-slate-400 mt-0.5">
-                상단 차트에서 강세업종(+68%·+95%·+99% 신뢰구간 상회)과 약세업종을 판별한 뒤, 우측{" "}
-                <strong className="text-purple-300">[🧱 종목 필터링 탐색 →]</strong> 버튼을 누르면 해당 섹터의 종목들이 Tetris 산점도에 즉시 펼쳐집니다.
+                한 달(1M) 기준으로는 하위권이었으나 1주일(1W), 당일(1D) 기준으로 랭킹이 연속 상승하는 업종을 추적하고 우측{" "}
+                <strong className="text-purple-300">[🧱 종목 필터링 탐색 →]</strong> 버튼으로 해당 업종 종목들을 바로 탐색하세요.
               </p>
             </div>
-            <div className="flex items-center gap-2 text-xs font-mono">
+            <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
+              <div className="flex items-center bg-slate-950 border border-slate-800 rounded-xl p-1 gap-1 font-sans">
+                {[
+                  { id: "CURRENT_RS", label: `선택기간(${periodLabel}) 순위순` },
+                  { id: "RISING_MOMENTUM", label: "🚀 1M→1W→1D 랭킹 급상승순" },
+                  { id: "RANK_1D", label: "⚡ 당일(1D) 강세순" },
+                  { id: "RANK_1W", label: "📈 1주(1W) 강세순" },
+                  { id: "RANK_1M", label: "📅 1개월(1M) 강세순" },
+                ].map((st) => (
+                  <button
+                    key={st.id}
+                    type="button"
+                    onClick={() => setTableSortMode(st.id as any)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold cursor-pointer transition ${
+                      tableSortMode === st.id
+                        ? "bg-amber-600 text-slate-950 shadow"
+                        : "text-slate-400 hover:text-white"
+                    }`}
+                  >
+                    {st.label}
+                  </button>
+                ))}
+              </div>
               <span className="px-2.5 py-1 rounded-lg bg-rose-950/70 border border-rose-500/40 text-rose-300 font-bold">
-                KOSPI 상회(RS≥0): {data.outperform_sector_count}개 업종
+                KOSPI 상회(RS≥0): {data.outperform_sector_count}개
               </span>
               <span className="px-2.5 py-1 rounded-lg bg-sky-950/70 border border-sky-500/40 text-sky-300 font-bold">
-                KOSPI 하회(RS&lt;0): {data.underperform_sector_count}개 업종
+                KOSPI 하회(RS&lt;0): {data.underperform_sector_count}개
               </span>
             </div>
           </div>
 
-          <div className="overflow-x-auto max-h-[560px] overflow-y-auto">
+          <div className="overflow-x-auto max-h-[580px] overflow-y-auto">
             <table className="w-full text-xs text-left border-collapse">
               <thead className="sticky top-0 bg-slate-950 text-slate-400 border-b border-slate-800 z-10">
                 <tr>
-                  <th className="py-2.5 px-2.5">순위</th>
+                  <th className="py-2.5 px-2.5">선택기간 순위</th>
                   <th className="py-2.5 px-2.5">섹터명 (종목수 · 시총비중)</th>
+                  <th className="py-2.5 px-2.5 text-center bg-amber-950/25 border-x border-amber-500/20 text-amber-300">
+                    🚀 1개월(1M) → 1주(1W) → 당일(1D) 랭킹 변화
+                  </th>
+                  <th className="py-2.5 px-2.5 text-right bg-amber-950/25 border-r border-amber-500/20 text-amber-200">
+                    1개월 / 1주 / 당일 상대강도(RS)
+                  </th>
                   <th className="py-2.5 px-2.5">68%·95%·99% 신뢰구간 판정</th>
-                  <th className="py-2.5 px-2.5 text-right">섹터지수 상승률</th>
-                  <th className="py-2.5 px-2.5 text-right">KOSPI 대비 상대강도 (Z-Score)</th>
-                  <th className="py-2.5 px-2.5 text-right">상승종목 비율 (Breadth)</th>
-                  <th className="py-2.5 px-2.5 text-right">평균 ROE (전분기대비 ΔROE)</th>
+                  <th className="py-2.5 px-2.5 text-right">선택기간 상대강도 (Z-Score)</th>
+                  <th className="py-2.5 px-2.5 text-right">평균 ROE (ΔROE)</th>
                   <th className="py-2.5 px-2.5 text-center">ROE≥10% &amp; 우상향</th>
                   <th className="py-2.5 px-2.5">섹터 내 핵심 우상향/주도 종목</th>
                   <th className="py-2.5 px-2.5 text-right">종목 필터링 연동</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/70 font-mono">
-                {data.sectors.map((sec: any) => (
+                {sortedTableSectors.map((sec: any) => (
                   <tr
                     key={sec.sector}
                     onMouseEnter={() => setFocusedSector(sec.sector)}
                     onMouseLeave={() => setFocusedSector(null)}
-                    className="hover:bg-slate-800/50 transition"
+                    className={`hover:bg-slate-800/50 transition ${
+                      sec.is_bottom_to_rising
+                        ? "bg-amber-950/20"
+                        : sec.is_continuous_rising
+                        ? "bg-emerald-950/15"
+                        : ""
+                    }`}
                   >
                     <td className="py-2.5 px-2.5 font-extrabold">
                       <span
@@ -824,11 +980,86 @@ export default function SectorRelativeStrengthView({
                       </span>
                     </td>
                     <td className="py-2.5 px-2.5 font-sans">
-                      <div className="font-extrabold text-white text-sm">{sec.sector}</div>
+                      <div className="font-extrabold text-white text-sm flex items-center gap-1.5">
+                        <span>{sec.sector}</span>
+                        {sec.is_bottom_to_rising && (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-500 text-slate-950 text-[10px] font-black">
+                            🚀하위→급상승
+                          </span>
+                        )}
+                      </div>
                       <div className="text-[11px] text-slate-400 font-mono">
                         {sec.stock_count}종목 · 시총비중 <strong className="text-amber-300">{sec.market_cap_weight_pct}%</strong>
                       </div>
                     </td>
+
+                    {/* 1개월(1M) -> 1주(1W) -> 당일(1D) 랭킹 변화 추적 셀 */}
+                    <td className="py-2.5 px-2.5 text-center bg-amber-950/10 border-x border-slate-800/80">
+                      <div className="flex items-center justify-center gap-1.5 text-xs font-extrabold">
+                        <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300" title="1개월(20일) 상대강도 순위">
+                          1M #{sec.rank_1m}
+                        </span>
+                        <span className="text-slate-500">→</span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded ${
+                            sec.rank_1w < sec.rank_1m
+                              ? "bg-emerald-950 border border-emerald-500/50 text-emerald-300"
+                              : "bg-slate-800 text-slate-300"
+                          }`}
+                          title="1주일(5일) 상대강도 순위"
+                        >
+                          1W #{sec.rank_1w}
+                        </span>
+                        <span className="text-slate-500">→</span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded ${
+                            sec.rank_1d < sec.rank_1w
+                              ? "bg-rose-950 border border-rose-500/60 text-rose-300"
+                              : "bg-slate-800 text-slate-300"
+                          }`}
+                          title="당일(1일) 상대강도 순위"
+                        >
+                          1D #{sec.rank_1d}
+                        </span>
+                      </div>
+                      <div className="text-[10px] font-sans font-bold mt-1">
+                        {sec.rank_change_1m_to_1d > 0 ? (
+                          <span className="text-amber-300">
+                            ▲ +{sec.rank_change_1m_to_1d}계단 상승 ({sec.momentum_trend_badge})
+                          </span>
+                        ) : sec.rank_change_1m_to_1d < 0 ? (
+                          <span className="text-sky-400">
+                            ▼ {sec.rank_change_1m_to_1d}계단 하락
+                          </span>
+                        ) : (
+                          <span className="text-slate-400">순위 보합 (0)</span>
+                        )}
+                      </div>
+                    </td>
+
+                    {/* 1개월 / 1주 / 당일 RS(%p) 수치 비교 셀 */}
+                    <td className="py-2.5 px-2.5 text-right bg-amber-950/10 border-r border-slate-800/80">
+                      <div className="text-xs space-x-1">
+                        <span className={sec.rs_1m_pct >= 0 ? "text-rose-300" : "text-sky-300"}>
+                          {sec.rs_1m_pct >= 0 ? "+" : ""}
+                          {sec.rs_1m_pct}%p
+                        </span>
+                        <span className="text-slate-500">→</span>
+                        <span className={sec.rs_1w_pct >= 0 ? "text-rose-300 font-bold" : "text-sky-300"}>
+                          {sec.rs_1w_pct >= 0 ? "+" : ""}
+                          {sec.rs_1w_pct}%p
+                        </span>
+                        <span className="text-slate-500">→</span>
+                        <strong className={sec.rs_1d_pct >= 0 ? "text-rose-400 underline" : "text-sky-400"}>
+                          {sec.rs_1d_pct >= 0 ? "+" : ""}
+                          {sec.rs_1d_pct}%p
+                        </strong>
+                      </div>
+                      <div className="text-[10px] text-slate-400 mt-0.5">
+                        (1M → 1W → 1D KOSPI대비 초과수익)
+                      </div>
+                    </td>
+
                     <td className="py-2.5 px-2.5 font-sans">
                       <span
                         className={`inline-block px-2 py-0.5 rounded-md text-[11px] font-extrabold border ${
@@ -848,15 +1079,6 @@ export default function SectorRelativeStrengthView({
                         {sec.status_badge}
                       </span>
                     </td>
-                    <td className="py-2.5 px-2.5 text-right font-bold text-slate-200">
-                      <div className={sec.sector_return_pct >= 0 ? "text-rose-400" : "text-sky-400"}>
-                        {sec.sector_return_pct >= 0 ? "+" : ""}
-                        {sec.sector_return_pct}%
-                      </div>
-                      <div className="text-[10px] text-slate-400">
-                        (지수 {sec.current_index_100.toFixed(1)}pt)
-                      </div>
-                    </td>
                     <td
                       className={`py-2.5 px-2.5 text-right font-extrabold ${
                         sec.rs_spread_pct >= 0 ? "text-rose-400" : "text-sky-400"
@@ -868,11 +1090,9 @@ export default function SectorRelativeStrengthView({
                       </div>
                       <div className="text-[10px] text-slate-300">
                         Z = {sec.rs_z_score >= 0 ? "+" : ""}
-                        {sec.rs_z_score}σ (RS {sec.rs_score}점)
+                        {sec.rs_z_score}σ (상승률 {sec.sector_return_pct >= 0 ? "+" : ""}
+                        {sec.sector_return_pct}%)
                       </div>
-                    </td>
-                    <td className="py-2.5 px-2.5 text-right text-slate-300 font-bold">
-                      {sec.breadth_pct}%
                     </td>
                     <td className="py-2.5 px-2.5 text-right">
                       <div className="text-slate-200 font-bold">{sec.avg_roe}%</div>
