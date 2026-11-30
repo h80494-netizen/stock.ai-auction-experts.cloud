@@ -444,6 +444,8 @@ export default function StockDashboard({ stocks = [], globalStocks = [], globalS
 
                   return {
                     ...f,
+                    _singleOp: singleOp,
+                    _singleNp: singleNp,
                     _op: op,
                     _np: np,
                     _eq: eq,
@@ -455,8 +457,28 @@ export default function StockDashboard({ stocks = [], globalStocks = [], globalS
                   };
                 });
 
+                const latestRow = filteredFins[filteredFins.length - 1];
+                const hasOneOffGain =
+                  latestRow &&
+                  latestRow._op > 0 &&
+                  Math.abs(latestRow._np) > Math.abs(latestRow._op) * 5;
+
                 return (
-                  <table className="w-full text-xs text-right whitespace-nowrap">
+                  <div className="space-y-1.5">
+                    {hasOneOffGain && (
+                      <div className="text-[11px] bg-amber-950/70 border border-amber-500/40 text-amber-200 px-2.5 py-1.5 rounded flex items-center justify-between gap-2">
+                        <span>
+                          ⚠️ <strong>일회성 영업외손익(지분·자산처분 등) 주의:</strong> 최신 4Q 합산 영업이익(
+                          {(latestRow._op / 100000000).toFixed(1)}억) 대비 당기순이익(
+                          {(latestRow._np / 100000000).toFixed(1)}억)이 비정상적으로 크므로 영업이익 기준 실질 PER(
+                          {curPrice > 0 && outShares > 0 && latestRow._op > 0
+                            ? (curPrice / (latestRow._op / outShares)).toFixed(2)
+                            : '-'}
+                          배)을 함께 확인하세요.
+                        </span>
+                      </div>
+                    )}
+                    <table className="w-full text-xs text-right whitespace-nowrap">
                     <thead>
                       <tr className="text-gray-500 border-b border-gray-800">
                         <th className="py-2 text-left">항목</th>
@@ -478,7 +500,12 @@ export default function StockDashboard({ stocks = [], globalStocks = [], globalS
                         <td className="py-2 text-left text-gray-400">{isQuarterly ? '순이익(4Q합)' : '순이익'}</td>
                         {filteredFins.map((f: any) => (
                           <td key={f.period} className="px-1">
-                            {f._np !== 0 ? (f._np / 100000000).toFixed(1) : '-'}
+                            <div>{f._np !== 0 ? (f._np / 100000000).toFixed(1) : '-'}</div>
+                            {isQuarterly && f._singleNp !== 0 && (
+                              <div className={`text-[9px] ${f._singleNp < 0 ? 'text-rose-400' : 'text-gray-500'}`} title="해당 분기 단일(3개월) 순이익">
+                                (당분기 {(f._singleNp / 100000000).toFixed(0)}억)
+                              </div>
+                            )}
                           </td>
                         ))}
                       </tr>
@@ -532,6 +559,7 @@ export default function StockDashboard({ stocks = [], globalStocks = [], globalS
                       </tr>
                     </tbody>
                   </table>
+                  </div>
                 );
               })()}
             </div>

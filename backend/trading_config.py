@@ -65,3 +65,4 @@ def calculate_settlement_metrics(total_buy: float, total_sell: float) -> Dict[st
         "net_pnl": net_pnl,
         "return_rate": return_rate,
     }
+

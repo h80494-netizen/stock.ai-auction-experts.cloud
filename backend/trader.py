@@ -19,6 +19,11 @@ class BrokerageAPI:
 
     def get_current_price(self, ticker: str) -> int:
         return self.client.get_current_price(ticker)
+
+    def get_closing_price(self, ticker: str) -> int:
+        if hasattr(self.client, 'get_closing_price'):
+            return self.client.get_closing_price(ticker)
+        return self.client.get_current_price(ticker, use_cache=False)
         
     def get_ask_price_1(self, ticker: str) -> int:
         return self.client.get_ask_price_1(ticker)
@@ -116,12 +121,13 @@ def execute_morning_buy(broker: BrokerageAPI, limit: int = 3, target_amount_per_
     print("--- 매수 주문 완료 ---\n")
     return results
 
-def execute_afternoon_sell(broker: BrokerageAPI):
+def execute_afternoon_sell_order(broker: BrokerageAPI):
     """
-    15시 20분(또는 15시 30분) 매도 로직:
-    당일 매수한 종목을 조회하여 주문 성공/체결 여부와 상관없이 100% 보유 수량을 당일 종가에 전량 매도 정산 처리
+    15시 20분 동시호가 매도 주문 로직:
+    당일 매수 포지션에 대해 15:20 장마감 동시호가 시장가 매도 주문을 전송 (15:30 종가 체결 예정)
+    * 정산은 아직 체결 전이므로 하지 않고 15:31 종가 확정 후 수행
     """
-    print(f"\n--- [3:20 PM] 당일 매수 종목 100% 종가 매도 정산 시작 ---")
+    print(f"\n--- [15:20 PM] 당일 매수 종목 15:20 동시호가 시장가 매도 주문 전송 시작 ---")
     today_str = datetime.datetime.now().strftime("%Y-%m-%d")
     
     conn = sqlite3.connect(DB_FILE)
@@ -132,7 +138,42 @@ def execute_afternoon_sell(broker: BrokerageAPI):
     conn.close()
     
     if not buy_positions:
-        print("당일 매수한 종목이 없습니다.")
+        print("당일 매수한 미청산 종목이 없습니다.")
+        return []
+        
+    ordered = []
+    for pos in buy_positions:
+        ticker = pos["ticker"]
+        name = pos["name"]
+        qty = pos["qty"]
+        
+        print(f"[{name}({ticker})] 보유수량 {qty}주 -> 15:20 동시호가 시장가 매도 주문 전송 (15:30 종가 체결 대기)")
+        try:
+            broker.order_sell(ticker=ticker, qty=qty, price=0)
+            ordered.append(pos)
+        except Exception as e:
+            print(f"[{name}({ticker})] 매도 주문 API 호출 예외: {e}")
+            
+    print(f"--- 15:20 동시호가 매도 주문 {len(ordered)}건 전송 완료 (15:30 종가 체결 대기) ---\n")
+    return ordered
+
+def execute_closing_settlement(broker: BrokerageAPI):
+    """
+    15시 31분 장마감 최종 종가 체결 정산 로직:
+    15시 30분 동시호가 단일가 매매로 체결된 당일 최종 종가를 가져와 거래원장에 확정 기록
+    """
+    print(f"\n--- [15:31 PM] 15:30 장마감 최종 종가 체결 정산 및 거래원장 기록 시작 ---")
+    today_str = datetime.datetime.now().strftime("%Y-%m-%d")
+    
+    conn = sqlite3.connect(DB_FILE)
+    conn.row_factory = sqlite3.Row
+    c = conn.cursor()
+    c.execute("SELECT * FROM trading_ledger WHERE trade_date = ? AND status = 'BUY'", (today_str,))
+    buy_positions = c.fetchall()
+    conn.close()
+    
+    if not buy_positions:
+        print("정산할 당일 매수 종목이 없습니다.")
         return []
         
     results = []
@@ -142,16 +183,12 @@ def execute_afternoon_sell(broker: BrokerageAPI):
         qty = pos["qty"]
         buy_price = pos["buy_price"]
         
-        print(f"[{name}({ticker})] 보유수량 {qty}주 -> 15:25 시장가 매도 주문 시도 (무조건 100% 종가 정산)")
-        try:
-            broker.order_sell(ticker=ticker, qty=qty, price=0)
-        except Exception as e:
-            print(f"[{name}({ticker})] 매도 주문 API 호출 예외 (종가 강제 정산 진행): {e}")
-        
-        # API 반환값과 상관없이 100% 보유수량 당일 종가 매도 확정
-        sell_price = broker.get_current_price(ticker)
+        # 15:30 이후 확정된 당일 최종 종가 조회
+        sell_price = broker.get_closing_price(ticker)
         if sell_price <= 0:
-            sell_price = buy_price  # fallback if current_price read fails
+            sell_price = broker.get_current_price(ticker)
+        if sell_price <= 0:
+            sell_price = buy_price
             
         pnl = (sell_price - buy_price) * qty
         update_sell_trade(today_str, ticker, sell_price, pnl)
@@ -163,9 +200,25 @@ def execute_afternoon_sell(broker: BrokerageAPI):
             "qty": qty,
             "pnl": pnl
         })
+        print(f"[{name}({ticker})] 15:30 최종 종가 {sell_price:,.0f}원 정산 확정 (손익: {pnl:+,.0f}원)")
             
-    print("--- 100% 종가 매도 정산 완료 ---\n")
+    print(f"--- 15:30 종가 체결 정산 {len(results)}건 완료 ---\n")
     return results
+
+def execute_afternoon_sell(broker: BrokerageAPI):
+    """
+    하위 호환성 래퍼:
+    현재 시각이 15:30 이전이면 15:20 동시호가 매도 주문만 전송하고,
+    15:30 이후이면 종가 체결 정산까지 완료합니다.
+    """
+    now = datetime.datetime.now()
+    if now.hour == 15 and now.minute < 30:
+        return execute_afternoon_sell_order(broker)
+    elif now.hour > 15 or (now.hour == 15 and now.minute >= 30):
+        execute_afternoon_sell_order(broker)
+        return execute_closing_settlement(broker)
+    else:
+        return execute_afternoon_sell_order(broker)
 
 if __name__ == "__main__":
     pass

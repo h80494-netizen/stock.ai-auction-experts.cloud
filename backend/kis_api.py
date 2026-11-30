@@ -142,13 +142,14 @@ class KISApiClient:
             "tr_id": tr_id
         }
 
-    def get_current_price(self, ticker: str) -> int:
+    def get_current_price(self, ticker: str, use_cache: bool = True) -> int:
         """현재가 조회 (국내주식)"""
         ticker = to_kis_ticker(ticker)
         cache_key = f"get_current_price_{ticker}"
-        cached = self.api_cache.get(cache_key)
-        if cached is not None:
-            return cached
+        if use_cache:
+            cached = self.api_cache.get(cache_key)
+            if cached is not None:
+                return cached
             
         url = f"{self.base_url}/uapi/domestic-stock/v1/quotations/inquire-price"
         headers = self.get_headers("FHKST01010100")
@@ -166,7 +167,8 @@ class KISApiClient:
                     output = data.get("output", {})
                     price_str = output.get("stck_prpr", "0")
                     price_val = int(price_str)
-                    self.api_cache.set(cache_key, price_val)
+                    if use_cache and price_val > 0:
+                        self.api_cache.set(cache_key, price_val)
                     return price_val
                 else:
                     print(f"현재가 조회 오류 ({ticker}): {data.get('msg1')}")
@@ -177,6 +179,39 @@ class KISApiClient:
         except Exception as e:
             print(f"현재가 API 예외 ({ticker}): {e}")
             return 0
+
+    def get_closing_price(self, ticker: str) -> int:
+        """15:30 장마감 확정 종가 조회 (캐시 우회 및 네이버/yfinance 검증)"""
+        clean_t = to_kis_ticker(ticker)
+        # 1. KIS API 실시간 종가 조회 (캐시 미사용)
+        price = self.get_current_price(clean_t, use_cache=False)
+        if price > 0:
+            return price
+            
+        # 2. 네이버 모바일 증권 fallback (15:30 이후 확정 종가)
+        try:
+            from naver_finance_scraper import naver_scraper
+            detail = naver_scraper.get_current_price_detail(clean_t)
+            if detail and detail.get('price', 0) > 0:
+                return int(detail['price'])
+        except Exception as e:
+            print(f"종가 조회 네이버 fallback 에러 ({clean_t}): {e}")
+            
+        # 3. yfinance fallback
+        try:
+            import yfinance as yf
+            yf_ticker = f"{clean_t}.KS"
+            stock_data = yf.Ticker(yf_ticker)
+            fast_info = getattr(stock_data, 'fast_info', None)
+            if fast_info and getattr(fast_info, 'last_price', None):
+                return int(fast_info.last_price)
+            hist = stock_data.history(period="1d")
+            if not hist.empty and 'Close' in hist:
+                return int(hist['Close'].iloc[-1])
+        except Exception as e:
+            print(f"종가 조회 yfinance fallback 에러 ({clean_t}): {e}")
+            
+        return price
 
     def get_current_price_detail(self, ticker: str) -> dict:
         """현재가, 등락, 등락률 상세 조회 (국내주식)"""

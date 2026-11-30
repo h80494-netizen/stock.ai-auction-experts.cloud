@@ -226,11 +226,10 @@ export default function UserTradingAccountModal({
                 {userName}님의 개별 증권사 계좌 연결 & 독립 트레이딩 설정
               </h2>
               <span
-                className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
-                  accountInfo?.is_connected
-                    ? 'bg-emerald-950/60 border-emerald-500/50 text-emerald-300'
-                    : 'bg-amber-950/60 border-amber-500/50 text-amber-300'
-                }`}
+                className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${accountInfo?.is_connected
+                  ? 'bg-emerald-950/60 border-emerald-500/50 text-emerald-300'
+                  : 'bg-amber-950/60 border-amber-500/50 text-amber-300'
+                  }`}
               >
                 {accountInfo?.is_connected
                   ? `연결됨 (${accountInfo.broker_name} ${accountInfo.account_display})`
@@ -287,22 +286,20 @@ export default function UserTradingAccountModal({
                   <button
                     type="button"
                     onClick={() => setAccountMode('PAPER')}
-                    className={`py-2.5 rounded-xl text-xs font-bold border transition-all cursor-pointer ${
-                      accountMode === 'PAPER'
-                        ? 'bg-cyan-600/30 border-cyan-400 text-cyan-200 shadow-inner'
-                        : 'bg-[#161d2f] border-gray-700 text-gray-400 hover:text-gray-200'
-                    }`}
+                    className={`py-2.5 rounded-xl text-xs font-bold border transition-all cursor-pointer ${accountMode === 'PAPER'
+                      ? 'bg-cyan-600/30 border-cyan-400 text-cyan-200 shadow-inner'
+                      : 'bg-[#161d2f] border-gray-700 text-gray-400 hover:text-gray-200'
+                      }`}
                   >
                     🧪 모의투자 계좌
                   </button>
                   <button
                     type="button"
                     onClick={() => setAccountMode('LIVE')}
-                    className={`py-2.5 rounded-xl text-xs font-bold border transition-all cursor-pointer ${
-                      accountMode === 'LIVE'
-                        ? 'bg-rose-600/30 border-rose-400 text-rose-200 shadow-inner'
-                        : 'bg-[#161d2f] border-gray-700 text-gray-400 hover:text-gray-200'
-                    }`}
+                    className={`py-2.5 rounded-xl text-xs font-bold border transition-all cursor-pointer ${accountMode === 'LIVE'
+                      ? 'bg-rose-600/30 border-rose-400 text-rose-200 shadow-inner'
+                      : 'bg-[#161d2f] border-gray-700 text-gray-400 hover:text-gray-200'
+                      }`}
                   >
                     🔥 실전투자 계좌
                   </button>
@@ -450,11 +447,10 @@ export default function UserTradingAccountModal({
 
             {msg && (
               <div
-                className={`p-3 rounded-xl text-xs font-bold border ${
-                  msg.type === 'success'
-                    ? 'bg-emerald-950/60 border-emerald-500/50 text-emerald-200'
-                    : 'bg-rose-950/60 border-rose-500/50 text-rose-200'
-                }`}
+                className={`p-3 rounded-xl text-xs font-bold border ${msg.type === 'success'
+                  ? 'bg-emerald-950/60 border-emerald-500/50 text-emerald-200'
+                  : 'bg-rose-950/60 border-rose-500/50 text-rose-200'
+                  }`}
               >
                 {msg.text}
               </div>

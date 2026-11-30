@@ -2,7 +2,7 @@ import os
 import time
 import schedule
 from dotenv import load_dotenv
-from trader import BrokerageAPI, execute_morning_buy, execute_afternoon_sell
+from trader import BrokerageAPI, execute_morning_buy, execute_afternoon_sell_order, execute_closing_settlement, execute_afternoon_sell
 from kis_instance import kis_client
 from kis_api import KISApiClient
 
@@ -31,8 +31,8 @@ def morning_job():
     except Exception as e:
         print(f"아침 매수 작업 중 에러 발생: {e}")
 
-def afternoon_job():
-    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] 오후 매도 작업 시작")
+def afternoon_order_job():
+    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] 15:20 PM 장마감 동시호가 매도 주문 전송 시작")
     broker = SingletonBrokerageAPI()
     
     # 영업일 체크 (장이 열리지 않는 날이면 매도할 것도 없음)
@@ -41,21 +41,34 @@ def afternoon_job():
         return
         
     try:
-        execute_afternoon_sell(broker)
+        execute_afternoon_sell_order(broker)
     except Exception as e:
-        print(f"오후 매도 작업 중 에러 발생: {e}")
+        print(f"15:20 매도 주문 작업 중 에러 발생: {e}")
+
+def closing_settlement_job():
+    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] 15:31 PM 장마감 최종 종가 체결 정산 및 장부 기록 시작")
+    broker = SingletonBrokerageAPI()
+    
+    if not broker.client.is_market_open():
+        return
+        
+    try:
+        execute_closing_settlement(broker)
+    except Exception as e:
+        print(f"15:31 종가 체결 정산 작업 중 에러 발생: {e}")
 
 def main():
     print("자동 매매 데몬 스케줄러 시작...")
     
-    # 평일 09:05:01에 매수 (schedule 라이브러리는 요일 지정 및 초 지정 지원)
+    # 평일 09:05:01에 매수, 15:20:00에 동시호가 매도 주문, 15:31:00에 종가 체결 정산
     days = [schedule.every().monday, schedule.every().tuesday, schedule.every().wednesday, schedule.every().thursday, schedule.every().friday]
     
     for day in days:
         day.at("09:05:01").do(morning_job)
-        day.at("15:20:00").do(afternoon_job)
+        day.at("15:20:00").do(afternoon_order_job)
+        day.at("15:31:00").do(closing_settlement_job)
         
-    print("스케줄 등록 완료. 대기 중...")
+    print("스케줄 등록 완료 (09:05 매수 / 15:20 동시호가 매도 접수 / 15:31 종가 체결 정산). 대기 중...")
     
     while True:
         schedule.run_pending()

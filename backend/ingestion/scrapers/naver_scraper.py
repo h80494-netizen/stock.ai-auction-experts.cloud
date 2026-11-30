@@ -185,21 +185,33 @@ def get_naver_fundamentals(code: str):
             import database as _db
             d_rows = _db.get_dart_financials(clean_code) or []
             has_2026_3q = any(str(r.get('year')) == '2026' and str(r.get('quarter')) == '11014' for r in d_rows)
-            if len(d_rows) < 8 or not has_2026_3q:
+            need_dart_refresh = len(d_rows) < 8 or not has_2026_3q
+            if d_rows and not need_dart_refresh:
+                lf = d_rows[-1]
+                r_s = float(lf.get('revenue') or 0)
+                r_t = float(lf.get('revenue_ttm') or 0)
+                if r_t > 0 and (r_s > r_t * 0.85 or r_t > r_s * 6.5):
+                    need_dart_refresh = True
+            if need_dart_refresh:
                 try:
                     from ingestion.scrapers.dart_scraper import dart_scraper
                     data_12q = dart_scraper.get_financials_12quarters(clean_code)
                     if data_12q:
                         for d in data_12q:
                             _db.insert_dart_financials(
-                                clean_code, d['year'], d['quarter'],
-                                d['assets'], d['equity'], d['liabilities'],
-                                d['revenue'], d['operating_profit'], d['net_profit']
+                                clean_code,
+                                d['year'],
+                                d['quarter'],
+                                d['assets'],
+                                d['equity'],
+                                d['liabilities'],
+                                d.get('discrete_revenue', d['revenue']),
+                                d.get('discrete_operating_profit', d['operating_profit']),
+                                d.get('discrete_net_profit', d['net_profit']),
+                                revenue_ttm=d['revenue'],
+                                operating_profit_ttm=d['operating_profit'],
+                                net_profit_ttm=d['net_profit'],
                             )
-                        try:
-                            _db.calculate_and_save_ttm_financials(clean_code)
-                        except Exception:
-                            pass
                         d_rows = _db.get_dart_financials(clean_code) or []
                 except Exception:
                     pass
@@ -287,15 +299,28 @@ def get_naver_fundamentals(code: str):
                 ym = p_obj.get('raw_ym', '')
                 d_row = dart_map_by_ym.get(ym)
 
-                # DART DB 값(특히 2026년 3분기 202609 등 네이버에서 '-'로 비어있는 확정 공시 분기)으로 영업이익/순이익/자본총계 즉시 보강
+                # DART DB 값(특히 2026년 3분기 202609 등 네이버에서 '-'로 비어있는 확정 공시 분기)으로 단일 분기 실적 및 4분기 롤링 합계(TTM)/자본총계 즉시 보강
                 if d_row:
-                    d_div = 4.0 if is_q else 1.0
-                    if not p_obj.get('revenue') and d_row.get('revenue'):
-                        p_obj['revenue'] = float(d_row['revenue']) / d_div
-                    if not p_obj.get('operating_profit') and d_row.get('operating_profit'):
-                        p_obj['operating_profit'] = float(d_row['operating_profit']) / d_div
-                    if not p_obj.get('net_profit') and d_row.get('net_profit'):
-                        p_obj['net_profit'] = float(d_row['net_profit']) / d_div
+                    if is_q:
+                        if not p_obj.get('revenue') and d_row.get('revenue') is not None:
+                            p_obj['revenue'] = float(d_row['revenue'])
+                        if not p_obj.get('operating_profit') and d_row.get('operating_profit') is not None:
+                            p_obj['operating_profit'] = float(d_row['operating_profit'])
+                        if not p_obj.get('net_profit') and d_row.get('net_profit') is not None:
+                            p_obj['net_profit'] = float(d_row['net_profit'])
+                        if d_row.get('revenue_ttm') is not None and float(d_row.get('revenue_ttm') or 0) != 0:
+                            p_obj['dart_revenue_ttm'] = float(d_row['revenue_ttm'])
+                        if d_row.get('operating_profit_ttm') is not None and float(d_row.get('operating_profit_ttm') or 0) != 0:
+                            p_obj['dart_operating_profit_ttm'] = float(d_row['operating_profit_ttm'])
+                        if d_row.get('net_profit_ttm') is not None and float(d_row.get('net_profit_ttm') or 0) != 0:
+                            p_obj['dart_net_profit_ttm'] = float(d_row['net_profit_ttm'])
+                    else:
+                        if not p_obj.get('revenue') and d_row.get('revenue_ttm'):
+                            p_obj['revenue'] = float(d_row['revenue_ttm'])
+                        if not p_obj.get('operating_profit') and d_row.get('operating_profit_ttm'):
+                            p_obj['operating_profit'] = float(d_row['operating_profit_ttm'])
+                        if not p_obj.get('net_profit') and d_row.get('net_profit_ttm'):
+                            p_obj['net_profit'] = float(d_row['net_profit_ttm'])
                     if not p_obj.get('equity') and d_row.get('equity'):
                         p_obj['equity'] = float(d_row['equity'])
                     p_obj['is_estimate'] = False
@@ -350,19 +375,32 @@ def get_naver_fundamentals(code: str):
 
                 # ★ 분기(quarter) 실적의 경우: 직전 4개 분기 롤링 합계(TTM, 예: 3분기는 작년 4Q~금년 3Q 4분기 합산)로
                 # net_profit_ttm, operating_profit_ttm, eps_ttm을 산출하고, 자본(equity/bps)은 해당 분기말 시점 값을 사용하여 ROE, PER, PBR을 계산!
+                # 특히 DART 12분기 DB에 정확한 4분기 롤링 합계(dart_net_profit_ttm, dart_operating_profit_ttm)가 있으면 이를 최우선 사용하여
+                # 네이버 초반 분기(idx < 3)의 불완전 윈도우(1~3개 분기 평균*4) 왜곡을 원천 차단하고 하단 OpenDART 펀더멘탈 차트와 100% 일치시킵니다.
                 if is_q:
                     win = raw_list[max(0, idx - 3) : idx + 1]
                     valid_np = [float(w.get('net_profit') or 0.0) for w in win if w.get('net_profit') is not None]
                     valid_op = [float(w.get('operating_profit') or 0.0) for w in win if w.get('operating_profit') is not None]
                     valid_eps = [float(w.get('eps') or 0.0) for w in win if w.get('eps') is not None]
-                    if len(valid_np) >= 2:
+
+                    if p_obj.get('dart_net_profit_ttm') is not None:
+                        ttm_np = float(p_obj['dart_net_profit_ttm'])
+                    elif len(valid_np) == 4:
+                        ttm_np = sum(valid_np)
+                    elif len(valid_np) >= 2:
                         ttm_np = sum(valid_np) * (4.0 / len(valid_np))
                     else:
                         ttm_np = np_val * 4.0
-                    if len(valid_op) >= 2:
+
+                    if p_obj.get('dart_operating_profit_ttm') is not None:
+                        ttm_op = float(p_obj['dart_operating_profit_ttm'])
+                    elif len(valid_op) == 4:
+                        ttm_op = sum(valid_op)
+                    elif len(valid_op) >= 2:
                         ttm_op = sum(valid_op) * (4.0 / len(valid_op))
                     else:
                         ttm_op = op_val * 4.0
+
                     if shares > 0 and ttm_np != 0:
                         ttm_eps = ttm_np / shares
                     elif len(valid_eps) >= 2:
@@ -442,18 +480,21 @@ def get_naver_fundamentals(code: str):
                 if ym in existing_q_yms:
                     continue
                 dr = dart_map_by_ym[ym]
-                # DART DB는 분기*4 연환산 저장이므로 분기 단일 실적은 / 4.0
-                rev_v = float(dr.get('revenue') or 0.0) / 4.0
-                op_v = float(dr.get('operating_profit') or 0.0) / 4.0
-                np_v = float(dr.get('net_profit') or 0.0) / 4.0
+                rev_v = float(dr.get('revenue') or 0.0)
+                op_v = float(dr.get('operating_profit') or 0.0)
+                np_v = float(dr.get('net_profit') or 0.0)
+                rev_ttm_v = float(dr.get('revenue_ttm') or (rev_v * 4.0))
+                op_ttm_v = float(dr.get('operating_profit_ttm') or (op_v * 4.0))
+                np_ttm_v = float(dr.get('net_profit_ttm') or (np_v * 4.0))
                 eq_v = float(dr.get('equity') or 0.0)
-                if rev_v == 0 and op_v == 0 and np_v == 0:
+                if rev_v == 0 and op_v == 0 and np_v == 0 and rev_ttm_v == 0:
                     continue
                 eps_v = (np_v / shares) if (shares > 0 and np_v != 0) else 0.0
+                eps_ttm_v = (np_ttm_v / shares) if (shares > 0 and np_ttm_v != 0) else (eps_v * 4.0)
                 bps_v = (eq_v / shares) if (shares > 0 and eq_v > 0) else 0.0
                 pbr_v = (cur_price / bps_v) if (cur_price > 0 and bps_v > 0) else 0.0
-                roe_v = ((np_v * 4.0) / eq_v * 100.0) if (eq_v > 0 and np_v != 0) else 0.0
-                per_v = (cur_price / (eps_v * 4.0)) if (cur_price > 0 and eps_v != 0) else 0.0
+                roe_v = (np_ttm_v / eq_v * 100.0) if (eq_v > 0 and np_ttm_v != 0) else 0.0
+                per_v = (cur_price / eps_ttm_v) if (cur_price > 0 and eps_ttm_v != 0) else 0.0
                 fund_data['financials_quarterly'].append({
                     'raw_ym': ym,
                     'period': ym,
@@ -461,6 +502,9 @@ def get_naver_fundamentals(code: str):
                     'revenue': rev_v,
                     'operating_profit': op_v,
                     'net_profit': np_v,
+                    'operating_profit_ttm': op_ttm_v,
+                    'net_profit_ttm': np_ttm_v,
+                    'eps_ttm': round(eps_ttm_v, 0),
                     'equity': eq_v,
                     'eps': round(eps_v, 0),
                     'bps': round(bps_v, 0),
