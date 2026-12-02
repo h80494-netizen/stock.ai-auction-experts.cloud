@@ -16,7 +16,9 @@ from fastapi import FastAPI, HTTPException, Request, BackgroundTasks
 # Global executor for yfinance to prevent OOM
 yf_executor = concurrent.futures.ThreadPoolExecutor(max_workers=20)
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
+import shutil
+import traceback
 from pydantic import BaseModel
 from typing import Optional, Dict, Any, List
 import sqlite3
@@ -60,11 +62,122 @@ def _resolve_uid(user_id: Optional[str] = None, request: Optional[Request] = Non
     return "admin"
 
 app = FastAPI(title="AI Stock Analyst API")
+_SERVER_STARTED_AT = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-import asyncio
+
+@app.exception_handler(Exception)
+async def global_unhandled_exception_handler(request: Request, exc: Exception):
+    """예상치 못한 런타임 예외가 백엔드 프로세스 전체를 중단시키지 않도록 격리 처리합니다."""
+    err_tb = traceback.format_exc(limit=4)
+    print(f"[GlobalException] {request.method} {request.url.path} -> {type(exc).__name__}: {exc}\n{err_tb}")
+    return JSONResponse(
+        status_code=500,
+        content={
+            "success": False,
+            "error": "일시적인 내부 처리 오류가 발생했습니다. 서버 자동 보호 모드가 작동 중입니다.",
+            "error_type": type(exc).__name__,
+            "path": str(request.url.path),
+        },
+    )
+
+
+@app.get("/api/health", tags=["System"])
+def api_health_check():
+    """워치독·스모크테스트·프론트엔드 실시간 연결 상태 점검용 초경량 헬스체크."""
+    db_ok = True
+    try:
+        from database import get_db_connection
+        conn = get_db_connection()
+        conn.execute("SELECT 1")
+        conn.close()
+    except Exception:
+        db_ok = False
+
+    return {
+        "status": "ok" if db_ok else "degraded",
+        "service": "stock-backend",
+        "db_ok": db_ok,
+        "started_at": _SERVER_STARTED_AT,
+        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+
+@app.get("/api/system/health", tags=["System"])
+def api_system_health_detail():
+    """DB, 자동매매 스케줄러, 디스크 용량, 최근 자가복구(Watchdog) 이력을 종합 반환합니다."""
+    db_ok = True
+    db_error = None
+    try:
+        from database import get_db_connection
+        conn = get_db_connection()
+        conn.execute("SELECT 1")
+        conn.close()
+    except Exception as e:
+        db_ok = False
+        db_error = str(e)
+
+    disk_info = {}
+    try:
+        st = shutil.disk_usage("/")
+        disk_info = {
+            "total_gb": round(st.total / (1024 ** 3), 2),
+            "free_gb": round(st.free / (1024 ** 3), 2),
+            "used_pct": round((st.used / st.total) * 100.0, 1) if st.total > 0 else 0.0,
+        }
+    except Exception:
+        pass
+
+    sched_jobs = []
+    sched_running = False
+    try:
+        sched_running = bool(scheduler.running)
+        for j in scheduler.get_jobs():
+            sched_jobs.append({
+                "id": j.id,
+                "name": j.name,
+                "next_run": str(j.next_run_time) if j.next_run_time else None,
+            })
+    except Exception:
+        pass
+
+    recent_watchdog_events = []
+    watchdog_last_run = None
+    try:
+        ops_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ops")
+        ev_file = os.path.join(ops_dir, "watchdog_events.jsonl")
+        st_file = os.path.join(ops_dir, "watchdog_state.json")
+        if os.path.exists(st_file):
+            with open(st_file, "r", encoding="utf-8") as f:
+                watchdog_last_run = json.load(f).get("last_run_kst")
+        if os.path.exists(ev_file):
+            with open(ev_file, "r", encoding="utf-8") as f:
+                lines = f.readlines()[-10:]
+            for ln in lines:
+                ln = ln.strip()
+                if ln:
+                    recent_watchdog_events.append(json.loads(ln))
+    except Exception:
+        pass
+
+    return {
+        "status": "ok" if db_ok else "degraded",
+        "started_at": _SERVER_STARTED_AT,
+        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "db_ok": db_ok,
+        "db_error": db_error,
+        "scheduler_running": sched_running,
+        "scheduled_jobs_count": len(sched_jobs),
+        "scheduled_jobs": sched_jobs,
+        "disk": disk_info,
+        "watchdog_last_run": watchdog_last_run,
+        "recent_watchdog_events": recent_watchdog_events,
+    }
+
 
 @app.on_event("startup")
 async def startup_event():
+    if os.environ.get("SMOKE_SKIP_SCHEDULER") == "1":
+        return
     from routers.reports import sync_reports_task
     async def periodic_sync():
         await asyncio.sleep(3600)  # 서버 시작 직후 CPU/DB 병목 방지를 위해 1시간 후 첫 실행
@@ -112,7 +225,8 @@ def background_report_sync():
             print(f"[Background] Report sync error: {e}")
         time.sleep(12 * 3600) # run every 12 hours
 
-threading.Thread(target=background_report_sync, daemon=True).start()
+if os.environ.get("SMOKE_SKIP_SCHEDULER") != "1":
+    threading.Thread(target=background_report_sync, daemon=True).start()
 
 @app.post("/api/ai/summarize", tags=["AI"])
 def proxy_ai_summarize(req: reports.SummarizeRequest):
@@ -127,36 +241,54 @@ scheduler = BackgroundScheduler()
 
 @app.on_event("startup")
 def start_scheduler():
-    scheduler.add_job(auto_trader.job_910_buy, CronTrigger(hour=9, minute=5, day_of_week='mon-fri', timezone='Asia/Seoul'))
-    scheduler.add_job(auto_trader.job_1520_sell_order, CronTrigger(hour=15, minute=20, day_of_week='mon-fri', timezone='Asia/Seoul'))
-    scheduler.add_job(auto_trader.job_1531_ledger_record, CronTrigger(hour=15, minute=31, day_of_week='mon-fri', timezone='Asia/Seoul'))
-    
-    # ETF 데이터 주기적 업데이트 (매일 아침 8시, 저녁 6시, 미국장 마감 직후)
-    scheduler.add_job(update_etf_data, CronTrigger(hour=8, minute=0, timezone='Asia/Seoul'))
-    scheduler.add_job(update_etf_data, CronTrigger(hour=18, minute=0, timezone='Asia/Seoul'))
+    if os.environ.get("SMOKE_SKIP_SCHEDULER") == "1":
+        print("[SmokeTest] Skipping APScheduler startup during isolated smoke test.")
+        return
+
+    def _safe_job(fn, job_label):
+        def _wrapped():
+            try:
+                return fn()
+            except Exception as exc:
+                print(f"[Scheduler Error] {job_label}: {exc}")
+        return _wrapped
+
     try:
-        from kis_etf_us_trader import ensure_us_etf_auto_trader_worker, run_scheduled_us_market_close_etf_rotation
-        scheduler.add_job(
-            run_scheduled_us_market_close_etf_rotation,
-            CronTrigger(hour=15, minute=50, day_of_week='mon-fri', timezone='America/New_York')
-        )
-        ensure_us_etf_auto_trader_worker()
-    except Exception as etf_sched_err:
-        print(f"US ETF Auto-Trader scheduler notice: {etf_sched_err}")
-    
-    # 경쟁업체 차트 주기적 업데이트 (매일 아침 7시 30분)
-    import subprocess
-    import sys
-    def update_rs_charts():
+        scheduler.add_job(_safe_job(auto_trader.job_910_buy, "job_910_buy"), CronTrigger(hour=9, minute=5, day_of_week='mon-fri', timezone='Asia/Seoul'), id="job_910_buy", replace_existing=True)
+        scheduler.add_job(_safe_job(auto_trader.job_1520_sell_order, "job_1520_sell_order"), CronTrigger(hour=15, minute=20, day_of_week='mon-fri', timezone='Asia/Seoul'), id="job_1520_sell_order", replace_existing=True)
+        scheduler.add_job(_safe_job(auto_trader.job_1531_ledger_record, "job_1531_ledger_record"), CronTrigger(hour=15, minute=31, day_of_week='mon-fri', timezone='Asia/Seoul'), id="job_1531_ledger_record", replace_existing=True)
+        
+        # ETF 데이터 주기적 업데이트 (매일 아침 8시, 저녁 6시, 미국장 마감 직후)
+        scheduler.add_job(_safe_job(update_etf_data, "update_etf_data_08"), CronTrigger(hour=8, minute=0, timezone='Asia/Seoul'), id="update_etf_data_08", replace_existing=True)
+        scheduler.add_job(_safe_job(update_etf_data, "update_etf_data_18"), CronTrigger(hour=18, minute=0, timezone='Asia/Seoul'), id="update_etf_data_18", replace_existing=True)
         try:
-            subprocess.run([sys.executable, "generate_rs_charts.py"], cwd=os.path.dirname(os.path.abspath(__file__)))
-        except Exception as e:
-            print("RS Charts update error:", e)
-            
-    scheduler.add_job(update_rs_charts, CronTrigger(hour=7, minute=30, timezone='Asia/Seoul'))
-    
-    scheduler.start()
-    print("APScheduler started: Trading & ETF jobs scheduled")
+            from kis_etf_us_trader import ensure_us_etf_auto_trader_worker, run_scheduled_us_market_close_etf_rotation
+            scheduler.add_job(
+                _safe_job(run_scheduled_us_market_close_etf_rotation, "us_etf_rotation"),
+                CronTrigger(hour=15, minute=50, day_of_week='mon-fri', timezone='America/New_York'),
+                id="us_etf_rotation",
+                replace_existing=True,
+            )
+            ensure_us_etf_auto_trader_worker()
+        except Exception as etf_sched_err:
+            print(f"US ETF Auto-Trader scheduler notice: {etf_sched_err}")
+        
+        # 경쟁업체 차트 주기적 업데이트 (매일 아침 7시 30분)
+        import subprocess
+        import sys
+        def update_rs_charts():
+            try:
+                subprocess.run([sys.executable, "generate_rs_charts.py"], cwd=os.path.dirname(os.path.abspath(__file__)))
+            except Exception as e:
+                print("RS Charts update error:", e)
+                
+        scheduler.add_job(update_rs_charts, CronTrigger(hour=7, minute=30, timezone='Asia/Seoul'), id="update_rs_charts", replace_existing=True)
+        
+        if not scheduler.running:
+            scheduler.start()
+        print("APScheduler started: Trading & ETF jobs scheduled safely")
+    except Exception as sched_err:
+        print(f"[Scheduler Startup Warning] {sched_err}")
 
 @app.on_event("shutdown")
 def stop_scheduler():

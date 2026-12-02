@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import ChangePasswordModal from './ChangePasswordModal';
 import AdminApprovalModal from './AdminApprovalModal';
 
@@ -12,7 +12,33 @@ export default function PrivateAccessGate({ onAuthenticate }: PrivateAccessGateP
   const [loginId, setLoginId] = useState('');
   const [password, setPassword] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
+  const [statusNotice, setStatusNotice] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+  const [serverHealth, setServerHealth] = useState<'checking' | 'online' | 'recovering'>('checking');
+
+  // 실시간 서버 연결 상태 점검 (자동 복구 감지 시 즉시 온라인 전환)
+  useEffect(() => {
+    let active = true;
+    const checkHealth = async () => {
+      try {
+        const res = await fetch('/api/health', { cache: 'no-store' });
+        if (!active) return;
+        if (res.ok) {
+          setServerHealth('online');
+        } else {
+          setServerHealth('recovering');
+        }
+      } catch {
+        if (active) setServerHealth('recovering');
+      }
+    };
+    checkHealth();
+    const timer = setInterval(checkHealth, 10000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, []);
 
   // 모달 상태
   const [showSignupModal, setShowSignupModal] = useState(false);
@@ -56,10 +82,11 @@ export default function PrivateAccessGate({ onAuthenticate }: PrivateAccessGateP
   const [signupSubmitting, setSignupSubmitting] = useState(false);
   const [signupMsg, setSignupMsg] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
 
-  // ID + 비밀번호 확인 및 로그인 처리
+  // ID + 비밀번호 확인 및 로그인 처리 (일시적 재기동/통신 단절 시 자동 백오프 재시도)
   const handleLogin = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     setErrorMsg('');
+    setStatusNotice('');
 
     const trimmedId = loginId.trim();
     const trimmedPassword = password.trim();
@@ -69,43 +96,83 @@ export default function PrivateAccessGate({ onAuthenticate }: PrivateAccessGateP
     }
 
     setIsLoading(true);
-    try {
-      const res = await fetch('/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          login_id: trimmedId,
-          password: trimmedPassword,
-        }),
-      });
+    const maxAttempts = 3;
+    const retryDelays = [1500, 3000];
 
-      const data = await res.json();
-      if (res.ok && data.authenticated) {
-        if (typeof window !== 'undefined') {
-          const resolvedUserId = data.user_id || (data.is_admin ? 'admin' : 'guest');
-          sessionStorage.setItem('stock_terminal_auth', 'true');
-          sessionStorage.setItem('stock_terminal_user_id', resolvedUserId);
-          if (data.is_admin) {
-            sessionStorage.setItem('stock_terminal_is_admin', 'true');
+    try {
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+          if (attempt > 1) {
+            setStatusNotice(`서버 자동 재연결 중입니다... (${attempt}/${maxAttempts})`);
+          }
+          const res = await fetch('/api/auth/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              login_id: trimmedId,
+              password: trimmedPassword,
+            }),
+          });
+
+          // 502/503/504 등 일시적 게이트웨이/재기동 응답은 자동 재시도
+          if ([502, 503, 504].includes(res.status) && attempt < maxAttempts) {
+            setServerHealth('recovering');
+            await new Promise((r) => setTimeout(r, retryDelays[attempt - 1]));
+            continue;
+          }
+
+          let data: any = null;
+          try {
+            data = await res.json();
+          } catch {
+            if (attempt < maxAttempts) {
+              setServerHealth('recovering');
+              await new Promise((r) => setTimeout(r, retryDelays[attempt - 1]));
+              continue;
+            }
+            throw new Error('Invalid JSON response');
+          }
+
+          setServerHealth('online');
+          setStatusNotice('');
+
+          if (res.ok && data.authenticated) {
+            if (typeof window !== 'undefined') {
+              const resolvedUserId = data.user_id || (data.is_admin ? 'admin' : 'guest');
+              sessionStorage.setItem('stock_terminal_auth', 'true');
+              sessionStorage.setItem('stock_terminal_user_id', resolvedUserId);
+              if (data.is_admin) {
+                sessionStorage.setItem('stock_terminal_is_admin', 'true');
+              } else {
+                sessionStorage.removeItem('stock_terminal_is_admin');
+                localStorage.removeItem('saved_holdings_data');
+                localStorage.removeItem('saved_ledger_history');
+                localStorage.removeItem('saved_detailed_trading_ledger');
+                localStorage.removeItem('saved_pnl_history');
+              }
+              if (data.name) {
+                sessionStorage.setItem('stock_terminal_user_name', data.name);
+              }
+              localStorage.removeItem('stock_terminal_auth');
+            }
+            onAuthenticate(true);
+            return;
           } else {
-            sessionStorage.removeItem('stock_terminal_is_admin');
-            localStorage.removeItem('saved_holdings_data');
-            localStorage.removeItem('saved_ledger_history');
-            localStorage.removeItem('saved_detailed_trading_ledger');
-            localStorage.removeItem('saved_pnl_history');
+            setErrorMsg(data?.detail || '아이디(ID) 또는 비밀번호가 올바르지 않습니다.');
+            return;
           }
-          if (data.name) {
-            sessionStorage.setItem('stock_terminal_user_name', data.name);
+        } catch (err) {
+          if (attempt < maxAttempts) {
+            setServerHealth('recovering');
+            await new Promise((r) => setTimeout(r, retryDelays[attempt - 1]));
+            continue;
           }
-          localStorage.removeItem('stock_terminal_auth');
+          console.error(err);
+          setServerHealth('recovering');
+          setStatusNotice('');
+          setErrorMsg('서버 자동복구(워치독)가 진행 중입니다. 10~30초 후 자동으로 정상 복구되니 다시 입장하기를 눌러주세요.');
         }
-        onAuthenticate(true);
-      } else {
-        setErrorMsg(data.detail || '아이디(ID) 또는 비밀번호가 올바르지 않습니다.');
       }
-    } catch (err) {
-      console.error(err);
-      setErrorMsg('서버와 통신 중 오류가 발생했습니다.');
     } finally {
       setIsLoading(false);
     }
@@ -291,6 +358,23 @@ export default function PrivateAccessGate({ onAuthenticate }: PrivateAccessGateP
           <p className="text-xs sm:text-sm text-gray-400 font-medium tracking-wide">
             AI Stock Expert 2.0
           </p>
+          <div className="pt-1 flex justify-center">
+            {serverHealth === 'online' ? (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-emerald-950/60 border border-emerald-700/50 text-emerald-300">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                트레이딩 서버 정상 가동 · 자동보호 활성
+              </span>
+            ) : serverHealth === 'recovering' ? (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-amber-950/70 border border-amber-600/60 text-amber-300">
+                <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-ping" />
+                서버 자동복구(워치독) 진행 중...
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-gray-800/70 border border-gray-700 text-gray-400">
+                서버 상태 확인 중...
+              </span>
+            )}
+          </div>
         </div>
 
         {/* Info Banner Box */}
@@ -326,6 +410,12 @@ export default function PrivateAccessGate({ onAuthenticate }: PrivateAccessGateP
               autoFocus
             />
           </div>
+
+          {statusNotice && (
+            <div className="text-amber-300 text-xs text-center font-semibold bg-amber-950/40 border border-amber-700/60 p-2.5 rounded-lg animate-pulse">
+              {statusNotice}
+            </div>
+          )}
 
           {errorMsg && (
             <div className="text-red-400 text-xs text-center font-semibold bg-red-950/40 border border-red-800/60 p-2.5 rounded-lg">
