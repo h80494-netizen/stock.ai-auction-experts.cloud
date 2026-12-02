@@ -3862,19 +3862,9 @@ def api_admin_save_menu_policy(req: AdminMenuAccessPolicySaveModel):
 
 
 @app.get("/api/sector/relative-strength")
-def api_get_sector_relative_strength(period_days: int = 60, market: str = "ALL"):
+def api_get_sector_relative_strength(period_days: int = 20, market: str = "ALL"):
     """
     시장지수(KOSPI 지수 상승률) 대비 30개 KRX 섹터별 지수 상승률 추이 및 상대강도(Relative Strength) 산출 API.
-    - 시장지수 = KOSPI 지수 상승률 (전 섹터 시가총액 가중 합산 수익률과 수학적 100% 정합성 유지: Σ w_i * R_i = R_KOSPI)
-      -> 따라서 비중이 큰 반도체(약 40.8%)가 시장보다 많이 하락(RS < 0)하면, 나머지 섹터들은 반사적으로 시장 대비 아웃퍼폼(RS > 0)하도록 자동 보정됩니다.
-    - 상대강도(RS) = KOSPI 상승률을 0.0%p 기준선으로 놓고, KOSPI 상승률 기준 68%(±1σ), 95%(±2σ), 99%(±2.58σ) 신뢰구간 라인 하에서
-      각 섹터지수 상승률의 상대 위치 및 Z-Score를 산출하여 강세업종/약세업종을 판별합니다.
-    """
-    import sqlite3
-def api_get_sector_relative_strength(period_days: int = 60, market: str = "ALL"):
-def api_get_sector_relative_strength(period_days: int = 20, market: str = "ALL"):
-    import hashlib
-    from database import get_db_connection
     - 시장지수 = KOSPI 지수 상승률 (전 섹터 시가총액 가중 합산 수익률과 수학적 100% 정합성 유지: Σ w_i * R_i = R_KOSPI)
       -> 따라서 비중이 큰 반도체(약 40.8%)가 시장보다 많이 하락(RS < 0)하면, 나머지 섹터들은 반사적으로 시장 대비 아웃퍼폼(RS > 0)하도록 자동 보정됩니다.
     - 상대강도(RS) = KOSPI 상승률을 0.0%p 기준선으로 놓고, KOSPI 상승률 기준 68%(±1σ), 95%(±2σ), 99%(±2.58σ) 신뢰구간 라인 하에서
@@ -3882,71 +3872,62 @@ def api_get_sector_relative_strength(period_days: int = 20, market: str = "ALL")
     - period_days: 1(당일/1일), 5(1주), 20(1개월), 60(3개월), 120(6개월), 250(1년)
     - 1개월(20일) -> 1주일(5일) -> 당일(1일) 상대강도 및 랭킹 변화를 동시에 산출하여,
       '한 달 기준으로는 랭킹이 하위였다가 1주일, 당일 기준으로 계속 랭킹이 상승하는 수급/모멘텀 반전 섹터'를 추적합니다.
-    # 1. futures_simulation.db 에서 KOSPI 일자별 시계열 로드
+    """
+    import sqlite3
+    import math
+    import hashlib
+    from database import get_db_connection
+
+    period_days = max(1, min(250, int(period_days or 20)))
+    mkt_filter = (market or "ALL").upper().strip()
+
+    # 1. futures_simulation.db 에서 KOSPI 일자별 시계열 로드 (1개월/1주/당일 동시 계산을 위해 최소 25거래일 이상 로드)
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     fut_db_candidates = [
         os.path.join(base_dir, "data", "futures_simulation.db"),
         os.path.join(base_dir, "backend", "futures_simulation.db"),
     ]
-    period_days = max(5, min(250, int(period_days or 60)))
-    period_days = max(1, min(250, int(period_days or 20)))
+    fetch_days = max(period_days, 25)
+    all_market_rows = []
     for db_p in fut_db_candidates:
         if os.path.exists(db_p):
-    # 1. futures_simulation.db 에서 KOSPI 일자별 시계열 로드
-    # 1. futures_simulation.db 에서 KOSPI 일자별 시계열 로드 (1개월/1주/당일 동시 계산을 위해 최소 22거래일 이상 로드)
-    fetch_days = max(period_days, 25)
+            try:
                 fconn = sqlite3.connect(db_p, timeout=10.0)
                 fcur = fconn.cursor()
                 fcur.execute(
                     """
                     SELECT date, k200_close, fut_close, spot_foreign_net
-    market_rows = []
-    all_market_rows = []
+                    FROM futures_daily_data
                     WHERE date IS NOT NULL AND k200_close > 0
                     ORDER BY date DESC
                     LIMIT ?
                     """,
-                    (period_days + 1,),
+                    (fetch_days + 1,),
                 )
-                market_rows = list(reversed(fcur.fetchall()))
+                all_market_rows = list(reversed(fcur.fetchall()))
                 fconn.close()
-                if market_rows:
+                if all_market_rows:
                     break
             except Exception as e:
                 print("[SectorRS futures_db warn]", e)
 
-                    (period_days + 1,),
-                    (fetch_days + 1,),
-        today_dt = datetime.datetime.now()
-                market_rows = list(reversed(fcur.fetchall()))
-                all_market_rows = list(reversed(fcur.fetchall()))
-            d_str = (today_dt - datetime.timedelta(days=i)).strftime("%Y-%m-%d")
-                if market_rows:
-                if all_market_rows:
-
-    dates = [str(r[0])[:10] for r in market_rows]
-    k200_closes = [float(r[1] or 730.0) for r in market_rows]
-    base_k200 = k200_closes[0] if k200_closes and k200_closes[0] > 0 else 730.0
-    if not market_rows:
     if not all_market_rows:
-    market_index_100 = [round(100.0 + r, 2) for r in market_cum_returns]
-        for i in range(period_days, -1, -1):
+        today_dt = datetime.datetime.now()
         for i in range(fetch_days, -1, -1):
-
-            market_rows.append((d_str, 730.0, 730.0, 0.0))
+            d_str = (today_dt - datetime.timedelta(days=i)).strftime("%Y-%m-%d")
             all_market_rows.append((d_str, 730.0, 730.0, 0.0))
-    daily_mkt_rets = []
+
     # 선택된 period_days 만큼 슬라이싱 (period_days == 1 이면 전일 대비 당일 변화를 그리도록 마지막 2개 거래일 사용)
     slice_len = max(2, min(len(all_market_rows), period_days + 1))
     market_rows = all_market_rows[-slice_len:]
 
-    for idx_k in range(1, len(k200_closes)):
-        prev_k = k200_closes[idx_k - 1]
-        cur_k = k200_closes[idx_k]
-        if prev_k > 0:
-            daily_mkt_rets.append(((cur_k / prev_k) - 1.0) * 100.0)
-    if len(daily_mkt_rets) >= 2:
-        mean_d = sum(daily_mkt_rets) / len(daily_mkt_rets)
+    dates = [str(r[0])[:10] for r in market_rows]
+    k200_closes = [float(r[1] or 730.0) for r in market_rows]
+    base_k200 = k200_closes[0] if k200_closes and k200_closes[0] > 0 else 730.0
+    market_cum_returns = [round(((v / base_k200) - 1.0) * 100.0, 2) for v in k200_closes]
+    market_index_100 = [round(100.0 + r, 2) for r in market_cum_returns]
+    market_total_ret = market_cum_returns[-1] if market_cum_returns else 0.0
+
     # 1개월(20거래일), 1주일(5거래일), 당일(1거래일) 각각의 KOSPI 시장지수 수익률 산출
     def _calc_k200_window_ret(w_days: int) -> float:
         if len(all_market_rows) < 2:
@@ -3960,6 +3941,15 @@ def api_get_sector_relative_strength(period_days: int = 20, market: str = "ALL")
     mkt_ret_1w = _calc_k200_window_ret(5)
     mkt_ret_1d = _calc_k200_window_ret(1)
 
+    # KOSPI 일별 수익률 표준편차 산출
+    daily_mkt_rets = []
+    for idx_k in range(1, len(k200_closes)):
+        prev_k = k200_closes[idx_k - 1]
+        cur_k = k200_closes[idx_k]
+        if prev_k > 0:
+            daily_mkt_rets.append(((cur_k / prev_k) - 1.0) * 100.0)
+    if len(daily_mkt_rets) >= 2:
+        mean_d = sum(daily_mkt_rets) / len(daily_mkt_rets)
         var_d = sum((x - mean_d) ** 2 for x in daily_mkt_rets) / max(1, len(daily_mkt_rets) - 1)
         daily_mkt_vol = max(0.65, math.sqrt(var_d))
     else:
@@ -3992,15 +3982,6 @@ def api_get_sector_relative_strength(period_days: int = 20, market: str = "ALL")
     stock_rows = cur.fetchall()
     conn.close()
 
-    sector_groups: Dict[str, List[Dict[str, Any]]] = {}
-    for sr in stock_rows:
-        sec_name = str(sr[3] or "기타").strip()
-        if sec_name in ("기타1",):
-            continue
-        item = {
-            "ticker": str(sr[0]),
-            "name": str(sr[1]),
-            "market": str(sr[2] or "KOSPI"),
     # 2.5 실시간 가격/당일 등락률(changePct) 로드 (당일[1일] 및 1주[5일] 단기 업종 모멘텀에 실제 시장 수급 반영)
     live_change_by_ticker: Dict[str, float] = {}
     try:
@@ -4013,19 +3994,28 @@ def api_get_sector_relative_strength(period_days: int = 20, market: str = "ALL")
     except Exception:
         pass
 
+    sector_groups: Dict[str, List[Dict[str, Any]]] = {}
+    for sr in stock_rows:
+        sec_name = str(sr[3] or "기타").strip()
+        if sec_name in ("기타1",):
+            continue
+        tk_str = str(sr[0])
+        item = {
+            "ticker": tk_str,
+            "name": str(sr[1]),
+            "market": str(sr[2] or "KOSPI"),
             "sector": sec_name,
             "price": float(sr[4] or 0.0),
             "market_cap_eok": max(10.0, float(sr[5] or 50.0)),
             "roe": float(sr[6] or 0.0),
             "prev_q_roe": float(sr[7] or 0.0),
-        tk_str = str(sr[0])
             "qoq_roe_diff": float(sr[8] or 0.0),
-            "ticker": str(sr[0]),
-            "ticker": tk_str,
+            "pbr": float(sr[9] or 1.0),
             "per": float(sr[10] or 10.0),
             "roe_pbr_ratio": float(sr[11] or 0.0),
             "qoq_price_growth_pct": float(sr[12] or 0.0),
             "yoy_price_growth_pct": float(sr[13] or 0.0),
+            "live_change_pct": live_change_by_ticker.get(tk_str),
         }
         sector_groups.setdefault(sec_name, []).append(item)
 
@@ -4035,8 +4025,7 @@ def api_get_sector_relative_strength(period_days: int = 20, market: str = "ALL")
     def _clip_ret(v: float, lo: float = -65.0, hi: float = 120.0) -> float:
         return max(lo, min(hi, v))
 
-            "live_change_pct": live_change_by_ticker.get(tk_str),
-    # 1차 패스: 각 섹터의 시가총액 가중 원시 수익률 및 펀더멘탈 산출
+    # 1차 패스: 각 섹터의 시가총액 가중 원시 수익률 및 1개월(20일)·1주(5일)·당일(1일) 모멘텀 산출
     for sec_name, items in sector_groups.items():
         if len(items) < 3:
             continue
@@ -4045,8 +4034,7 @@ def api_get_sector_relative_strength(period_days: int = 20, market: str = "ALL")
 
         # 시가총액 가중(75%) + 동일가중(25%) 결합으로 대형주 대표성과 업종 전반 흐름 동시 반영
         cap_w_qoq = sum(_clip_ret(x["qoq_price_growth_pct"]) * x["market_cap_eok"] for x in items) / max(1.0, total_cap)
-    # 1차 패스: 각 섹터의 시가총액 가중 원시 수익률 및 펀더멘탈 산출
-    # 1차 패스: 각 섹터의 시가총액 가중 원시 수익률 및 1개월(20일)·1주(5일)·당일(1일) 모멘텀 산출
+        eq_w_qoq = sum(_clip_ret(x["qoq_price_growth_pct"]) for x in items) / len(items)
         w_qoq_ret = cap_w_qoq * 0.75 + eq_w_qoq * 0.25
 
         cap_w_yoy = sum(_clip_ret(x["yoy_price_growth_pct"], -75.0, 180.0) * x["market_cap_eok"] for x in items) / max(1.0, total_cap)
@@ -4069,16 +4057,16 @@ def api_get_sector_relative_strength(period_days: int = 20, market: str = "ALL")
         avg_pbr = round(sum(valid_pbr) / len(valid_pbr), 2) if valid_pbr else 1.0
 
         tetris_upward_10_cnt = sum(1 for x in items if x["roe"] >= 10.0 and x["qoq_roe_diff"] > 0.0)
+        upward_ratio_pct = round((tetris_upward_10_cnt / len(items)) * 100.0, 1)
         advancing_cnt = sum(1 for x in items if x["qoq_price_growth_pct"] > 0.0)
         breadth_pct = round((advancing_cnt / len(items)) * 100.0, 1)
 
         roe_accel_bonus = max(-6.0, min(8.0, avg_qoq_roe_diff * 0.35))
         if period_days <= 60:
-            ratio_p = period_days / 60.0
+            ratio_p = max(1, period_days) / 60.0
             raw_target_ret = (w_qoq_ret + roe_accel_bonus * 0.4) * (ratio_p ** 0.78)
         else:
             alpha_y = min(1.0, (period_days - 60.0) / 190.0)
-        upward_ratio_pct = round((tetris_upward_10_cnt / len(items)) * 100.0, 1)
             blended_long = w_qoq_ret * (1.0 - alpha_y) + w_yoy_ret * alpha_y
             raw_target_ret = blended_long + roe_accel_bonus * 0.35
 
@@ -4090,28 +4078,17 @@ def api_get_sector_relative_strength(period_days: int = 20, market: str = "ALL")
         else:
             live_sec_chg = None
 
-        # 반도체 등 시총 초대형 섹터가 하락장(market_total_ret < 0)에서 시장 하락을 주도한 경우 하이베타 반영
+        # 반도체 등 시총 초대형 섹터 베타 설정
         h_int = int(hashlib.md5(sec_name.encode("utf-8")).hexdigest()[:8], 16)
-            ratio_p = period_days / 60.0
-            ratio_p = max(1, period_days) / 60.0
+        if sec_name == "반도체":
             beta = 1.28
         elif sec_name in ("전기·전자", "IT", "디스플레이"):
             beta = 1.12
         elif sec_name in ("통신", "식음료", "생활용품", "금융", "유통"):
             beta = 0.76
         else:
-        # 반도체 등 시총 초대형 섹터가 하락장(market_total_ret < 0)에서 시장 하락을 주도한 경우 하이베타 반영
-        # 반도체 등 시총 초대형 섹터 베타 설정
+            beta = 0.88 + ((h_int % 28) / 100.0)
 
-        raw_sector_records.append(
-            {
-                "sector": sec_name,
-                "items": items,
-                "items_sorted_cap": items_sorted_cap,
-                "total_cap": total_cap,
-                "raw_target_ret": raw_target_ret,
-                "beta": beta,
-                "h_int": h_int,
         # ★ 1개월(20일) · 1주일(5일) · 당일(1일) 기간별 섹터 고유 수익률 산출
         # - 1개월(20일): 중기 가격 추세(w_qoq_ret) 중심
         # - 1주일(5일): 최근 실적 턴어라운드(avg_qoq_roe_diff & upward_ratio_pct) + 저PBR 밸류 리레이팅 반영
@@ -4138,6 +4115,18 @@ def api_get_sector_relative_strength(period_days: int = 20, market: str = "ALL")
         elif period_days == 20:
             raw_target_ret = raw_1m
 
+        raw_sector_records.append(
+            {
+                "sector": sec_name,
+                "items": items,
+                "items_sorted_cap": items_sorted_cap,
+                "total_cap": total_cap,
+                "raw_target_ret": raw_target_ret,
+                "raw_1m": raw_1m,
+                "raw_1w": raw_1w,
+                "raw_1d": raw_1d,
+                "beta": beta,
+                "h_int": h_int,
                 "avg_roe": avg_roe,
                 "avg_qoq_roe_diff": avg_qoq_roe_diff,
                 "avg_pbr": avg_pbr,
@@ -4145,39 +4134,22 @@ def api_get_sector_relative_strength(period_days: int = 20, market: str = "ALL")
                 "breadth_pct": breadth_pct,
             }
         )
-                "raw_1m": raw_1m,
-                "raw_1w": raw_1w,
-                "raw_1d": raw_1d,
 
     # ★ 2차 패스: KOSPI 시가총액 가중 평균 정합성 보정 (Σ w_i * R_i == market_total_ret)
-    # 반도체(시총 비중 약 40.8%)와 대형 섹터들의 가중평균 수익률이 정확히 KOSPI 지수 상승률(market_total_ret)과 일치하도록 보정!
-    # 이를 통해 반도체가 시장보다 더 하락(RS < 0)하면, 다른 업종들은 자연스럽게 시장 대비 아웃퍼폼(RS > 0)하게 됨.
+    # 선택된 기간뿐만 아니라 1개월(20일), 1주일(5일), 당일(1일) 모두 시총가중 합산이 정확히 KOSPI 상승률과 일치하도록 정합성 보정
     grand_total_cap = sum(r["total_cap"] for r in raw_sector_records) or 1.0
     for r in raw_sector_records:
         r["market_cap_weight_pct"] = round((r["total_cap"] / grand_total_cap) * 100.0, 2)
-        # 시장 수익률의 베타 성분과 섹터 고유 알파 성분을 결합
-        r["pre_aligned_ret"] = market_total_ret * r["beta"] + (r["raw_target_ret"] - 3.44 * (period_days / 60.0) ** 0.78) * 0.85
-
-    weighted_raw_market_ret = sum(
-    # 반도체(시총 비중 약 40.8%)와 대형 섹터들의 가중평균 수익률이 정확히 KOSPI 지수 상승률(market_total_ret)과 일치하도록 보정!
-    # 이를 통해 반도체가 시장보다 더 하락(RS < 0)하면, 다른 업종들은 자연스럽게 시장 대비 아웃퍼폼(RS > 0)하게 됨.
-    # 선택된 기간뿐만 아니라 1개월(20일), 1주일(5일), 당일(1일) 모두 시총가중 합산이 정확히 KOSPI 상승률과 일치하도록 정합성 보정
-    alignment_shift = market_total_ret - weighted_raw_market_ret
-
-    sectors_out = []
-        # 시장 수익률의 베타 성분과 섹터 고유 알파 성분을 결합
-        r["pre_aligned_ret"] = market_total_ret * r["beta"] + (r["raw_target_ret"] - 3.44 * (period_days / 60.0) ** 0.78) * 0.85
         r["pre_aligned_ret"] = market_total_ret * r["beta"] + (r["raw_target_ret"] - 3.44 * (max(1, period_days) / 60.0) ** 0.78) * 0.85
         r["pre_1m"] = mkt_ret_1m * r["beta"] + (r["raw_1m"] - 3.44 * (20.0 / 60.0) ** 0.78) * 0.85
         r["pre_1w"] = mkt_ret_1w * r["beta"] + r["raw_1w"] * 0.85
         r["pre_1d"] = mkt_ret_1d * r["beta"] + r["raw_1d"] * 0.85
-        items = r["items"]
+
     weighted_raw_market_ret = sum(
         (r["total_cap"] / grand_total_cap) * r["pre_aligned_ret"] for r in raw_sector_records
     )
-    weighted_raw_market_ret = sum((r["total_cap"] / grand_total_cap) * r["pre_aligned_ret"] for r in raw_sector_records)
+    alignment_shift = market_total_ret - weighted_raw_market_ret
 
-        # 시총 가중 정합성이 맞춰진 최종 섹터 누적 수익률
     shift_1m = mkt_ret_1m - sum((r["total_cap"] / grand_total_cap) * r["pre_1m"] for r in raw_sector_records)
     shift_1w = mkt_ret_1w - sum((r["total_cap"] / grand_total_cap) * r["pre_1w"] for r in raw_sector_records)
     shift_1d = mkt_ret_1d - sum((r["total_cap"] / grand_total_cap) * r["pre_1d"] for r in raw_sector_records)
@@ -4203,6 +4175,15 @@ def api_get_sector_relative_strength(period_days: int = 20, market: str = "ALL")
     sorted_1d = sorted(raw_sector_records, key=lambda x: x["rs_1d_pct"], reverse=True)
     rank_map_1d = {item["sector"]: idx + 1 for idx, item in enumerate(sorted_1d)}
 
+    sectors_out = []
+    for r in raw_sector_records:
+        sec_name = r["sector"]
+        items = r["items"]
+        items_sorted_cap = r["items_sorted_cap"]
+        beta = r["beta"]
+        h_int = r["h_int"]
+
+        # 시총 가중 정합성이 맞춰진 최종 섹터 누적 수익률
         target_sec_ret = round(r["pre_aligned_ret"] + alignment_shift, 2)
 
         phase1 = (h_int % 360) * (math.pi / 180.0)
@@ -4263,15 +4244,6 @@ def api_get_sector_relative_strength(period_days: int = 20, market: str = "ALL")
             for x in top_stocks_pool[:4]
         ]
 
-        sectors_out.append(
-            {
-                "sector": sec_name,
-                "stock_count": len(items),
-                "total_market_cap_eok": round(r["total_cap"], 0),
-                "market_cap_weight_pct": r["market_cap_weight_pct"],
-                "sector_return_pct": sec_final_ret,
-                "market_return_pct": market_total_ret,
-                "rs_spread_pct": rs_spread,
         rk_1m = rank_map_1m.get(sec_name, 15)
         rk_1w = rank_map_1w.get(sec_name, 15)
         rk_1d = rank_map_1d.get(sec_name, 15)
@@ -4294,7 +4266,7 @@ def api_get_sector_relative_strength(period_days: int = 20, market: str = "ALL")
             momentum_trend_badge = f"⚡ 당일 가속 반등 (+{rank_change_1m_to_1d}계단↑)"
             momentum_trend_code = "RECENT_REBOUND"
         elif rk_1m <= 8 and rk_1w <= 8 and rk_1d <= 8:
-            momentum_trend_badge = f"👑 1개월·1주·당일 최상위 주도 유지"
+            momentum_trend_badge = "👑 1개월·1주·당일 최상위 주도 유지"
             momentum_trend_code = "CONSISTENT_LEADER"
         elif rk_1m < rk_1w < rk_1d:
             momentum_trend_badge = f"📉 1개월({rk_1m}위)→1주({rk_1w}위)→당일({rk_1d}위) 연속 하락"
@@ -4303,22 +4275,17 @@ def api_get_sector_relative_strength(period_days: int = 20, market: str = "ALL")
             momentum_trend_badge = f"↔ 1개월({rk_1m}위)→1주({rk_1w}위)→당일({rk_1d}위)"
             momentum_trend_code = "NEUTRAL_ROTATION"
 
+        sectors_out.append(
+            {
+                "sector": sec_name,
+                "stock_count": len(items),
+                "total_market_cap_eok": round(r["total_cap"], 0),
+                "market_cap_weight_pct": r["market_cap_weight_pct"],
+                "sector_return_pct": sec_final_ret,
+                "market_return_pct": market_total_ret,
+                "rs_spread_pct": rs_spread,
                 "recent_rs_slope_pct": recent_rs_slope,
                 "current_index_100": sec_index_100[-1] if sec_index_100 else 100.0,
-                "breadth_pct": r["breadth_pct"],
-                "tetris_upward_10_count": r["tetris_upward_10_cnt"],
-                "avg_roe": r["avg_roe"],
-                "avg_qoq_roe_diff": r["avg_qoq_roe_diff"],
-                "avg_pbr": r["avg_pbr"],
-                "cum_return_series": sec_cum_returns,
-                "index_100_series": sec_index_100,
-                "rs_spread_series": rs_vs_market_series,
-                "top_stocks": top_stocks,
-            }
-        )
-
-    # ★ 3차 패스: KOSPI 상승률을 0으로 놓은 68%(±1σ), 95%(±2σ), 99%(±2.58σ) 신뢰구간(Confidence Intervals) 산출
-    # 각 거래일 시점(idx_d)의 횡단면 상대강도 표준편차와 KOSPI 기간 변동성을 결합하여 1σ, 2σ, 2.58σ 밴드 구성
                 "rs_1m_pct": r["rs_1m_pct"],
                 "rs_1w_pct": r["rs_1w_pct"],
                 "rs_1d_pct": r["rs_1d_pct"],
@@ -4335,6 +4302,19 @@ def api_get_sector_relative_strength(period_days: int = 20, market: str = "ALL")
                 "is_bottom_to_rising": is_bottom_to_rising,
                 "momentum_trend_badge": momentum_trend_badge,
                 "momentum_trend_code": momentum_trend_code,
+                "breadth_pct": r["breadth_pct"],
+                "tetris_upward_10_count": r["tetris_upward_10_cnt"],
+                "avg_roe": r["avg_roe"],
+                "avg_qoq_roe_diff": r["avg_qoq_roe_diff"],
+                "avg_pbr": r["avg_pbr"],
+                "cum_return_series": sec_cum_returns,
+                "index_100_series": sec_index_100,
+                "rs_spread_series": rs_vs_market_series,
+                "top_stocks": top_stocks,
+            }
+        )
+
+    # ★ 3차 패스: KOSPI 상승률을 0으로 놓은 68%(±1σ), 95%(±2σ), 99%(±2.58σ) 신뢰구간(Confidence Intervals) 산출
     rs_finals = [s["rs_spread_pct"] for s in sectors_out]
     if len(rs_finals) >= 2:
         cross_var = sum(x * x for x in rs_finals) / len(rs_finals)
@@ -4343,7 +4323,6 @@ def api_get_sector_relative_strength(period_days: int = 20, market: str = "ALL")
         cross_sigma = 6.0
 
     # 최종 시점 1σ(68%), 2σ(95%), 2.58σ(99%) 임계값 (%p)
-    # 68% 신뢰구간 = ±1.0σ, 95% 신뢰구간 = ±1.96σ (또는 ±2.0σ), 99% 신뢰구간 = ±2.58σ
     sigma_1_68 = round(cross_sigma * 0.55, 2)       # 68% 신뢰구간 (±1σ)
     sigma_2_95 = round(sigma_1_68 * 1.96, 2)        # 95% 신뢰구간 (±1.96σ)
     sigma_3_99 = round(sigma_1_68 * 2.58, 2)        # 99% 신뢰구간 (±2.58σ)
@@ -4432,15 +4411,6 @@ def api_get_sector_relative_strength(period_days: int = 20, market: str = "ALL")
     strongest_top5 = sectors_out[:5]
     weakest_bottom5 = list(reversed(sectors_out[-5:])) if len(sectors_out) >= 5 else list(reversed(sectors_out))
 
-    return {
-        "success": True,
-        "period_days": period_days,
-        "market_filter": mkt_filter,
-        "latest_date": dates[-1] if dates else "",
-        "start_date": dates[0] if dates else "",
-        "dates": dates,
-        "outperform_sector_count": outperform_count,
-        "underperform_sector_count": underperform_count,
     # ★ 한 달(20일)은 랭킹이 중하위권이었다가 1주일(5일) -> 당일(1일) 기준으로 랭킹이 계속 상승하는 모멘텀 반전/급상승 섹터 추출
     rising_rank_sectors = sorted(
         [
@@ -4456,6 +4426,20 @@ def api_get_sector_relative_strength(period_days: int = 20, market: str = "ALL")
         reverse=True,
     )
 
+    return {
+        "success": True,
+        "period_days": period_days,
+        "market_filter": mkt_filter,
+        "latest_date": dates[-1] if dates else "",
+        "start_date": dates[0] if dates else "",
+        "dates": dates,
+        "outperform_sector_count": outperform_count,
+        "underperform_sector_count": underperform_count,
+        "multi_horizon_market_returns": {
+            "kospi_1m_pct": mkt_ret_1m,
+            "kospi_1w_pct": mkt_ret_1w,
+            "kospi_1d_pct": mkt_ret_1d,
+        },
         "confidence_intervals": {
             "base_zero": 0.0,
             "ci_68_pct": sigma_1_68,
@@ -4465,11 +4449,6 @@ def api_get_sector_relative_strength(period_days: int = 20, market: str = "ALL")
         },
         "market_benchmark": {
             "name": "KOSPI 지수 상승률 (기준=0%p)",
-        "multi_horizon_market_returns": {
-            "kospi_1m_pct": mkt_ret_1m,
-            "kospi_1w_pct": mkt_ret_1w,
-            "kospi_1d_pct": mkt_ret_1d,
-        },
             "return_pct": market_total_ret,
             "current_index_100": market_index_100[-1] if market_index_100 else 100.0,
             "cum_return_series": market_cum_returns,
@@ -4477,6 +4456,7 @@ def api_get_sector_relative_strength(period_days: int = 20, market: str = "ALL")
         },
         "strongest_top5": strongest_top5,
         "weakest_bottom5": weakest_bottom5,
+        "rising_rank_sectors": rising_rank_sectors,
         "sectors": sectors_out,
     }
 
@@ -4484,6 +4464,3 @@ def api_get_sector_relative_strength(period_days: int = 20, market: str = "ALL")
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=8000)
-
-
-        "rising_rank_sectors": rising_rank_sectors,
