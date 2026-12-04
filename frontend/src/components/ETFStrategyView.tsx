@@ -105,12 +105,25 @@ export default function ETFStrategyView({
     }
     return '10';
   });
+  const [trendHoldEnabled, setTrendHoldEnabled] = useState<boolean>(() => {
+    if (typeof window !== 'undefined') {
+      const saved = localStorage.getItem('etf_trend_hold_enabled');
+      if (saved !== null) return saved === 'true';
+    }
+    return true;
+  });
 
   useEffect(() => {
     if (typeof window !== 'undefined') {
       localStorage.setItem('etf_cash_threshold_annual', String(cashThreshold));
     }
   }, [cashThreshold]);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      localStorage.setItem('etf_trend_hold_enabled', String(trendHoldEnabled));
+    }
+  }, [trendHoldEnabled]);
 
   const activeWeights = etfWeights || localWeights;
   const updateWeights = setEtfWeights || setLocalWeights;
@@ -312,7 +325,7 @@ export default function ETFStrategyView({
     try {
       await fetch('/api/etf/refresh-prices', { method: 'POST' });
       const ts = Date.now();
-      const query = `?criteria=${criteria}&top_n=${topN}&w1=${activeWeights.w1}&w5=${activeWeights.w5}&w20=${activeWeights.w20}&cash_threshold=${cashThreshold}&force_refresh=true&t=${ts}`;
+      const query = `?criteria=${criteria}&top_n=${topN}&w1=${activeWeights.w1}&w5=${activeWeights.w5}&w20=${activeWeights.w20}&cash_threshold=${cashThreshold}&trend_hold_enabled=${trendHoldEnabled}&force_refresh=true&t=${ts}`;
       const [stratRes, simRes] = await Promise.all([
         fetch(`/api/etf/strategy${query}`, { cache: 'no-store' }),
         fetch(`/api/etf/simulation${query}`, { cache: 'no-store' }),
@@ -356,7 +369,7 @@ export default function ETFStrategyView({
 
   useEffect(() => {
     setModelsLoading(true);
-    fetch(`/api/etf/simulation-models?criteria=${criteria}&top_n=${topN}&cash_threshold=${cashThreshold}`)
+    fetch(`/api/etf/simulation-models?criteria=${criteria}&top_n=${topN}&cash_threshold=${cashThreshold}&trend_hold_enabled=${trendHoldEnabled}`)
       .then(res => res.json())
       .then(json => {
         if (Array.isArray(json) && json.length > 0) {
@@ -383,7 +396,7 @@ export default function ETFStrategyView({
       })
       .catch(err => console.error('Error fetching simulation models:', err))
       .finally(() => setModelsLoading(false));
-  }, [criteria, topN, cashThreshold]);
+  }, [criteria, topN, cashThreshold, trendHoldEnabled]);
 
   // Determine current active model matching activeWeights
   const currentModel = useMemo(() => {
@@ -626,7 +639,7 @@ export default function ETFStrategyView({
       if (isInitial && data.length === 0) setLoading(true);
       try {
         const ts = Date.now();
-        const query = `?criteria=${criteria}&top_n=${topN}&w1=${activeWeights.w1}&w5=${activeWeights.w5}&w20=${activeWeights.w20}&cash_threshold=${cashThreshold}&t=${ts}`;
+        const query = `?criteria=${criteria}&top_n=${topN}&w1=${activeWeights.w1}&w5=${activeWeights.w5}&w20=${activeWeights.w20}&cash_threshold=${cashThreshold}&trend_hold_enabled=${trendHoldEnabled}&t=${ts}`;
         const [stratRes, simRes] = await Promise.allSettled([
           fetchWithRetry(`/api/etf/strategy${query}`, 2),
           fetchWithRetry(`/api/etf/simulation${query}`, 2)
@@ -671,7 +684,7 @@ export default function ETFStrategyView({
       isMounted = false;
       if (pollInterval) clearInterval(pollInterval);
     };
-  }, [criteria, topN, activeWeights, cashThreshold]);
+  }, [criteria, topN, activeWeights, cashThreshold, trendHoldEnabled]);
 
 
 
@@ -1003,7 +1016,7 @@ export default function ETFStrategyView({
           onClick={() => {
             setLoading(true);
             const ts = Date.now();
-            const query = `?criteria=${criteria}&top_n=${topN}&w1=${activeWeights.w1}&w5=${activeWeights.w5}&w20=${activeWeights.w20}&cash_threshold=${cashThreshold}&t=${ts}`;
+            const query = `?criteria=${criteria}&top_n=${topN}&w1=${activeWeights.w1}&w5=${activeWeights.w5}&w20=${activeWeights.w20}&cash_threshold=${cashThreshold}&trend_hold_enabled=${trendHoldEnabled}&t=${ts}`;
             Promise.all([
               fetch(`/api/etf/strategy${query}`, { cache: 'no-store' }).then(r => r.json()),
               fetch(`/api/etf/simulation${query}`, { cache: 'no-store' }).then(r => r.json()),
@@ -1112,6 +1125,21 @@ export default function ETFStrategyView({
             최상위 1종목 (100% 집중)
           </span>
         </div>
+
+        {/* 5MA·20MA 정배열 기울기(+) 포지션 유지 & 급등 스위칭 억제 토글 */}
+        <button
+          type="button"
+          onClick={() => setTrendHoldEnabled((prev) => !prev)}
+          title="5일 이동평균선이 20일 이동평균선 위에 있고 두 선의 기울기가 모두 플러스(+)이면 보유 포지션을 계속 유지하도록 스코어링 가점을 부여하고, 급등 종목 스위칭 변동성 위험을 억제합니다."
+          className={`px-3 py-2 rounded-lg text-xs sm:text-sm font-extrabold border transition-all shadow-lg cursor-pointer flex items-center gap-1.5 ${
+            trendHoldEnabled
+              ? 'bg-emerald-900/80 border-emerald-400/70 text-emerald-200 hover:bg-emerald-800/80'
+              : 'bg-gray-800 border-gray-600 text-gray-400 hover:text-white'
+          }`}
+        >
+          <span>{trendHoldEnabled ? '🛡️' : '⚪'}</span>
+          <span>5MA·20MA 정배열 추세유지 {trendHoldEnabled ? 'ON' : 'OFF'}</span>
+        </button>
 
         {/* CASH 보유 기준 연수익률(%) 입력창 (디폴트 연 10% 이하 시 CASH 보유) */}
         <div className="bg-gray-800 px-3 py-2 rounded-lg flex items-center gap-1.5 shadow-lg border border-amber-500/50">
@@ -1827,9 +1855,28 @@ export default function ETFStrategyView({
                       RANK #{idx + 1} ({isItemCash ? '0.0%' : `${(100 / topN).toFixed(1)}%`})
                     </span>
                     <span className="text-xs font-mono text-purple-300 font-bold">
-                      {criteria === 'sharpe' ? `Sharpe: ${item.sharpe_ratio.toFixed(2)}` : `Score: ${item.momentum_score.toFixed(2)}`}
+                      {criteria === 'sharpe'
+                        ? `최종점수: ${item.final_score.toFixed(2)} (Sharpe ${item.sharpe_ratio.toFixed(2)})`
+                        : `최종점수: ${item.final_score.toFixed(2)}`}
                     </span>
                   </div>
+
+                  {!isItemCash && item.trend_status_label && (
+                    <div className={`text-[11px] font-bold px-2 py-1 rounded border flex items-center justify-between gap-1 ${
+                      item.is_trend_hold_protected
+                        ? 'bg-emerald-950/70 border-emerald-500/50 text-emerald-300'
+                        : item.trend_aligned
+                        ? 'bg-cyan-950/60 border-cyan-500/40 text-cyan-200'
+                        : 'bg-gray-800/80 border-gray-700 text-gray-300'
+                    }`}>
+                      <span className="truncate">{item.trend_status_label}</span>
+                      {typeof item.trend_net_adjustment === 'number' && item.trend_net_adjustment !== 0 && (
+                        <span className={`font-mono shrink-0 ${item.trend_net_adjustment > 0 ? 'text-emerald-300' : 'text-amber-300'}`}>
+                          {item.trend_net_adjustment > 0 ? '+' : ''}{item.trend_net_adjustment.toFixed(2)}
+                        </span>
+                      )}
+                    </div>
+                  )}
 
                   <div className="text-2xl font-extrabold text-yellow-400 flex items-center gap-2">
                     {isItemCash ? (
@@ -2977,8 +3024,10 @@ export default function ETFStrategyView({
               <th className="p-3 border-b border-gray-700 font-medium text-right">1일 수익률</th>
               <th className="p-3 border-b border-gray-700 font-medium text-right">5일 수익률</th>
               <th className="p-3 border-b border-gray-700 font-medium text-right">20일 수익률</th>
-              {criteria === 'sharpe' && <th className="p-3 border-b border-gray-700 font-medium text-right">모멘텀 총점</th>}
-              <th className="p-3 border-b border-gray-700 font-medium text-right">{criteria === 'sharpe' ? '샤프 지수' : '모멘텀 총점'}</th>
+              <th className="p-3 border-b border-gray-700 font-medium text-left">5MA·20MA 정배열 / 기울기</th>
+              {criteria === 'sharpe' && <th className="p-3 border-b border-gray-700 font-medium text-right">원점수(샤프)</th>}
+              <th className="p-3 border-b border-gray-700 font-medium text-right">추세보정</th>
+              <th className="p-3 border-b border-gray-700 font-medium text-right">최종 스코어</th>
             </tr>
           </thead>
           <tbody className="font-mono text-sm">
@@ -2997,11 +3046,40 @@ export default function ETFStrategyView({
                 <td className={`p-3 text-right ${etf.return_20d >= 0 ? 'text-green-500' : 'text-red-500'}`}>
                   {etf.return_20d > 0 ? '+' : ''}{etf.return_20d?.toFixed(2)}%
                 </td>
+                <td className="p-3 text-left font-sans text-xs">
+                  <div className="flex flex-col gap-0.5">
+                    <span className={`font-bold ${
+                      etf.is_trend_hold_protected
+                        ? 'text-emerald-300'
+                        : etf.trend_aligned
+                        ? 'text-cyan-300'
+                        : (etf.surge_switch_penalty || 0) > 0
+                        ? 'text-amber-300'
+                        : 'text-gray-400'
+                    }`}>
+                      {etf.trend_status_label || (etf.trend_aligned ? '📈 정배열 상승추세' : '⏸️ 추세 약화')}
+                    </span>
+                    {etf.ma5 !== undefined && etf.ma20 !== undefined && (
+                      <span className="font-mono text-[10px] text-gray-400">
+                        5MA {Number(etf.ma5).toFixed(2)} ({Number(etf.slope_ma5_pct || 0) >= 0 ? '+' : ''}{Number(etf.slope_ma5_pct || 0).toFixed(2)}%) / 20MA {Number(etf.ma20).toFixed(2)} ({Number(etf.slope_ma20_pct || 0) >= 0 ? '+' : ''}{Number(etf.slope_ma20_pct || 0).toFixed(2)}%)
+                      </span>
+                    )}
+                  </div>
+                </td>
                 {criteria === 'sharpe' && (
                   <td className="p-3 text-right text-gray-400">
-                    {etf.momentum_score.toFixed(2)}
+                    {Number(etf.base_score ?? etf.sharpe_ratio ?? 0).toFixed(2)}
                   </td>
                 )}
+                <td className={`p-3 text-right font-bold ${
+                  Number(etf.trend_net_adjustment || 0) > 0
+                    ? 'text-emerald-400'
+                    : Number(etf.trend_net_adjustment || 0) < 0
+                    ? 'text-amber-400'
+                    : 'text-gray-500'
+                }`}>
+                  {Number(etf.trend_net_adjustment || 0) > 0 ? '+' : ''}{Number(etf.trend_net_adjustment || 0).toFixed(2)}
+                </td>
                 <td className="p-3 text-right font-bold text-blue-300">
                   {etf.final_score.toFixed(2)}
                 </td>

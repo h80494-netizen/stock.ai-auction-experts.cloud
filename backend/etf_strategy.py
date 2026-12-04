@@ -317,7 +317,125 @@ def get_cached_etf_df(cache_key=None):
     return df
 
 
-def get_etf_strategy_results(criteria="momentum", top_n=1, w1=0.5, w5=0.3, w20=0.2, force_refresh=False, cash_threshold=10.0):
+def _calc_lin_slope_pct_matrix(ma_df: pd.DataFrame, window: int = 5) -> np.ndarray:
+    """
+    이동평균선(5MA/20MA)의 최근 window 거래일 선형회귀 기울기를 평균가 대비 %/일 단위로 산출합니다.
+    - 1일 단순 차분 대비 단기 하루 눌림(노이즈)에 흔들리지 않고 실질적인 우상향/우하향 추세를 판별합니다.
+    """
+    arr = ma_df.to_numpy(dtype=float)
+    out = np.full_like(arr, np.nan)
+    if arr.shape[0] < window:
+        return out
+    x = np.arange(window, dtype=float)
+    x_mean = x.mean()
+    x_var = float(((x - x_mean) ** 2).sum()) or 1.0
+    x_diff = (x - x_mean)[:, None]
+    for i in range(window - 1, arr.shape[0]):
+        y = arr[i - window + 1 : i + 1]
+        y_mean = np.mean(y, axis=0)
+        slope = np.sum(x_diff * (y - y_mean), axis=0) / x_var
+        denom = np.where(y_mean > 0, y_mean, 1.0)
+        out[i] = (slope / denom) * 100.0
+    return out
+
+
+def _compute_trend_hold_adjustment(
+    criteria: str,
+    close_val: float,
+    ma5_val: float,
+    ma20_val: float,
+    slope_ma5_pct: float,
+    slope_ma20_pct: float,
+    r1: float,
+    r20: float,
+    std_21d: float,
+    is_held: bool,
+    trend_hold_enabled: bool = True,
+):
+    """
+    5MA > 20MA & 5MA 기울기 > 0 & 20MA 기울기 > 0 정배열 상승추세 포지션 유지 가점과
+    단기 급등·고변동성 미보유 종목으로의 추격 스위칭 억제 페널티를 산출합니다.
+    """
+    trend_aligned = bool(
+        not math.isnan(ma5_val)
+        and not math.isnan(ma20_val)
+        and not math.isnan(slope_ma5_pct)
+        and not math.isnan(slope_ma20_pct)
+        and (ma5_val > ma20_val)
+        and (slope_ma5_pct > 0.0)
+        and (slope_ma20_pct > 0.0)
+    )
+    if not trend_hold_enabled:
+        return {
+            "trend_aligned": trend_aligned,
+            "trend_hold_bonus": 0.0,
+            "surge_switch_penalty": 0.0,
+            "net_adjustment": 0.0,
+            "keep_trend": False,
+            "trend_status_label": "📈 정배열 상승추세" if trend_aligned else "⏸️ 추세 혼조/약화",
+        }
+
+    # 샤프지수(보통 -3~+4)와 모멘텀(보통 -10~+15) 스케일 정합성 보정
+    scale = 1.0 if criteria == "sharpe" else 2.2
+    trend_hold_bonus = 0.0
+    surge_switch_penalty = 0.0
+    keep_trend = False
+
+    # 1) 5MA > 20MA & 양쪽 기울기 플러스 정배열 상승추세 가점
+    if trend_aligned:
+        trend_hold_bonus += 0.35 * scale
+        # 현재 보유 중인 포지션이 하루 급락(-3% 이하)이 아닌 정상 상승추세라면 강력한 포지션 유지 가점 부여
+        if is_held and r1 > -3.0:
+            trend_hold_bonus += 1.50 * scale
+            if r20 > 0.0:
+                keep_trend = True
+
+    # 2) 미보유 종목의 단기 급등/고변동성 스위칭 추격 위험 억제 페널티
+    is_surge_penalized = False
+    if not is_held:
+        disp5_pct = ((close_val - ma5_val) / ma5_val * 100.0) if (not math.isnan(ma5_val) and ma5_val > 0) else 0.0
+        if r1 > 2.2 or disp5_pct > 2.8:
+            surge_switch_penalty += 0.50 * scale * (1.0 + max(0.0, (r1 - 2.2) * 0.25))
+            is_surge_penalized = True
+        if not math.isnan(std_21d) and std_21d > 2.0:
+            surge_switch_penalty += 0.20 * scale * (std_21d - 2.0)
+
+    net_adj = round(trend_hold_bonus - surge_switch_penalty, 4)
+
+    if is_held and keep_trend:
+        status_label = "🛡️ 상승추세 포지션 유지 (5MA>20MA · 기울기+)"
+    elif is_held and trend_aligned:
+        status_label = "🛡️ 정배열 보유 유지 가점"
+    elif is_surge_penalized:
+        status_label = "⚠️ 단기급등 스위칭 억제"
+    elif trend_aligned:
+        status_label = "📈 정배열 상승추세 (5MA>20MA · 기울기+)"
+    elif not math.isnan(ma5_val) and not math.isnan(ma20_val) and ma5_val > ma20_val:
+        status_label = "↗️ 정배열 전환/숨고르기"
+    else:
+        status_label = "⏸️ 역배열/추세 약화"
+
+    return {
+        "trend_aligned": trend_aligned,
+        "trend_hold_bonus": round(trend_hold_bonus, 4),
+        "surge_switch_penalty": round(surge_switch_penalty, 4),
+        "net_adjustment": net_adj,
+        "keep_trend": keep_trend,
+        "trend_status_label": status_label,
+    }
+
+
+def get_etf_strategy_results(
+    criteria="momentum",
+    top_n=1,
+    w1=0.5,
+    w5=0.3,
+    w20=0.2,
+    force_refresh=False,
+    cash_threshold=10.0,
+    trend_hold_enabled=True,
+    held_tickers=None,
+):
     try:
         top_n = max(1, min(3, int(top_n)))
     except (ValueError, TypeError):
@@ -327,6 +445,8 @@ def get_etf_strategy_results(criteria="momentum", top_n=1, w1=0.5, w5=0.3, w20=0
         cash_threshold = float(cash_threshold)
     except (ValueError, TypeError):
         cash_threshold = 10.0
+
+    trend_hold_enabled = bool(trend_hold_enabled)
 
     if abs(w1) > 1.0 or abs(w5) > 1.0 or abs(w20) > 1.0:
         w1 = w1 / 100.0
@@ -345,6 +465,48 @@ def get_etf_strategy_results(criteria="momentum", top_n=1, w1=0.5, w5=0.3, w20=0
         df = get_cached_etf_df(_get_cache_key())
         if df is None or df.empty:
             return []
+
+    # 시뮬레이션 히스토리의 직전 거래일 보유 포지션을 연동하여 ETF 투자전략 선택과 100% 일관성 유지
+    effective_held = set()
+    if held_tickers:
+        effective_held = {str(t).strip().upper() for t in held_tickers if t and str(t).strip().upper() not in ("CASH", "WAITING")}
+    elif trend_hold_enabled:
+        try:
+            sim_ref = get_etf_simulation(
+                criteria=criteria,
+                top_n=top_n,
+                w1=w1,
+                w5=w5,
+                w20=w20,
+                cash_threshold=cash_threshold,
+                trend_hold_enabled=True,
+            )
+            sel_lists = sim_ref.get("selected_etf_list") if isinstance(sim_ref, dict) else None
+            if sel_lists and len(sel_lists) >= 2:
+                prev_day_picks = sel_lists[-2]
+                effective_held = {
+                    str(t).strip().upper()
+                    for t in prev_day_picks
+                    if t and str(t).strip().upper() not in ("CASH", "WAITING")
+                }
+        except Exception as e:
+            print(f"[ETF Strategy] Simulation prev-holding link notice: {e}")
+
+    # 5MA, 20MA 및 5거래일 선형회귀 기울기 산출을 위해 pivot 활용
+    pivot = get_cached_etf_pivot(cache_key)
+    ma5_map, ma20_map, s5_map, s20_map, std21_map = {}, {}, {}, {}, {}
+    if pivot is not None and len(pivot) >= 24:
+        ma5_df = pivot.rolling(5).mean()
+        ma20_df = pivot.rolling(20).mean()
+        s5_mat = _calc_lin_slope_pct_matrix(ma5_df, window=5)
+        s20_mat = _calc_lin_slope_pct_matrix(ma20_df, window=5)
+        std21_df = (pivot.pct_change() * 100.0).rolling(window=21).std()
+        for c_idx, tk in enumerate(pivot.columns):
+            ma5_map[tk] = float(ma5_df[tk].iloc[-1])
+            ma20_map[tk] = float(ma20_df[tk].iloc[-1])
+            s5_map[tk] = float(s5_mat[-1, c_idx])
+            s20_map[tk] = float(s20_mat[-1, c_idx])
+            std21_map[tk] = float(std21_df[tk].iloc[-1])
 
     results = []
     for ticker, name in ETF_TARGETS.items():
@@ -366,20 +528,42 @@ def get_etf_strategy_results(criteria="momentum", top_n=1, w1=0.5, w5=0.3, w20=0
 
         momentum_score = sanitize_val((return_1d * w1) + (return_5d * w5) + (return_20d * w20))
 
+        recent_closes = closes[-21:] if len(closes) >= 21 else closes
+        std_dev = float('nan')
+        if len(recent_closes) >= 2:
+            daily_ret = (recent_closes[1:] - recent_closes[:-1]) / recent_closes[:-1] * 100.0
+            std_dev = float(np.std(daily_ret, ddof=1)) if len(daily_ret) > 1 else 0.0
+
         sharpe_ratio = 0.0
         if criteria == "sharpe":
-            recent_closes = closes[-21:] if len(closes) >= 21 else closes
-            if len(recent_closes) >= 2:
-                daily_ret = (recent_closes[1:] - recent_closes[:-1]) / recent_closes[:-1] * 100.0
-                std_dev = float(np.std(daily_ret, ddof=1)) if len(daily_ret) > 1 else 0.0
-                if math.isnan(std_dev) or std_dev == 0:
-                    sharpe_ratio = momentum_score
-                else:
-                    sharpe_ratio = sanitize_val(momentum_score / std_dev)
+            if not math.isnan(std_dev) and std_dev > 0:
+                sharpe_ratio = sanitize_val(momentum_score / std_dev)
             else:
                 sharpe_ratio = momentum_score
 
-        final_score = sanitize_val(sharpe_ratio if criteria == "sharpe" else momentum_score)
+        base_score = sanitize_val(sharpe_ratio if criteria == "sharpe" else momentum_score)
+        ma5_val = ma5_map.get(ticker, float(np.mean(closes[-5:])))
+        ma20_val = ma20_map.get(ticker, float(np.mean(closes[-20:] if len(closes) >= 20 else closes)))
+        sl5_val = s5_map.get(ticker, 0.0)
+        sl20_val = s20_map.get(ticker, 0.0)
+        std_use = std21_map.get(ticker, std_dev)
+        is_held_prev = ticker in effective_held
+
+        trend_adj = _compute_trend_hold_adjustment(
+            criteria=criteria,
+            close_val=current_price,
+            ma5_val=ma5_val,
+            ma20_val=ma20_val,
+            slope_ma5_pct=sl5_val,
+            slope_ma20_pct=sl20_val,
+            r1=return_1d,
+            r20=return_20d,
+            std_21d=std_use,
+            is_held=is_held_prev,
+            trend_hold_enabled=trend_hold_enabled,
+        )
+
+        final_score = sanitize_val(base_score + trend_adj["net_adjustment"])
         annualized_return = sanitize_val(momentum_score * (252.0 / weighted_days))
 
         results.append({
@@ -393,7 +577,20 @@ def get_etf_strategy_results(criteria="momentum", top_n=1, w1=0.5, w5=0.3, w20=0
             "annualized_return": annualized_return,
             "cash_threshold": cash_threshold,
             "sharpe_ratio": sharpe_ratio,
+            "base_score": base_score,
             "final_score": final_score,
+            "ma5": round(sanitize_val(ma5_val), 2),
+            "ma20": round(sanitize_val(ma20_val), 2),
+            "slope_ma5_pct": round(sanitize_val(sl5_val), 3),
+            "slope_ma20_pct": round(sanitize_val(sl20_val), 3),
+            "trend_aligned": trend_adj["trend_aligned"],
+            "is_held_prev": is_held_prev,
+            "is_trend_hold_protected": trend_adj["keep_trend"],
+            "trend_hold_bonus": trend_adj["trend_hold_bonus"],
+            "surge_switch_penalty": trend_adj["surge_switch_penalty"],
+            "trend_net_adjustment": trend_adj["net_adjustment"],
+            "trend_status_label": trend_adj["trend_status_label"],
+            "trend_hold_enabled": trend_hold_enabled,
             "last_updated": dates[-1] if dates else "",
             "quote_updated_at": _LAST_LIVE_SYNC_KST or cache_key
         })
@@ -401,11 +598,12 @@ def get_etf_strategy_results(criteria="momentum", top_n=1, w1=0.5, w5=0.3, w20=0
     # Sort by final_score descending
     results = sorted(results, key=lambda x: x['final_score'], reverse=True)
 
-    # Assign ranks & recommended weights based on top_n & cash_threshold (연 cash_threshold% 이하 시 ETF 미선택 및 CASH 보유)
+    # Assign ranks & recommended weights based on top_n & cash_threshold (단, 상승추세 포지션 유지 보호 종목은 소폭 눌림 시에도 유지)
     equal_weight = 100.0 if top_n == 1 else (50.0 if top_n == 2 else 33.33)
     for idx, item in enumerate(results):
         item["rank"] = idx + 1
-        if idx < top_n and item["final_score"] > 0.0 and item["momentum_score"] > min_req_score:
+        passes_cash_filter = (item["final_score"] > 0.0 and item["momentum_score"] > min_req_score) or bool(item.get("is_trend_hold_protected"))
+        if idx < top_n and passes_cash_filter:
             item["is_selected"] = True
             item["recommended_weight"] = equal_weight
         else:
@@ -497,7 +695,17 @@ def get_kospi_aligned_series(dates: list) -> list:
         return [100.0] * len(dates)
 
 
-def get_etf_simulation(criteria="momentum", top_n=1, w1=0.5, w5=0.3, w20=0.2, pivot=None, precalc=None, cash_threshold=10.0):
+def get_etf_simulation(
+    criteria="momentum",
+    top_n=1,
+    w1=0.5,
+    w5=0.3,
+    w20=0.2,
+    pivot=None,
+    precalc=None,
+    cash_threshold=10.0,
+    trend_hold_enabled=True,
+):
     try:
         top_n = max(1, min(3, int(top_n)))
     except (ValueError, TypeError):
@@ -507,6 +715,8 @@ def get_etf_simulation(criteria="momentum", top_n=1, w1=0.5, w5=0.3, w20=0.2, pi
         cash_threshold = float(cash_threshold)
     except (ValueError, TypeError):
         cash_threshold = 10.0
+
+    trend_hold_enabled = bool(trend_hold_enabled)
 
     if abs(w1) > 1.0 or abs(w5) > 1.0 or abs(w20) > 1.0:
         w1 = w1 / 100.0
@@ -525,6 +735,7 @@ def get_etf_simulation(criteria="momentum", top_n=1, w1=0.5, w5=0.3, w20=0.2, pi
         round(float(w5), 4),
         round(float(w20), 4),
         round(float(cash_threshold), 2),
+        bool(trend_hold_enabled),
     )
     if pivot is None and precalc is None and sim_cache_sig in _SIM_RESULT_CACHE:
         return _SIM_RESULT_CACHE[sim_cache_sig]
@@ -563,20 +774,32 @@ def get_etf_simulation(criteria="momentum", top_n=1, w1=0.5, w5=0.3, w20=0.2, pi
         r5_arr = precalc.get('r5_arr')
         r20_arr = precalc.get('r20_arr')
         rstd_arr = precalc.get('rstd_arr')
+        ma5_arr = precalc.get('ma5_arr')
+        ma20_arr = precalc.get('ma20_arr')
+        s5_arr = precalc.get('s5_arr')
+        s20_arr = precalc.get('s20_arr')
     else:
         r1_arr = (pivot.pct_change(1) * 100.0).to_numpy(dtype=float)
         r5_arr = (pivot.pct_change(5) * 100.0).to_numpy(dtype=float)
         r20_arr = (pivot.pct_change(20) * 100.0).to_numpy(dtype=float)
-        rstd_arr = ((pivot.pct_change() * 100.0).rolling(window=21).std()).to_numpy(dtype=float) if criteria == "sharpe" else None
+        rstd_arr = ((pivot.pct_change() * 100.0).rolling(window=21).std()).to_numpy(dtype=float)
+        ma5_df = pivot.rolling(5).mean()
+        ma20_df = pivot.rolling(20).mean()
+        ma5_arr = ma5_df.to_numpy(dtype=float)
+        ma20_arr = ma20_df.to_numpy(dtype=float)
+        s5_arr = _calc_lin_slope_pct_matrix(ma5_df, window=5)
+        s20_arr = _calc_lin_slope_pct_matrix(ma20_df, window=5)
 
     strategy_returns = [100.0] * n_dates
     selected_etf = [""] * n_dates
     selected_etf_lists = [[] for _ in range(n_dates)]
+    trend_hold_flags = [False] * n_dates
     current_targets = []
     use_sharpe = (criteria == "sharpe" and rstd_arr is not None)
+    warmup_idx = 24 if trend_hold_enabled else 21
 
     for i in range(n_dates):
-        if i < 21:
+        if i < warmup_idx:
             selected_etf[i] = "Waiting"
             selected_etf_lists[i] = ["Waiting"]
             continue
@@ -585,9 +808,15 @@ def get_etf_simulation(criteria="momentum", top_n=1, w1=0.5, w5=0.3, w20=0.2, pi
         r1_row = r1_arr[i]
         r5_row = r5_arr[i]
         r20_row = r20_arr[i]
-        std_row = rstd_arr[i] if use_sharpe else None
+        std_row = rstd_arr[i] if rstd_arr is not None else None
+        ma5_row = ma5_arr[i] if ma5_arr is not None else None
+        ma20_row = ma20_arr[i] if ma20_arr is not None else None
+        s5_row = s5_arr[i] if s5_arr is not None else None
+        s20_row = s20_arr[i] if s20_arr is not None else None
+        close_row = pivot_arr[i]
 
         for c_idx in range(n_cols):
+            tkr = cols[c_idx]
             r1 = r1_row[c_idx]
             r5 = r5_row[c_idx]
             r20 = r20_row[c_idx]
@@ -595,29 +824,52 @@ def get_etf_simulation(criteria="momentum", top_n=1, w1=0.5, w5=0.3, w20=0.2, pi
                 continue
 
             score = (r1 * w1) + (r5 * w5) + (r20 * w20)
-            final_score = score
-            if use_sharpe:
-                std_dev = std_row[c_idx]
-                if not math.isnan(std_dev) and std_dev > 0:
-                    final_score = score / std_dev
+            std_dev = std_row[c_idx] if std_row is not None else float('nan')
+            base_score = score
+            if use_sharpe and not math.isnan(std_dev) and std_dev > 0:
+                base_score = score / std_dev
 
-            scores.append((cols[c_idx], final_score, score))
+            is_held = tkr in current_targets
+            keep_trend = False
+            final_score = base_score
+            if trend_hold_enabled and ma5_row is not None and ma20_row is not None and s5_row is not None and s20_row is not None:
+                adj = _compute_trend_hold_adjustment(
+                    criteria=criteria,
+                    close_val=float(close_row[c_idx]),
+                    ma5_val=float(ma5_row[c_idx]),
+                    ma20_val=float(ma20_row[c_idx]),
+                    slope_ma5_pct=float(s5_row[c_idx]),
+                    slope_ma20_pct=float(s20_row[c_idx]),
+                    r1=float(r1),
+                    r20=float(r20),
+                    std_21d=float(std_dev),
+                    is_held=is_held,
+                    trend_hold_enabled=True,
+                )
+                final_score = base_score + adj["net_adjustment"]
+                keep_trend = bool(adj["keep_trend"])
+
+            scores.append((tkr, final_score, score, keep_trend))
 
         scores.sort(key=lambda x: x[1], reverse=True)
 
         top_candidates = scores[:top_n]
         selected_tickers = []
-        for tkr, scr, raw_mom_score in top_candidates:
-            if scr <= 0.0 or raw_mom_score <= min_req_score:
+        day_hold_protected = False
+        for tkr, scr, raw_mom_score, keep_trend in top_candidates:
+            if (scr <= 0.0 or raw_mom_score <= min_req_score) and not keep_trend:
                 selected_tickers.append("CASH")
             else:
                 selected_tickers.append(tkr)
+                if keep_trend:
+                    day_hold_protected = True
 
         while len(selected_tickers) < top_n:
             selected_tickers.append("CASH")
 
         selected_etf[i] = ", ".join(selected_tickers)
         selected_etf_lists[i] = selected_tickers
+        trend_hold_flags[i] = day_hold_protected
 
         if current_targets:
             port_ret = 0.0
@@ -649,6 +901,8 @@ def get_etf_simulation(criteria="momentum", top_n=1, w1=0.5, w5=0.3, w20=0.2, pi
         "kospi": kospi_series,
         "selected_etf": selected_etf,
         "selected_etf_list": selected_etf_lists,
+        "trend_hold_flags": trend_hold_flags,
+        "trend_hold_enabled": trend_hold_enabled,
         "etfs": etf_normalized,
         "etf_prices": etf_raw_prices,
     }
@@ -658,7 +912,7 @@ def get_etf_simulation(criteria="momentum", top_n=1, w1=0.5, w5=0.3, w20=0.2, pi
     return result_obj
 
 
-def run_bulk_simulation(criteria="momentum", top_n=1, cash_threshold=10.0):
+def run_bulk_simulation(criteria="momentum", top_n=1, cash_threshold=10.0, trend_hold_enabled=True):
     try:
         top_n = max(1, min(3, int(top_n)))
     except (ValueError, TypeError):
@@ -669,9 +923,11 @@ def run_bulk_simulation(criteria="momentum", top_n=1, cash_threshold=10.0):
     except (ValueError, TypeError):
         cash_threshold = 10.0
 
+    trend_hold_enabled = bool(trend_hold_enabled)
+
     check_and_update_etf_data(force_live=False)
     cache_key = _get_cache_key()
-    bulk_cache_sig = (cache_key, str(criteria), int(top_n), round(float(cash_threshold), 2))
+    bulk_cache_sig = (cache_key, str(criteria), int(top_n), round(float(cash_threshold), 2), bool(trend_hold_enabled))
     if bulk_cache_sig in _BULK_MODELS_CACHE:
         return _BULK_MODELS_CACHE[bulk_cache_sig]
 
@@ -692,14 +948,20 @@ def run_bulk_simulation(criteria="momentum", top_n=1, cash_threshold=10.0):
         else:
             etf_norm[ticker] = [100.0] * len(dates)
 
-    # Pre-calculate NumPy arrays once for all 26 models
+    # Pre-calculate NumPy arrays once for all 26 models (including 5MA/20MA & 5d linear slopes)
+    ma5_df = pivot.rolling(5).mean()
+    ma20_df = pivot.rolling(20).mean()
     precalc = {
         'pivot_arr': pivot_arr,
         'etf_norm': etf_norm,
         'r1_arr': (pivot.pct_change(1) * 100.0).to_numpy(dtype=float),
         'r5_arr': (pivot.pct_change(5) * 100.0).to_numpy(dtype=float),
         'r20_arr': (pivot.pct_change(20) * 100.0).to_numpy(dtype=float),
-        'rstd_arr': ((pivot.pct_change() * 100.0).rolling(window=21).std()).to_numpy(dtype=float) if criteria == "sharpe" else None,
+        'rstd_arr': ((pivot.pct_change() * 100.0).rolling(window=21).std()).to_numpy(dtype=float),
+        'ma5_arr': ma5_df.to_numpy(dtype=float),
+        'ma20_arr': ma20_df.to_numpy(dtype=float),
+        's5_arr': _calc_lin_slope_pct_matrix(ma5_df, window=5),
+        's20_arr': _calc_lin_slope_pct_matrix(ma20_df, window=5),
         'kospi': kospi_aligned,
     }
 
@@ -785,7 +1047,17 @@ def run_bulk_simulation(criteria="momentum", top_n=1, cash_threshold=10.0):
         w5 = w5_pct / 100.0
         w20 = w20_pct / 100.0
         
-        sim_data = get_etf_simulation(criteria, top_n, w1, w5, w20, pivot=pivot, precalc=precalc, cash_threshold=cash_threshold)
+        sim_data = get_etf_simulation(
+            criteria,
+            top_n,
+            w1,
+            w5,
+            w20,
+            pivot=pivot,
+            precalc=precalc,
+            cash_threshold=cash_threshold,
+            trend_hold_enabled=trend_hold_enabled,
+        )
         
         if not sim_data or not sim_data.get('dates'):
             continue

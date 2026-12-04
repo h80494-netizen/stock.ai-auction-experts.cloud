@@ -572,6 +572,7 @@ async def get_etf_strategy(
     w20: float = 0.2,
     force_refresh: bool = False,
     cash_threshold: float = 10.0,
+    trend_hold_enabled: bool = True,
 ):
     from etf_strategy import get_etf_strategy_results
     results = await asyncio.to_thread(
@@ -583,6 +584,7 @@ async def get_etf_strategy(
         w20,
         force_refresh,
         cash_threshold,
+        trend_hold_enabled,
     )
     return results
 
@@ -696,6 +698,7 @@ async def get_etf_sim(
     w5: float = 0.3,
     w20: float = 0.2,
     cash_threshold: float = 10.0,
+    trend_hold_enabled: bool = True,
 ):
     from etf_strategy import get_etf_simulation
     return await asyncio.to_thread(
@@ -708,6 +711,7 @@ async def get_etf_sim(
         None,
         None,
         cash_threshold,
+        trend_hold_enabled,
     )
 
 @app.get("/api/etf/simulation-models")
@@ -715,6 +719,7 @@ async def api_get_etf_simulation_models(
     criteria: str = "momentum",
     top_n: int = 1,
     cash_threshold: float = 10.0,
+    trend_hold_enabled: bool = True,
 ):
     from etf_strategy import run_bulk_simulation
     return await asyncio.to_thread(
@@ -722,6 +727,7 @@ async def api_get_etf_simulation_models(
         criteria,
         top_n,
         cash_threshold,
+        trend_hold_enabled,
     )
 
 class ModelSwapRequest(BaseModel):

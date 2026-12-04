@@ -193,12 +193,25 @@ export default function ETFSimulationHistoryView({ etfWeights, setEtfWeights }: 
     }
     return '10';
   });
+  const [trendHoldEnabled, setTrendHoldEnabled] = useState<boolean>(() => {
+    if (typeof window !== 'undefined') {
+      const saved = localStorage.getItem('etf_trend_hold_enabled');
+      if (saved !== null) return saved === 'true';
+    }
+    return true;
+  });
 
   useEffect(() => {
     if (typeof window !== 'undefined') {
       localStorage.setItem('etf_cash_threshold_annual', String(cashThreshold));
     }
   }, [cashThreshold]);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      localStorage.setItem('etf_trend_hold_enabled', String(trendHoldEnabled));
+    }
+  }, [trendHoldEnabled]);
 
   // 26 Models Simulator States (21 추세추종 + 5 역추세·횡보·방어)
   const [models, setModels] = useState<any[]>([]);
@@ -225,12 +238,12 @@ export default function ETFSimulationHistoryView({ etfWeights, setEtfWeights }: 
     }
   }, [selectedModelIdx, models, setEtfWeights]);
 
-  const handleRunSimulator = async (currentCriteria = criteria, currentCashTh = cashThreshold) => {
+  const handleRunSimulator = async (currentCriteria = criteria, currentCashTh = cashThreshold, currentTrendHold = trendHoldEnabled) => {
     setRunningSimulator(true);
     setModels([]);
     setSelectedModelIdx(-1);
     try {
-      const res = await fetch(`/api/etf/simulation-models?criteria=${currentCriteria}&top_n=1&cash_threshold=${currentCashTh}`);
+      const res = await fetch(`/api/etf/simulation-models?criteria=${currentCriteria}&top_n=1&cash_threshold=${currentCashTh}&trend_hold_enabled=${currentTrendHold}`);
       if (res.ok) {
         const json = await res.json();
         setModels(Array.isArray(json) ? json : []);
@@ -250,7 +263,7 @@ export default function ETFSimulationHistoryView({ etfWeights, setEtfWeights }: 
         const w1 = etfWeights?.w1 ?? 0.5;
         const w5 = etfWeights?.w5 ?? 0.3;
         const w20 = etfWeights?.w20 ?? 0.2;
-        const res = await fetch(`/api/etf/simulation?criteria=${criteria}&top_n=1&w1=${w1}&w5=${w5}&w20=${w20}&cash_threshold=${cashThreshold}&t=${Date.now()}`);
+        const res = await fetch(`/api/etf/simulation?criteria=${criteria}&top_n=1&w1=${w1}&w5=${w5}&w20=${w20}&cash_threshold=${cashThreshold}&trend_hold_enabled=${trendHoldEnabled}&t=${Date.now()}`);
         if (!res.ok) throw new Error('API Error');
         const json = await res.json();
         setSimData(json);
@@ -261,8 +274,8 @@ export default function ETFSimulationHistoryView({ etfWeights, setEtfWeights }: 
       }
     };
     fetchData();
-    handleRunSimulator(criteria, cashThreshold);
-  }, [criteria, etfWeights, cashThreshold]);
+    handleRunSimulator(criteria, cashThreshold, trendHoldEnabled);
+  }, [criteria, etfWeights, cashThreshold, trendHoldEnabled]);
 
   // 시뮬레이션 데이터의 최신 날짜 기준으로 Walk-Forward 분할 날짜 계산
   const wfDateBounds = useMemo(() => {
@@ -803,6 +816,21 @@ export default function ETFSimulationHistoryView({ etfWeights, setEtfWeights }: 
               최상위 1종목 (100% 집중)
             </span>
           </div>
+
+          {/* 5MA·20MA 정배열 기울기(+) 포지션 유지 & 급등 스위칭 억제 토글 */}
+          <button
+            type="button"
+            onClick={() => setTrendHoldEnabled((prev) => !prev)}
+            title="5일선이 20일선 위에 있고 두 이평선 기울기가 모두 플러스(+)인 상승추세 시 포지션 유지 가점을 부여하고 단기 급등·고변동성 스위칭을 억제합니다."
+            className={`px-3 py-1.5 rounded-lg text-xs font-extrabold border transition-all shadow cursor-pointer flex items-center gap-1.5 ${
+              trendHoldEnabled
+                ? 'bg-emerald-900/80 border-emerald-400/70 text-emerald-200 hover:bg-emerald-800/80'
+                : 'bg-gray-900 border-gray-700 text-gray-400 hover:text-white'
+            }`}
+          >
+            <span>{trendHoldEnabled ? '🛡️' : '⚪'}</span>
+            <span>5MA·20MA 정배열 추세유지 {trendHoldEnabled ? 'ON' : 'OFF'}</span>
+          </button>
 
           {/* CASH 보유 기준 연수익률(%) 입력창 (디폴트 연 10% 이하 시 CASH 보유) */}
           <div className="bg-gray-900 px-3 py-1.5 rounded-lg flex items-center gap-1.5 border border-amber-500/50 shadow">

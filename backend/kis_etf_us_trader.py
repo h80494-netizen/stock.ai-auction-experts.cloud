@@ -628,8 +628,12 @@ def get_current_etf_signal(
         w1=use_w1,
         w5=use_w5,
         w20=use_w20,
+        trend_hold_enabled=True,
     )
-    valid_items = [it for it in ranked[:use_top_n] if float(it.get("final_score", 0.0)) > 0.0]
+    valid_items = [
+        it for it in ranked[:use_top_n]
+        if bool(it.get("is_selected")) or float(it.get("final_score", 0.0)) > 0.0
+    ]
     n_selected = max(1, len(valid_items))
 
     target_tickers: List[str] = []
@@ -662,8 +666,18 @@ def get_current_etf_signal(
                 "current_price_usd": cur_p_usd,
                 "current_price_krw": q_calc["price_krw"],
                 "final_score": round(float(item.get("final_score", 0.0)), 3),
+                "base_score": round(float(item.get("base_score", item.get("final_score", 0.0))), 3),
                 "momentum_score": round(float(item.get("momentum_score", 0.0)), 3),
                 "sharpe_ratio": round(float(item.get("sharpe_ratio", 0.0)), 3),
+                "ma5": item.get("ma5"),
+                "ma20": item.get("ma20"),
+                "slope_ma5_pct": item.get("slope_ma5_pct"),
+                "slope_ma20_pct": item.get("slope_ma20_pct"),
+                "trend_aligned": bool(item.get("trend_aligned", False)),
+                "is_trend_hold_protected": bool(item.get("is_trend_hold_protected", False)),
+                "trend_hold_bonus": item.get("trend_hold_bonus", 0.0),
+                "surge_switch_penalty": item.get("surge_switch_penalty", 0.0),
+                "trend_status_label": item.get("trend_status_label", ""),
                 "order_qty": q_calc["order_qty"],
                 "allocated_budget_krw": q_calc["allocated_budget_krw"],
                 "allocated_budget_usd": q_calc["allocated_budget_usd"],
