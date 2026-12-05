@@ -11,6 +11,7 @@ interface PrivateAccessGateProps {
 export default function PrivateAccessGate({ onAuthenticate }: PrivateAccessGateProps) {
   const [loginId, setLoginId] = useState('');
   const [password, setPassword] = useState('');
+  const [inputsUnlocked, setInputsUnlocked] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [statusNotice, setStatusNotice] = useState('');
   const [isLoading, setIsLoading] = useState(false);
@@ -389,11 +390,25 @@ export default function PrivateAccessGate({ onAuthenticate }: PrivateAccessGateP
           </ul>
         </div>
 
-        {/* Login Input Form (ID + Password) */}
-        <form onSubmit={handleLogin} className="space-y-3 pt-1">
+        {/* Login Input Form (ID + Password) — 브라우저 자동완성 차단하여 초기 화면 완전 공란 유지 */}
+        <form onSubmit={handleLogin} autoComplete="off" className="space-y-3 pt-1 relative">
+          {/* Chrome/Edge 비밀번호 관리자 자동완성 차단용 숨김 더미 필드 */}
+          <div aria-hidden="true" className="absolute -left-[9999px] top-0 w-0 h-0 overflow-hidden opacity-0 pointer-events-none">
+            <input type="text" name="fake_username_decoy" autoComplete="username" tabIndex={-1} readOnly value="" />
+            <input type="password" name="fake_password_decoy" autoComplete="current-password" tabIndex={-1} readOnly value="" />
+          </div>
+
           <div>
             <input
               type="text"
+              name="stock_login_id_manual"
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
+              readOnly={!inputsUnlocked}
+              onFocus={() => setInputsUnlocked(true)}
+              onMouseDown={() => setInputsUnlocked(true)}
               placeholder="아이디 (ID) 입력"
               value={loginId}
               onChange={(e) => setLoginId(e.target.value)}
@@ -403,11 +418,15 @@ export default function PrivateAccessGate({ onAuthenticate }: PrivateAccessGateP
           <div>
             <input
               type="password"
+              name="stock_login_pw_manual"
+              autoComplete="new-password"
+              readOnly={!inputsUnlocked}
+              onFocus={() => setInputsUnlocked(true)}
+              onMouseDown={() => setInputsUnlocked(true)}
               placeholder="비밀번호 (Password) 입력"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               className="w-full bg-[#1b1c23] border border-gray-700/80 focus:border-cyan-500 rounded-xl px-4 py-3 text-sm text-white placeholder-gray-500 outline-none transition-all shadow-inner font-mono"
-              autoFocus
             />
           </div>
 
