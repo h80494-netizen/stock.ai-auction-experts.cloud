@@ -92,7 +92,7 @@ export default function TetrisScreenerView({
   const [sectorTaxonomyMode, setSectorTaxonomyMode] = useState<'MAJOR' | 'SUB_SECTOR'>('MAJOR');
   const [bypassValuationFilters, setBypassValuationFilters] = useState<boolean>(false);
   const [stockSearchQuery, setStockSearchQuery] = useState<string>('');
-  const [colorMode, setColorMode] = useState<'SECTOR' | 'ROE_STATUS'>('SECTOR');
+  const [colorMode, setColorMode] = useState<'FOREIGN_5D' | 'SECTOR' | 'ROE_STATUS'>('FOREIGN_5D');
   const [useMcapBubbleSize, setUseMcapBubbleSize] = useState<boolean>(true);
   const [trimOutliers5Pct, setTrimOutliers5Pct] = useState<boolean>(true); // 차트 내 극단값(PER, ROE, ΔROE, PBR) 상하위 5% 제거 (기본 ON)
   const [sortBy, setSortBy] = useState<string>('NAME_ASC');
@@ -193,14 +193,16 @@ export default function TetrisScreenerView({
     sort_by: sortBy,
   });
 
-  const toggleMcapTier = (tier: 'LARGE' | 'MID' | 'SMALL') => {
+  const selectMcapTier = (mode: 'ALL' | 'LARGE' | 'MID' | 'SMALL') => {
+    const nextTiers: Array<'LARGE' | 'MID' | 'SMALL'> =
+      mode === 'ALL' ? ['LARGE', 'MID', 'SMALL'] : [mode];
     setUseMcapTier(true);
-    setMcapTiers((prev) => {
-      if (prev.includes(tier)) {
-        const next = prev.filter((t) => t !== tier);
-        return next.length > 0 ? next : [tier];
-      }
-      return [...prev, tier];
+    setMcapTiers(nextTiers);
+    setZoomPercent(100);
+    setAnchorPoint(null);
+    executeScreener({
+      use_mcap_tier: true,
+      mcap_tiers: nextTiers,
     });
   };
 
@@ -693,6 +695,35 @@ export default function TetrisScreenerView({
           String(it.business_desc || '').toLowerCase().includes(q)
       );
     }
+    // ④ 시가총액 규모(대형주/중형주/소형주) 실시간 필터링 (특정 섹터 선택 상태에서도 대형주만 클릭 시 대형주만 표시)
+    if (useMcapTier && mcapTiers.length > 0 && mcapTiers.length < 3) {
+      base = base.filter((it: any) => {
+        const cap = Number(it.market_cap_eok || 0);
+        const tier = it.mcap_tier || (cap >= 10000 ? 'LARGE' : cap >= 2000 ? 'MID' : 'SMALL');
+        return mcapTiers.includes(tier);
+      });
+    }
+    // ⑥ 외국인 순매수 강도(20D/5D 시총대비 & 가속) 실시간 필터링
+    if (useForeignIntensity && !bypassValuationFilters) {
+      base = base.filter((it: any) => {
+        const f20 = Number(it.foreign_intensity_20d_pct ?? 0);
+        const f5 = Number(it.foreign_intensity_5d_pct ?? 0);
+        const fChg = Number(it.foreign_intensity_change_pct ?? 0);
+        if (foreignMode === 'BOTH_20D_5D') {
+          return f20 >= minForeign20dPct && f5 >= minForeign5dPct;
+        }
+        if (foreignMode === 'ACCEL_5D') {
+          return f5 >= Math.max(0.01, minForeign5dPct) && fChg >= 0;
+        }
+        if (foreignMode === 'ONLY_20D') {
+          return f20 >= minForeign20dPct;
+        }
+        if (foreignMode === 'ONLY_5D') {
+          return f5 >= minForeign5dPct;
+        }
+        return true;
+      });
+    }
     if (turnaroundFilter === 'TURNAROUND_PROFIT') {
       base = base.filter(
         (it: any) =>
@@ -788,6 +819,165 @@ export default function TetrisScreenerView({
     sectorTaxonomyMode,
     bypassValuationFilters,
     stockSearchQuery,
+    useMcapTier,
+    mcapTiers,
+    useForeignIntensity,
+    foreignMode,
+    minForeign20dPct,
+    minForeign5dPct,
+  ]);
+
+  // ★ 산점도 차트와 하단 'ROE/PBR 저평가·실적개선 발굴 종목 리스트'가 100% 동일한 표기 종목을 공유하도록 상위에서 계산
+  const chartPlotState = useMemo(() => {
+    const rawCandidateItems = filteredResults.slice(0, 350);
+
+    const getPercentileBounds = (arr: number[], lowPct = 0.05, highPct = 0.95) => {
+      if (arr.length < 10) {
+        return {
+          lo: arr.length ? Math.min(...arr) : -999999,
+          hi: arr.length ? Math.max(...arr) : 999999,
+        };
+      }
+      const sorted = [...arr].sort((a, b) => a - b);
+      const loIdx = Math.max(0, Math.floor(sorted.length * lowPct));
+      const hiIdx = Math.min(sorted.length - 1, Math.ceil(sorted.length * highPct) - 1);
+      return { lo: sorted[loIdx], hi: sorted[hiIdx] };
+    };
+
+    let plotItems = rawCandidateItems;
+    let trimmedOutlierCount = 0;
+
+    if (trimOutliers5Pct && rawCandidateItems.length >= 12) {
+      const roeBounds = getPercentileBounds(
+        rawCandidateItems.map((it: any) => Number(it.roe) || 0),
+        0.05,
+        0.95
+      );
+      const qoqRoeBounds = getPercentileBounds(
+        rawCandidateItems.map((it: any) => Number(it.qoq_roe_diff) || 0),
+        0.05,
+        0.95
+      );
+      const pbrBounds = getPercentileBounds(
+        rawCandidateItems.map((it: any) => Number(it.pbr) || 0).filter((v) => v > 0),
+        0.02,
+        0.95
+      );
+      const validPers = rawCandidateItems
+        .map((it: any) => Number(it.per) || 0)
+        .filter((v) => v > 0);
+      const perBounds = getPercentileBounds(validPers, 0.02, 0.95);
+
+      const trimmed = rawCandidateItems.filter((it: any) => {
+        const rVal = Number(it.roe) || 0;
+        const qrVal = Number(it.qoq_roe_diff) || 0;
+        const pbrVal = Number(it.pbr) || 0;
+        const perVal = Number(it.per) || 0;
+
+        if (rVal < roeBounds.lo || rVal > roeBounds.hi) return false;
+        if (qrVal < qoqRoeBounds.lo || qrVal > qoqRoeBounds.hi) return false;
+        if (pbrVal > pbrBounds.hi) return false;
+        if (perVal > 0 && validPers.length >= 12 && perVal > Math.max(250, perBounds.hi)) return false;
+        return true;
+      });
+
+      if (trimmed.length >= 5) {
+        trimmedOutlierCount = rawCandidateItems.length - trimmed.length;
+        plotItems = trimmed;
+      }
+    }
+
+    const isDualTrajectoryActive = showQoqTrajectory || onlyUpwardSlope || roeFilterMode === 'GROWTH_UPWARD';
+
+    const curPbrVals = plotItems.map((it: any) => Number(it.pbr) || 0).filter((v) => v > 0);
+    const maxCurPbr = curPbrVals.length ? Math.max(...curPbrVals) : 5.0;
+    const prevPbrVals = isDualTrajectoryActive
+      ? plotItems
+          .map((it: any) => Number(it.prev_q_pbr) || 0)
+          .filter((v) => v > 0 && v <= maxCurPbr * 1.15)
+      : [];
+    const allXForAxis = [...curPbrVals, ...prevPbrVals];
+
+    const curRoeVals = plotItems.map((it: any) => Number(it.roe) || 0);
+    const minCurRoe = curRoeVals.length ? Math.min(...curRoeVals) : -15;
+    const maxCurRoe = curRoeVals.length ? Math.max(...curRoeVals) : 40;
+    const prevRoeVals = isDualTrajectoryActive
+      ? plotItems
+          .map((it: any) => Number(it.prev_q_roe) || 0)
+          .filter((v) => v >= minCurRoe - 5 && v <= maxCurRoe + 5)
+      : [];
+    const allYForAxis = [...curRoeVals, ...prevRoeVals];
+
+    const minXRaw = allXForAxis.length ? Math.min(...allXForAxis, 0.15) : 0.1;
+    const maxXRaw = allXForAxis.length ? Math.max(...allXForAxis, 1.05) : 1.5;
+    const defaultXMin = Math.max(0, Number((minXRaw - 0.06).toFixed(2)));
+    const defaultXMax = Number((maxXRaw + Math.max(0.1, (maxXRaw - minXRaw) * 0.1)).toFixed(2));
+
+    const minYRaw = allYForAxis.length ? Math.min(...allYForAxis, 4) : 0;
+    const maxYRaw = allYForAxis.length ? Math.max(...allYForAxis, 22) : 35;
+    const defaultYMin = Number((minYRaw - Math.max(2, (maxYRaw - minYRaw) * 0.1)).toFixed(1));
+    const defaultYMax = Number((maxYRaw + Math.max(3, (maxYRaw - minYRaw) * 0.12)).toFixed(1));
+
+    const sortedPbr = [...curPbrVals].sort((a, b) => a - b);
+    const sortedRoe = [...curRoeVals].sort((a, b) => a - b);
+    const medianPbr = sortedPbr.length
+      ? Number(sortedPbr[Math.floor(sortedPbr.length * 0.45)].toFixed(2))
+      : Number(((defaultXMin + defaultXMax) / 2).toFixed(2));
+    const medianRoe = sortedRoe.length
+      ? Number(sortedRoe[Math.floor(sortedRoe.length * 0.5)].toFixed(1))
+      : Number(((defaultYMin + defaultYMax) / 2).toFixed(1));
+
+    const effectiveAnchor = anchorPoint || {
+      pbr: medianPbr,
+      roe: medianRoe,
+      label: '밀집 중심(자동)',
+    };
+
+    const baseXSpan = Math.max(0.1, defaultXMax - defaultXMin);
+    const baseYSpan = Math.max(4.0, defaultYMax - defaultYMin);
+    const safeZoomPct = Math.max(40, Math.min(1000, zoomPercent));
+    const scaleFactor = 100 / safeZoomPct;
+
+    let xMin = defaultXMin;
+    let xMax = defaultXMax;
+    let yMin = defaultYMin;
+    let yMax = defaultYMax;
+
+    if (safeZoomPct !== 100) {
+      const halfX = (baseXSpan * scaleFactor) / 2;
+      const halfY = (baseYSpan * scaleFactor) / 2;
+      xMin = Math.max(0, Number((effectiveAnchor.pbr - halfX).toFixed(3)));
+      xMax = Number((xMin + halfX * 2).toFixed(3));
+      yMin = Number((effectiveAnchor.roe - halfY).toFixed(2));
+      yMax = Number((effectiveAnchor.roe + halfY).toFixed(2));
+    }
+
+    // 실제로 현재 차트 좌표 영역 안에 그려지는 종목만 추출하여 하단 테이블과 100% 일치시킴
+    const visibleItems = plotItems.filter((it: any) => {
+      const pbrVal = Number(it.pbr) || 0;
+      const roeVal = Number(it.roe) || 0;
+      return pbrVal >= xMin && pbrVal <= xMax && roeVal >= yMin && roeVal <= yMax;
+    });
+
+    return {
+      plotItems,
+      visibleItems,
+      trimmedOutlierCount,
+      isDualTrajectoryActive,
+      effectiveAnchor,
+      xMin,
+      xMax,
+      yMin,
+      yMax,
+    };
+  }, [
+    filteredResults,
+    trimOutliers5Pct,
+    showQoqTrajectory,
+    onlyUpwardSlope,
+    roeFilterMode,
+    anchorPoint,
+    zoomPercent,
   ]);
 
   return (
@@ -1273,16 +1463,13 @@ export default function TetrisScreenerView({
               </span>
             </div>
             <p className="text-[11px] text-gray-400">
-              대형주(1조원↑) · 중형주(2천억~1조원) · 소형주(2천억원 미만) 복수 선택 분류
+              대형주(1조원↑) · 중형주(2천억~1조원) · 소형주(2천억원 미만) 클릭 시 해당 규모만 차트·리스트에 즉시 표시
             </p>
             <div className="grid grid-cols-4 gap-1.5 pt-1">
               <button
                 type="button"
                 disabled={!useMcapTier}
-                onClick={() => {
-                  setUseMcapTier(true);
-                  setMcapTiers(['LARGE', 'MID', 'SMALL']);
-                }}
+                onClick={() => selectMcapTier('ALL')}
                 className={`px-2 py-1.5 rounded-md text-[11px] font-extrabold border transition-all cursor-pointer ${
                   useMcapTier && mcapTiers.length === 3
                     ? 'bg-amber-500 text-slate-950 border-amber-300 shadow'
@@ -1294,41 +1481,41 @@ export default function TetrisScreenerView({
               <button
                 type="button"
                 disabled={!useMcapTier}
-                onClick={() => toggleMcapTier('LARGE')}
+                onClick={() => selectMcapTier('LARGE')}
                 className={`px-2 py-1.5 rounded-md text-[11px] font-extrabold border transition-all cursor-pointer flex flex-col items-center leading-tight ${
-                  useMcapTier && mcapTiers.includes('LARGE')
-                    ? 'bg-amber-900/80 text-amber-200 border-amber-400 shadow'
-                    : 'bg-gray-900 text-gray-400 border-gray-700 hover:border-amber-500/50'
+                  useMcapTier && mcapTiers.length === 1 && mcapTiers[0] === 'LARGE'
+                    ? 'bg-amber-600 text-white border-amber-300 shadow-lg ring-1 ring-amber-300'
+                    : 'bg-gray-900 text-gray-300 border-gray-700 hover:border-amber-500/60'
                 }`}
               >
                 <span>🏢 대형주</span>
-                <span className="text-[9px] font-mono opacity-80">≥1조원</span>
+                <span className="text-[9px] font-mono opacity-85">≥1조원</span>
               </button>
               <button
                 type="button"
                 disabled={!useMcapTier}
-                onClick={() => toggleMcapTier('MID')}
+                onClick={() => selectMcapTier('MID')}
                 className={`px-2 py-1.5 rounded-md text-[11px] font-extrabold border transition-all cursor-pointer flex flex-col items-center leading-tight ${
-                  useMcapTier && mcapTiers.includes('MID')
-                    ? 'bg-sky-900/80 text-sky-200 border-sky-400 shadow'
-                    : 'bg-gray-900 text-gray-400 border-gray-700 hover:border-sky-500/50'
+                  useMcapTier && mcapTiers.length === 1 && mcapTiers[0] === 'MID'
+                    ? 'bg-sky-600 text-white border-sky-300 shadow-lg ring-1 ring-sky-300'
+                    : 'bg-gray-900 text-gray-300 border-gray-700 hover:border-sky-500/60'
                 }`}
               >
                 <span>🏬 중형주</span>
-                <span className="text-[9px] font-mono opacity-80">2천억~1조</span>
+                <span className="text-[9px] font-mono opacity-85">2천억~1조</span>
               </button>
               <button
                 type="button"
                 disabled={!useMcapTier}
-                onClick={() => toggleMcapTier('SMALL')}
+                onClick={() => selectMcapTier('SMALL')}
                 className={`px-2 py-1.5 rounded-md text-[11px] font-extrabold border transition-all cursor-pointer flex flex-col items-center leading-tight ${
-                  useMcapTier && mcapTiers.includes('SMALL')
-                    ? 'bg-emerald-900/80 text-emerald-200 border-emerald-400 shadow'
-                    : 'bg-gray-900 text-gray-400 border-gray-700 hover:border-emerald-500/50'
+                  useMcapTier && mcapTiers.length === 1 && mcapTiers[0] === 'SMALL'
+                    ? 'bg-emerald-600 text-white border-emerald-300 shadow-lg ring-1 ring-emerald-300'
+                    : 'bg-gray-900 text-gray-300 border-gray-700 hover:border-emerald-500/60'
                 }`}
               >
                 <span>🏠 소형주</span>
-                <span className="text-[9px] font-mono opacity-80">&lt;2천억</span>
+                <span className="text-[9px] font-mono opacity-85">&lt;2천억</span>
               </button>
             </div>
           </div>
@@ -1443,6 +1630,10 @@ export default function TetrisScreenerView({
                   onClick={() => {
                     setUseForeignIntensity(true);
                     setForeignMode(m.id as any);
+                    executeScreener({
+                      use_foreign_intensity: true,
+                      foreign_mode: m.id,
+                    });
                   }}
                   className={`px-2 py-1 rounded text-[10px] font-extrabold border transition-all cursor-pointer truncate ${
                     useForeignIntensity && foreignMode === m.id
@@ -1522,132 +1713,15 @@ export default function TetrisScreenerView({
         const plotW = W - padL - padR;
         const plotH = H - padT - padB;
 
-        const rawCandidateItems = filteredResults.slice(0, 350);
-
-        // ✂️ 사용자 요청: 차트 내 극단값(PER, ROE, ROE 증가[ΔROE], PBR) 상하위 5%를 삭제해서 데이터가 제대로 넓게 보이도록 트리밍
-        const getPercentileBounds = (arr: number[], lowPct = 0.05, highPct = 0.95) => {
-          if (arr.length < 10) {
-            return {
-              lo: arr.length ? Math.min(...arr) : -999999,
-              hi: arr.length ? Math.max(...arr) : 999999,
-            };
-          }
-          const sorted = [...arr].sort((a, b) => a - b);
-          const loIdx = Math.max(0, Math.floor(sorted.length * lowPct));
-          const hiIdx = Math.min(sorted.length - 1, Math.ceil(sorted.length * highPct) - 1);
-          return { lo: sorted[loIdx], hi: sorted[hiIdx] };
-        };
-
-        let plotItems = rawCandidateItems;
-        let trimmedOutlierCount = 0;
-
-        if (trimOutliers5Pct && rawCandidateItems.length >= 12) {
-          const roeBounds = getPercentileBounds(
-            rawCandidateItems.map((it: any) => Number(it.roe) || 0),
-            0.05,
-            0.95
-          );
-          const qoqRoeBounds = getPercentileBounds(
-            rawCandidateItems.map((it: any) => Number(it.qoq_roe_diff) || 0),
-            0.05,
-            0.95
-          );
-          const pbrBounds = getPercentileBounds(
-            rawCandidateItems.map((it: any) => Number(it.pbr) || 0).filter((v) => v > 0),
-            0.02,
-            0.95
-          );
-          const validPers = rawCandidateItems
-            .map((it: any) => Number(it.per) || 0)
-            .filter((v) => v > 0);
-          const perBounds = getPercentileBounds(validPers, 0.02, 0.95);
-
-          const trimmed = rawCandidateItems.filter((it: any) => {
-            const rVal = Number(it.roe) || 0;
-            const qrVal = Number(it.qoq_roe_diff) || 0;
-            const pbrVal = Number(it.pbr) || 0;
-            const perVal = Number(it.per) || 0;
-
-            if (rVal < roeBounds.lo || rVal > roeBounds.hi) return false;
-            if (qrVal < qoqRoeBounds.lo || qrVal > qoqRoeBounds.hi) return false;
-            if (pbrVal > pbrBounds.hi) return false;
-            if (perVal > 0 && validPers.length >= 12 && perVal > Math.max(250, perBounds.hi)) return false;
-            return true;
-          });
-
-          if (trimmed.length >= 5) {
-            trimmedOutlierCount = rawCandidateItems.length - trimmed.length;
-            plotItems = trimmed;
-          }
-        }
-
-        const isDualTrajectoryActive = showQoqTrajectory || onlyUpwardSlope || roeFilterMode === 'GROWTH_UPWARD';
-
-        // 현재분기(25.4Q~26.3Q) 위치(pbr, roe)와 전분기(25.3Q~26.2Q) 위치(prev_q_pbr, prev_q_roe)를 동시에 표시하되,
-        // 전분기 값이 현재분기 트리밍 범위를 크게 벗어나 축을 찌그러뜨리지 않도록 축 범위 내의 전분기 값만 스케일에 반영
-        const curPbrVals = plotItems.map((it: any) => Number(it.pbr) || 0).filter((v) => v > 0);
-        const maxCurPbr = curPbrVals.length ? Math.max(...curPbrVals) : 5.0;
-        const prevPbrVals = isDualTrajectoryActive
-          ? plotItems
-              .map((it: any) => Number(it.prev_q_pbr) || 0)
-              .filter((v) => v > 0 && v <= maxCurPbr * 1.15)
-          : [];
-        const allXForAxis = [...curPbrVals, ...prevPbrVals];
-
-        const curRoeVals = plotItems.map((it: any) => Number(it.roe) || 0);
-        const minCurRoe = curRoeVals.length ? Math.min(...curRoeVals) : -15;
-        const maxCurRoe = curRoeVals.length ? Math.max(...curRoeVals) : 40;
-        const prevRoeVals = isDualTrajectoryActive
-          ? plotItems
-              .map((it: any) => Number(it.prev_q_roe) || 0)
-              .filter((v) => v >= minCurRoe - 5 && v <= maxCurRoe + 5)
-          : [];
-        const allYForAxis = [...curRoeVals, ...prevRoeVals];
-
-        const minXRaw = allXForAxis.length ? Math.min(...allXForAxis, 0.15) : 0.1;
-        const maxXRaw = allXForAxis.length ? Math.max(...allXForAxis, 1.05) : 1.5;
-        const defaultXMin = Math.max(0, Number((minXRaw - 0.06).toFixed(2)));
-        const defaultXMax = Number((maxXRaw + Math.max(0.1, (maxXRaw - minXRaw) * 0.1)).toFixed(2));
-
-        const minYRaw = allYForAxis.length ? Math.min(...allYForAxis, 4) : 0;
-        const maxYRaw = allYForAxis.length ? Math.max(...allYForAxis, 22) : 35;
-        const defaultYMin = Number((minYRaw - Math.max(2, (maxYRaw - minYRaw) * 0.1)).toFixed(1));
-        const defaultYMax = Number((maxYRaw + Math.max(3, (maxYRaw - minYRaw) * 0.12)).toFixed(1));
-
-        // 종목들의 중앙값(Median)을 기본 앵커(클릭 전 기본 기준점)로 계산
-        const sortedPbr = [...curPbrVals].sort((a, b) => a - b);
-        const sortedRoe = [...curRoeVals].sort((a, b) => a - b);
-        const medianPbr = sortedPbr.length
-          ? Number(sortedPbr[Math.floor(sortedPbr.length * 0.45)].toFixed(2))
-          : Number(((defaultXMin + defaultXMax) / 2).toFixed(2));
-        const medianRoe = sortedRoe.length
-          ? Number(sortedRoe[Math.floor(sortedRoe.length * 0.5)].toFixed(1))
-          : Number(((defaultYMin + defaultYMax) / 2).toFixed(1));
-
-        const effectiveAnchor = anchorPoint || {
-          pbr: medianPbr,
-          roe: medianRoe,
-          label: '밀집 중심(자동)',
-        };
-
-        const baseXSpan = Math.max(0.1, defaultXMax - defaultXMin);
-        const baseYSpan = Math.max(4.0, defaultYMax - defaultYMin);
-        const safeZoomPct = Math.max(40, Math.min(1000, zoomPercent));
-        const scaleFactor = 100 / safeZoomPct;
-
-        let xMin = defaultXMin;
-        let xMax = defaultXMax;
-        let yMin = defaultYMin;
-        let yMax = defaultYMax;
-
-        if (safeZoomPct !== 100) {
-          const halfX = (baseXSpan * scaleFactor) / 2;
-          const halfY = (baseYSpan * scaleFactor) / 2;
-          xMin = Math.max(0, Number((effectiveAnchor.pbr - halfX).toFixed(3)));
-          xMax = Number((xMin + halfX * 2).toFixed(3));
-          yMin = Number((effectiveAnchor.roe - halfY).toFixed(2));
-          yMax = Number((effectiveAnchor.roe + halfY).toFixed(2));
-        }
+        const {
+          plotItems,
+          trimmedOutlierCount,
+          effectiveAnchor,
+          xMin,
+          xMax,
+          yMin,
+          yMax,
+        } = chartPlotState;
 
         const xRange = Math.max(0.04, xMax - xMin);
         const yRange = Math.max(1.0, yMax - yMin);
@@ -1975,13 +2049,23 @@ export default function TetrisScreenerView({
                 <div className="flex items-center gap-1 bg-gray-900 border border-gray-700 rounded-lg p-1">
                   <button
                     type="button"
+                    onClick={() => setColorMode('FOREIGN_5D')}
+                    className={`px-2 py-1 rounded font-bold cursor-pointer ${colorMode === 'FOREIGN_5D'
+                      ? 'bg-rose-600 text-white shadow'
+                      : 'text-gray-400 hover:text-white'
+                      }`}
+                  >
+                    🔴🔵 5일 외국인 순매수(+빨강/-파랑)
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setColorMode('SECTOR')}
                     className={`px-2 py-1 rounded font-bold cursor-pointer ${colorMode === 'SECTOR'
                       ? 'bg-purple-600 text-white'
                       : 'text-gray-400 hover:text-white'
                       }`}
                   >
-                    🎨 섹터별 색상구분
+                    🎨 섹터별 색상
                   </button>
                   <button
                     type="button"
@@ -1991,7 +2075,7 @@ export default function TetrisScreenerView({
                       : 'text-gray-400 hover:text-white'
                       }`}
                   >
-                    🟢 ROE상태별 색상
+                    🟢 ROE상태별
                   </button>
                 </div>
 
@@ -2669,18 +2753,25 @@ export default function TetrisScreenerView({
                       it.roe_turnaround_type === 'TURNAROUND_LOSS' || (prevRoeVal > 0 && roeVal < 0);
                     const secName = getItemSectorLabel(it);
 
+                    const fNet5d = Number(it.foreign_net_5d_eok ?? 0);
                     const dotColor =
-                      colorMode === 'SECTOR'
-                        ? sectorColorMap[secName] || '#38bdf8'
-                        : isTurnaroundProfit
-                          ? '#facc15'
-                          : isTurnaroundLoss
-                            ? '#e879f9'
-                            : roeVal >= 10 && qoqRoe >= 1.0
-                              ? '#10b981'
-                              : roeVal >= 10
-                                ? '#38bdf8'
-                                : '#f59e0b';
+                      colorMode === 'FOREIGN_5D'
+                        ? fNet5d > 0
+                          ? '#ef4444'
+                          : fNet5d < 0
+                            ? '#3b82f6'
+                            : '#94a3b8'
+                        : colorMode === 'SECTOR'
+                          ? sectorColorMap[secName] || '#38bdf8'
+                          : isTurnaroundProfit
+                            ? '#facc15'
+                            : isTurnaroundLoss
+                              ? '#e879f9'
+                              : roeVal >= 10 && qoqRoe >= 1.0
+                                ? '#10b981'
+                                : roeVal >= 10
+                                  ? '#38bdf8'
+                                  : '#f59e0b';
 
                     const radius = calcStockRadius(it, isHovered, isTurnaroundProfit || isTurnaroundLoss, idx);
                     const showLabel =
@@ -2869,7 +2960,7 @@ export default function TetrisScreenerView({
           <h3 className="font-bold text-base text-white flex items-center gap-2">
             <span>📋 ROE/PBR 저평가·실적개선 발굴 종목 리스트 {selectedSector !== 'ALL' ? `([${selectedSector}] 섹터)` : ''}</span>
             <span className="text-xs bg-emerald-900/80 border border-emerald-500/40 text-emerald-200 px-3 py-0.5 rounded-full font-mono">
-              총 {filteredResults.length}개 종목 발굴
+              차트 표기 {chartPlotState.visibleItems.length}개 종목 (1:1 동기화)
             </span>
           </h3>
           <span className="text-xs text-gray-400">
@@ -2883,7 +2974,7 @@ export default function TetrisScreenerView({
           </div>
         )}
 
-        {results.length > 0 ? (
+        {chartPlotState.visibleItems.length > 0 ? (
           <div className="overflow-x-auto">
             <table className="w-full text-xs text-left border-collapse whitespace-nowrap font-mono">
               <thead>
@@ -3001,7 +3092,7 @@ export default function TetrisScreenerView({
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-800/80">
-                {filteredResults.map((item: any, idx: number) => {
+                {chartPlotState.visibleItems.map((item: any, idx: number) => {
                   const roeUp = (item.qoq_roe_diff ?? 0) >= 0;
                   const prevRoe = Number(item.prev_q_roe ?? 0);
                   const curRoe = Number(item.roe ?? 0);
