@@ -866,6 +866,11 @@ def get_dart_screener_results(conditions: dict):
       저평가·고효율(High ROE/PBR Ratio) 종목을 선별합니다.
     """
     ensure_tetris_roe_pbr_seeded()
+    try:
+        from tetris_foreign_sync import ensure_tetris_foreign_columns
+        ensure_tetris_foreign_columns()
+    except Exception:
+        pass
     conn = get_db_connection()
     c = conn.cursor()
     c.execute("SELECT * FROM tetris_roe_pbr_screener")
@@ -900,32 +905,47 @@ def get_dart_screener_results(conditions: dict):
     min_pbr = float(conditions.get("min_pbr", 0.1))
     max_pbr = float(conditions.get("max_pbr", 1.5))
 
-    # 3) 전분기 대비 PBR 상승폭 제한 필터 (PBR이 크게 늘어나지 않은 종목)
-    use_qoq_pbr_limit = bool(conditions.get("use_qoq_pbr_limit", True))
+    # 3) 전분기 대비 PBR 상승폭 제한 필터 (하위 호환용, 기본 비활성화)
+    use_qoq_pbr_limit = bool(conditions.get("use_qoq_pbr_limit", False))
     max_qoq_pbr_diff = float(conditions.get("max_qoq_pbr_diff", 0.15))
     max_qoq_pbr_growth_pct = float(conditions.get("max_qoq_pbr_growth_pct", 20.0))
-    # 슬라이더를 왼쪽 끝(-0.5배)으로 밀어 음수 상한이 들어온 경우 96%의 종목이 사라지므로 최소 +0.15배 이상으로 자동 방어
     if max_qoq_pbr_diff < 0:
         max_qoq_pbr_diff = 0.15
     if max_qoq_pbr_growth_pct < 0:
         max_qoq_pbr_growth_pct = 15.0
 
-    # 4) PER 필터 (적자 기업 제외 또는 저PER 필터)
+    # 4) ④ 시가총액 규모 필터 (대형주 >= 1조 / 중형주 2천억~1조 / 소형주 < 2천억)
+    use_mcap_tier = bool(conditions.get("use_mcap_tier", True))
+    raw_tiers = conditions.get("mcap_tiers")
+    if isinstance(raw_tiers, list) and len(raw_tiers) > 0:
+        mcap_tiers = {str(t).upper().strip() for t in raw_tiers}
+    else:
+        mcap_tiers = {"LARGE", "MID", "SMALL"}
+
+    # 5) PER 필터 (적자 기업 제외 또는 저PER 필터)
     use_per = bool(conditions.get("use_per", False))
     min_per = float(conditions.get("min_per", 0.5))
     max_per = float(conditions.get("max_per", 25.0))
 
-    # 5) ROE / PBR 가성비 비율 (PBR 1배당 ROE %)
+    # 6) ⑥ 외국인 순매수 강도 필터 (시총 대비 20일 · 5일 누적 순매수금액 비율 및 강도 변화율)
+    use_foreign_intensity = bool(conditions.get("use_foreign_intensity", False))
+    foreign_mode = str(conditions.get("foreign_mode", "BOTH_20D_5D")).upper().strip()
+    min_foreign_20d_pct = float(conditions.get("min_foreign_20d_pct", 0.1))
+    min_foreign_5d_pct = float(conditions.get("min_foreign_5d_pct", 0.05))
+    min_foreign_change_pct = float(conditions.get("min_foreign_change_pct", 0.0))
+
+    # 하위 호환용: ROE/PBR 가성비 비율 (기본 비활성화)
     use_roe_pbr_ratio = bool(conditions.get("use_roe_pbr_ratio", False))
     min_roe_pbr_ratio = float(conditions.get("min_roe_pbr_ratio", 10.0))
 
-    # 6) 주가 상승률 및 시장/시총 보조 필터
+    # 보조 필터: 주가 상승률 및 최소 시총
     use_price_change = bool(conditions.get("use_price_change", False)) or bool(conditions.get("use_yoy_price_up", False))
     min_price_change = float(conditions.get("min_price_change", conditions.get("min_yoy_price_growth", -30.0)))
     max_price_change = float(conditions.get("max_price_change", 50.0))
 
     use_mcap = bool(conditions.get("use_mcap", False))
-    min_mcap_eok = float(conditions.get("min_mcap_eok", 500.0))
+    min_mcap_eok = float(conditions.get("min_mcap_eok", 0.0))
+    max_mcap_eok = float(conditions.get("max_mcap_eok", 0.0))
 
     market_filter = str(conditions.get("market_filter", "ALL")).upper()
     sector_filter = str(conditions.get("sector_filter", "ALL")).strip()
@@ -948,6 +968,25 @@ def get_dart_screener_results(conditions: dict):
         qoq_price_g = float(r.get("qoq_price_growth_pct") or 0.0)
         yoy_price_g = float(r.get("yoy_price_growth_pct") or 0.0)
         mcap_eok = float(r.get("market_cap_eok") or 0.0)
+        if mcap_eok >= 10000.0:
+            mcap_tier = "LARGE"
+            mcap_tier_label = "대형주"
+        elif mcap_eok >= 2000.0:
+            mcap_tier = "MID"
+            mcap_tier_label = "중형주"
+        else:
+            mcap_tier = "SMALL"
+            mcap_tier_label = "소형주"
+
+        f_net_20d = float(r.get("foreign_net_20d_eok") or 0.0)
+        f_net_5d = float(r.get("foreign_net_5d_eok") or 0.0)
+        f_int_20d = float(r.get("foreign_intensity_20d_pct") or 0.0)
+        f_int_5d = float(r.get("foreign_intensity_5d_pct") or 0.0)
+        f_int_chg = float(r.get("foreign_intensity_change_pct") or 0.0)
+        f_hold_ratio = float(r.get("foreign_hold_ratio") or 0.0)
+        f_hold_diff_20d = float(r.get("foreign_hold_diff_20d") or 0.0)
+        f_updated_at = str(r.get("foreign_updated_at") or "")
+
         mkt = str(r.get("market") or "")
         sec = str(r.get("sector") or "").strip()
         sub_sec = str(r.get("sub_sector") or sec or "기타").strip()
@@ -1031,28 +1070,63 @@ def get_dart_screener_results(conditions: dict):
             if qoq_pbr_growth_pct > max_qoq_pbr_growth_pct:
                 continue
 
-        # [핵심 조건 4] PER 범위 필터
+        # [핵심 조건 4] ④ 시가총액 규모 필터 (대형주 / 중형주 / 소형주)
+        if use_mcap_tier and not bypass_valuation_filters:
+            if mcap_tier not in mcap_tiers:
+                continue
+
+        # [핵심 조건 5] ⑤ PER 범위 필터
         if use_per and not is_loss_reversal_mode:
             if per <= 0 or per < min_per or per > max_per:
                 continue
 
-        # [핵심 조건 5] ROE / PBR 가성비 지수 필터 (ROE ÷ PBR)
+        # [핵심 조건 6] ⑥ 외국인 순매수 강도 필터 (시총 대비 20일·5일 누적 순매수 증가 및 강도 변화율)
+        if use_foreign_intensity and not bypass_valuation_filters:
+            if foreign_mode == "BOTH_20D_5D":
+                if f_int_20d < min_foreign_20d_pct or f_int_5d < min_foreign_5d_pct:
+                    continue
+            elif foreign_mode == "ACCEL_5D":
+                # 5일 시총대비 순매수 강도가 플러스(+)이면서 20일 평균 5일 페이스 대비 증가(가속)한 종목
+                if f_int_5d < max(0.01, min_foreign_5d_pct) or f_int_chg < max(0.0, min_foreign_change_pct):
+                    continue
+            elif foreign_mode == "ONLY_20D":
+                if f_int_20d < min_foreign_20d_pct:
+                    continue
+            elif foreign_mode == "ONLY_5D":
+                if f_int_5d < min_foreign_5d_pct:
+                    continue
+
+        # [하위 호환] ROE / PBR 가성비 지수 필터 (ROE ÷ PBR)
         if use_roe_pbr_ratio and not is_loss_reversal_mode:
             if roe_pbr_ratio < min_roe_pbr_ratio:
                 continue
 
-        # [보조 조건 6] 분기 주가 등락률 범위 필터 (주가가 아직 과열되지 않았거나 상승 전환 중인 종목)
+        # [보조 조건] 분기 주가 등락률 범위 필터
         if use_price_change:
             if qoq_price_g < min_price_change or qoq_price_g > max_price_change:
                 continue
 
-        # [보조 조건 7] 최소 시가총액 필터
+        # [보조 조건] 직접 시가총액 범위 필터
         if use_mcap:
-            if mcap_eok < min_mcap_eok:
+            if min_mcap_eok > 0 and mcap_eok < min_mcap_eok:
+                continue
+            if max_mcap_eok > 0 and mcap_eok > max_mcap_eok:
                 continue
 
         # 선별 사유 태그 생성
         tags = []
+        if mcap_tier == "LARGE":
+            tags.append("🏢대형주")
+        elif mcap_tier == "MID":
+            tags.append("🏬중형주")
+        else:
+            tags.append("🏠소형주")
+        if f_int_20d > 0.1 and f_int_5d > 0.05:
+            tags.append(f"🔥외국인 20D({f_int_20d:+.2f}%)·5D({f_int_5d:+.2f}%) 동시매집")
+        elif f_int_5d > 0.05 and f_int_chg > 0.05:
+            tags.append(f"🚀외국인 5D강도 가속({f_int_chg:+.2f}%p)")
+        elif f_int_20d > 0.2:
+            tags.append(f"📈외국인 20D매집({f_int_20d:+.2f}%)")
         if roe_turnaround_type == "TURNAROUND_PROFIT":
             tags.append(f"🔥적자→흑자 전환({prev_q_roe:.1f}%→{roe:.1f}%)")
         elif roe_turnaround_type == "TURNAROUND_LOSS":
@@ -1063,10 +1137,6 @@ def get_dart_screener_results(conditions: dict):
             tags.append(f"전분기비 ROE +{qoq_roe_diff:.1f}%p↑")
         if pbr <= 0.8:
             tags.append(f"저PBR({pbr:.2f}배)")
-        if qoq_pbr_diff <= 0.0:
-            tags.append(f"PBR 동결/하락({qoq_pbr_diff:+.2f}배)")
-        elif qoq_pbr_diff <= 0.15:
-            tags.append(f"PBR 상승억제({qoq_pbr_diff:+.2f}배)")
 
         results.append({
             "ticker": r["ticker"],
@@ -1078,6 +1148,16 @@ def get_dart_screener_results(conditions: dict):
             "style": r["style"],
             "price": int(r.get("price") or 0),
             "market_cap_eok": round(mcap_eok, 1),
+            "mcap_tier": mcap_tier,
+            "mcap_tier_label": mcap_tier_label,
+            "foreign_net_20d_eok": round(f_net_20d, 2),
+            "foreign_net_5d_eok": round(f_net_5d, 2),
+            "foreign_intensity_20d_pct": round(f_int_20d, 3),
+            "foreign_intensity_5d_pct": round(f_int_5d, 3),
+            "foreign_intensity_change_pct": round(f_int_chg, 3),
+            "foreign_hold_ratio": round(f_hold_ratio, 2),
+            "foreign_hold_diff_20d": round(f_hold_diff_20d, 2),
+            "foreign_updated_at": f_updated_at,
             "roe": round(roe, 2),
             "prev_q_roe": round(prev_q_roe, 2),
             "qoq_roe_diff": round(qoq_roe_diff, 2),
@@ -1115,6 +1195,14 @@ def get_dart_screener_results(conditions: dict):
         results.sort(key=lambda x: (x["per"] if x["per"] > 0 else 9999.0, -x["roe"]))
     elif sort_by == "ROE_PBR_RATIO":
         results.sort(key=lambda x: (x["roe_pbr_ratio"], x["qoq_roe_diff"]), reverse=True)
+    elif sort_by == "FOREIGN_20D":
+        results.sort(key=lambda x: (x["foreign_intensity_20d_pct"], x["foreign_intensity_5d_pct"]), reverse=True)
+    elif sort_by == "FOREIGN_5D":
+        results.sort(key=lambda x: (x["foreign_intensity_5d_pct"], x["foreign_intensity_20d_pct"]), reverse=True)
+    elif sort_by == "FOREIGN_ACCEL":
+        results.sort(key=lambda x: (x["foreign_intensity_change_pct"], x["foreign_intensity_5d_pct"]), reverse=True)
+    elif sort_by == "MARKET_CAP_DESC":
+        results.sort(key=lambda x: x["market_cap_eok"], reverse=True)
     else:
         # 기본: 종목명 가나다순 정렬
         results.sort(key=lambda x: str(x.get("name") or ""))
@@ -1134,13 +1222,20 @@ DEFAULT_TETRIS_SCREENER_CONFIG = {
     "use_pbr": True,
     "min_pbr": 0.15,
     "max_pbr": 1.2,
-    "use_qoq_pbr_limit": True,
+    "use_qoq_pbr_limit": False,
     "max_qoq_pbr_diff": 0.15,
     "max_qoq_pbr_growth_pct": 15.0,
+    "use_mcap_tier": True,
+    "mcap_tiers": ["LARGE", "MID", "SMALL"],
     "use_per": True,
     "min_per": 1.0,
     "max_per": 15.0,
-    "use_roe_pbr_ratio": True,
+    "use_foreign_intensity": False,
+    "foreign_mode": "BOTH_20D_5D",
+    "min_foreign_20d_pct": 0.1,
+    "min_foreign_5d_pct": 0.05,
+    "min_foreign_change_pct": 0.0,
+    "use_roe_pbr_ratio": False,
     "min_roe_pbr_ratio": 10.0,
     "use_price_change": False,
     "min_price_change": -20.0,

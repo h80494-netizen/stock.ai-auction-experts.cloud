@@ -58,19 +58,29 @@ export default function TetrisScreenerView({
   const [minPbr, setMinPbr] = useState<number>(0.15);
   const [maxPbr, setMaxPbr] = useState<number>(1.2);
 
-  // (4) 전분기 대비(QoQ) PBR 상승 억제 필터 ("PBR이 크게 늘어나지 않은 종목")
-  const [useQoqPbrLimit, setUseQoqPbrLimit] = useState<boolean>(true);
-  const [maxQoqPbrDiff, setMaxQoqPbrDiff] = useState<number>(0.15); // 전분기 대비 PBR 증가폭 +0.15배 이하
-  const [maxQoqPbrGrowthPct, setMaxQoqPbrGrowthPct] = useState<number>(15); // 전분기 대비 PBR 상승률 +15% 이하
+  // (4) 시가총액 규모 필터 (대형주 >= 1조 / 중형주 2천억~1조 / 소형주 < 2천억)
+  const [useMcapTier, setUseMcapTier] = useState<boolean>(true);
+  const [mcapTiers, setMcapTiers] = useState<Array<'LARGE' | 'MID' | 'SMALL'>>(['LARGE', 'MID', 'SMALL']);
+  // 하위 호환 상태 (기본 비활성화)
+  const [useQoqPbrLimit, setUseQoqPbrLimit] = useState<boolean>(false);
+  const [maxQoqPbrDiff, setMaxQoqPbrDiff] = useState<number>(0.15);
+  const [maxQoqPbrGrowthPct, setMaxQoqPbrGrowthPct] = useState<number>(15);
 
   // (5) PER 밸류에이션 필터
   const [usePer, setUsePer] = useState<boolean>(true);
   const [minPer, setMinPer] = useState<number>(1.0);
   const [maxPer, setMaxPer] = useState<number>(15.0);
 
-  // (6) ROE / PBR 가성비 지수 (PBR 1배당 ROE %)
-  const [useRoePbrRatio, setUseRoePbrRatio] = useState<boolean>(true);
-  const [minRoePbrRatio, setMinRoePbrRatio] = useState<number>(10.0); // ROE/PBR >= 10 (예: ROE 10%, PBR 1.0배)
+  // (6) 외국인 순매수 강도 필터 (시총 대비 20일 · 5일 누적 순매수금액 증가 & 강도 변화율)
+  const [useForeignIntensity, setUseForeignIntensity] = useState<boolean>(false);
+  const [foreignMode, setForeignMode] = useState<'BOTH_20D_5D' | 'ACCEL_5D' | 'ONLY_20D' | 'ONLY_5D'>('BOTH_20D_5D');
+  const [minForeign20dPct, setMinForeign20dPct] = useState<number>(0.1);
+  const [minForeign5dPct, setMinForeign5dPct] = useState<number>(0.05);
+  const [foreignSyncStatus, setForeignSyncStatus] = useState<any>(null);
+  const [syncingForeign, setSyncingForeign] = useState<boolean>(false);
+  // 하위 호환 상태 (기본 비활성화)
+  const [useRoePbrRatio, setUseRoePbrRatio] = useState<boolean>(false);
+  const [minRoePbrRatio, setMinRoePbrRatio] = useState<number>(10.0);
 
   // (7) 분기 주가 상승률 & 시장/정렬 옵션
   const [usePriceChange, setUsePriceChange] = useState<boolean>(false);
@@ -98,9 +108,9 @@ export default function TetrisScreenerView({
     | 'ROE'
     | 'QOQ_ROE_DIFF'
     | 'PBR'
-    | 'QOQ_PBR_DIFF'
+    | 'FOREIGN_20D'
+    | 'FOREIGN_ACCEL'
     | 'PER'
-    | 'ROE_PBR_RATIO'
     | 'PRICE_GROWTH'
     | 'TAGS';
   const [tableSortKey, setTableSortKey] = useState<TableSortKey | null>('NAME');
@@ -160,13 +170,19 @@ export default function TetrisScreenerView({
     use_pbr: usePbr,
     min_pbr: minPbr,
     max_pbr: maxPbr,
-    use_qoq_pbr_limit: useQoqPbrLimit,
+    use_qoq_pbr_limit: false,
     max_qoq_pbr_diff: maxQoqPbrDiff,
     max_qoq_pbr_growth_pct: maxQoqPbrGrowthPct,
+    use_mcap_tier: useMcapTier,
+    mcap_tiers: mcapTiers,
     use_per: usePer,
     min_per: minPer,
     max_per: maxPer,
-    use_roe_pbr_ratio: useRoePbrRatio,
+    use_foreign_intensity: useForeignIntensity,
+    foreign_mode: foreignMode,
+    min_foreign_20d_pct: minForeign20dPct,
+    min_foreign_5d_pct: minForeign5dPct,
+    use_roe_pbr_ratio: false,
     min_roe_pbr_ratio: minRoePbrRatio,
     use_price_change: usePriceChange,
     min_price_change: minPriceChange,
@@ -176,6 +192,56 @@ export default function TetrisScreenerView({
     bypass_valuation_filters: bypassValuationFilters,
     sort_by: sortBy,
   });
+
+  const toggleMcapTier = (tier: 'LARGE' | 'MID' | 'SMALL') => {
+    setUseMcapTier(true);
+    setMcapTiers((prev) => {
+      if (prev.includes(tier)) {
+        const next = prev.filter((t) => t !== tier);
+        return next.length > 0 ? next : [tier];
+      }
+      return [...prev, tier];
+    });
+  };
+
+  const fetchForeignSyncStatus = async () => {
+    try {
+      const res = await fetch('/api/dart/screener/foreign-status', { cache: 'no-store' });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.status) {
+          setForeignSyncStatus(data.status);
+          return data.status;
+        }
+      }
+    } catch {}
+    return null;
+  };
+
+  const handleSyncForeignFlow = async () => {
+    setSyncingForeign(true);
+    try {
+      await fetch('/api/dart/screener/sync-foreign', { method: 'POST' });
+      let tries = 0;
+      const poll = async () => {
+        tries += 1;
+        const st = await fetchForeignSyncStatus();
+        if (st && !st.running) {
+          setSyncingForeign(false);
+          await executeScreener();
+          return;
+        }
+        if (tries < 25) {
+          setTimeout(poll, 2500);
+        } else {
+          setSyncingForeign(false);
+        }
+      };
+      setTimeout(poll, 2000);
+    } catch {
+      setSyncingForeign(false);
+    }
+  };
 
   const applyFilterConfigToState = (cfg: Record<string, any>) => {
     if (!cfg || typeof cfg !== 'object') return;
@@ -192,21 +258,17 @@ export default function TetrisScreenerView({
     if (cfg.use_pbr !== undefined) setUsePbr(Boolean(cfg.use_pbr));
     if (cfg.min_pbr !== undefined) setMinPbr(Number(cfg.min_pbr));
     if (cfg.max_pbr !== undefined) setMaxPbr(Number(cfg.max_pbr));
-    if (cfg.use_qoq_pbr_limit !== undefined) setUseQoqPbrLimit(Boolean(cfg.use_qoq_pbr_limit));
-    if (cfg.max_qoq_pbr_diff !== undefined) {
-      // ΔPBR 상한이 음수(예: -0.5배)로 잘못 저장되어 있으면 96%의 종목이 사라지므로 최소 0.15배 이상으로 자동 보정
-      const rawDiff = Number(cfg.max_qoq_pbr_diff);
-      setMaxQoqPbrDiff(rawDiff < 0 ? 0.15 : rawDiff);
-    }
-    if (cfg.max_qoq_pbr_growth_pct !== undefined) {
-      const rawGrowth = Number(cfg.max_qoq_pbr_growth_pct);
-      setMaxQoqPbrGrowthPct(rawGrowth < 0 ? 15 : rawGrowth);
+    if (cfg.use_mcap_tier !== undefined) setUseMcapTier(Boolean(cfg.use_mcap_tier));
+    if (Array.isArray(cfg.mcap_tiers) && cfg.mcap_tiers.length > 0) {
+      setMcapTiers(cfg.mcap_tiers as Array<'LARGE' | 'MID' | 'SMALL'>);
     }
     if (cfg.use_per !== undefined) setUsePer(Boolean(cfg.use_per));
     if (cfg.min_per !== undefined) setMinPer(Number(cfg.min_per));
     if (cfg.max_per !== undefined) setMaxPer(Number(cfg.max_per));
-    if (cfg.use_roe_pbr_ratio !== undefined) setUseRoePbrRatio(Boolean(cfg.use_roe_pbr_ratio));
-    if (cfg.min_roe_pbr_ratio !== undefined) setMinRoePbrRatio(Number(cfg.min_roe_pbr_ratio));
+    if (cfg.use_foreign_intensity !== undefined) setUseForeignIntensity(Boolean(cfg.use_foreign_intensity));
+    if (cfg.foreign_mode) setForeignMode(cfg.foreign_mode);
+    if (cfg.min_foreign_20d_pct !== undefined) setMinForeign20dPct(Number(cfg.min_foreign_20d_pct));
+    if (cfg.min_foreign_5d_pct !== undefined) setMinForeign5dPct(Number(cfg.min_foreign_5d_pct));
     if (cfg.use_price_change !== undefined) setUsePriceChange(Boolean(cfg.use_price_change));
     if (cfg.min_price_change !== undefined) setMinPriceChange(Number(cfg.min_price_change));
     if (cfg.max_price_change !== undefined) setMaxPriceChange(Number(cfg.max_price_change));
@@ -306,7 +368,8 @@ export default function TetrisScreenerView({
         }
       }
       if (mounted) {
-        // 전체 상장종목(2,473개) 유니버스를 백그라운드에서 함께 로드하여 64개 세부업종/31개 중분류 버튼과 전체 업종 종목수를 항상 누락 없이 표시
+        fetchForeignSyncStatus();
+        // 전체 상장종목(2,526개) 유니버스를 백그라운드에서 함께 로드하여 64개 세부업종/31개 중분류 버튼과 전체 업종 종목수를 항상 누락 없이 표시
         fetch('/api/dart/screener', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -328,7 +391,8 @@ export default function TetrisScreenerView({
             : loadedCfg.max_qoq_pbr_diff;
         const cfgWithAlphabetDefault = {
           ...loadedCfg,
-          max_qoq_pbr_diff: fixedMaxPbrDiff,
+          use_qoq_pbr_limit: false,
+          use_roe_pbr_ratio: false,
           sort_by: 'NAME_ASC',
         };
         applyFilterConfigToState(cfgWithAlphabetDefault);
@@ -383,13 +447,13 @@ export default function TetrisScreenerView({
         use_pbr: true,
         min_pbr: 0.15,
         max_pbr: 1.2,
-        use_qoq_pbr_limit: true,
+        use_qoq_pbr_limit: false,
         max_qoq_pbr_diff: 0.15,
         max_qoq_pbr_growth_pct: 15,
         use_per: true,
         min_per: 1.0,
         max_per: 15.0,
-        use_roe_pbr_ratio: true,
+        use_roe_pbr_ratio: false,
         min_roe_pbr_ratio: 10.0,
       });
     } else if (preset === 'GROWTH_UPWARD_SLOPE') {
@@ -460,13 +524,13 @@ export default function TetrisScreenerView({
         use_pbr: true,
         min_pbr: 0.15,
         max_pbr: 1.5,
-        use_qoq_pbr_limit: true,
+        use_qoq_pbr_limit: false,
         max_qoq_pbr_diff: 0.05,
         max_qoq_pbr_growth_pct: 10,
         use_per: true,
         min_per: 0.5,
         max_per: 20.0,
-        use_roe_pbr_ratio: true,
+        use_roe_pbr_ratio: false,
         min_roe_pbr_ratio: 8.0,
         sort_by: 'QOQ_ROE_DIFF',
       });
@@ -500,15 +564,15 @@ export default function TetrisScreenerView({
         use_pbr: true,
         min_pbr: 0.15,
         max_pbr: 0.8,
-        use_qoq_pbr_limit: true,
+        use_qoq_pbr_limit: false,
         max_qoq_pbr_diff: 0.10,
         max_qoq_pbr_growth_pct: 12,
         use_per: true,
         min_per: 0.5,
         max_per: 10.0,
-        use_roe_pbr_ratio: true,
+        use_roe_pbr_ratio: false,
         min_roe_pbr_ratio: 15.0,
-        sort_by: 'ROE_PBR_RATIO',
+        sort_by: 'FOREIGN_20D',
       });
     } else if (preset === 'STRICT_BOTH') {
       // ROE >= 10% 이면서 동시에(AND) 전분기 대비 ROE +1.5%p 이상 상승 + PBR <= 1.0배 + PBR 증가 <= +0.10배
@@ -543,13 +607,13 @@ export default function TetrisScreenerView({
         use_pbr: true,
         min_pbr: 0.15,
         max_pbr: 1.0,
-        use_qoq_pbr_limit: true,
+        use_qoq_pbr_limit: false,
         max_qoq_pbr_diff: 0.10,
         max_qoq_pbr_growth_pct: 10,
         use_per: true,
         min_per: 1.0,
         max_per: 12.0,
-        use_roe_pbr_ratio: true,
+        use_roe_pbr_ratio: false,
         min_roe_pbr_ratio: 12.0,
       });
     }
@@ -685,15 +749,15 @@ export default function TetrisScreenerView({
             return (Number(a.qoq_roe_diff ?? -9999) - Number(b.qoq_roe_diff ?? -9999)) * dir;
           case 'PBR':
             return (Number(a.pbr ?? 9999) - Number(b.pbr ?? 9999)) * dir;
-          case 'QOQ_PBR_DIFF':
-            return (Number(a.qoq_pbr_diff ?? 9999) - Number(b.qoq_pbr_diff ?? 9999)) * dir;
+          case 'FOREIGN_20D':
+            return (Number(a.foreign_intensity_20d_pct ?? -9999) - Number(b.foreign_intensity_20d_pct ?? -9999)) * dir;
+          case 'FOREIGN_ACCEL':
+            return (Number(a.foreign_intensity_change_pct ?? -9999) - Number(b.foreign_intensity_change_pct ?? -9999)) * dir;
           case 'PER': {
             const pa = Number(a.per) > 0 ? Number(a.per) : 999999;
             const pb = Number(b.per) > 0 ? Number(b.per) : 999999;
             return (pa - pb) * dir;
           }
-          case 'ROE_PBR_RATIO':
-            return (Number(a.roe_pbr_ratio ?? -9999) - Number(b.roe_pbr_ratio ?? -9999)) * dir;
           case 'PRICE_GROWTH':
             return (Number(a.qoq_price_growth_pct ?? -9999) - Number(b.qoq_price_growth_pct ?? -9999)) * dir;
           case 'TAGS': {
@@ -835,8 +899,14 @@ export default function TetrisScreenerView({
               if (s === 'NAME_ASC') {
                 setTableSortKey('NAME');
                 setTableSortDir('asc');
-              } else if (s === 'ROE_PBR_RATIO') {
-                setTableSortKey('ROE_PBR_RATIO');
+              } else if (s === 'FOREIGN_20D') {
+                setTableSortKey('FOREIGN_20D');
+                setTableSortDir('desc');
+              } else if (s === 'FOREIGN_ACCEL') {
+                setTableSortKey('FOREIGN_ACCEL');
+                setTableSortDir('desc');
+              } else if (s === 'MARKET_CAP_DESC') {
+                setTableSortKey('MARKET_CAP');
                 setTableSortDir('desc');
               } else if (s === 'QOQ_ROE_DIFF') {
                 setTableSortKey('QOQ_ROE_DIFF');
@@ -856,7 +926,9 @@ export default function TetrisScreenerView({
             className="bg-gray-900 border border-gray-700 rounded-lg px-2.5 py-1.5 text-emerald-300 font-bold"
           >
             <option value="NAME_ASC">정렬: 종목명 가나다순 (기본)</option>
-            <option value="ROE_PBR_RATIO">정렬: ROE/PBR 가성비 높은 순 (고ROE·저PBR)</option>
+            <option value="FOREIGN_20D">정렬: 외국인 20D 시총대비 순매수 강도순</option>
+            <option value="FOREIGN_ACCEL">정렬: 외국인 5D 강도 가속(변화율)순</option>
+            <option value="MARKET_CAP_DESC">정렬: 시가총액 큰 순 (대형주 우선)</option>
             <option value="QOQ_ROE_DIFF">정렬: 전분기 대비 ROE 증가폭(ΔROE) 큰 순</option>
             <option value="ROE_DESC">정렬: 절대 ROE 높은 순</option>
             <option value="PBR_ASC">정렬: PBR 낮은 순</option>
@@ -1175,72 +1247,89 @@ export default function TetrisScreenerView({
             </div>
           </div>
 
-          {/* ④ 전분기 대비(QoQ) PBR 상승폭 제한 ("PBR이 크게 늘어나지 않은 종목") */}
+          {/* ④ 시가총액 규모 필터 (대형주 · 중형주 · 소형주 구분) */}
           <div
-            className={`p-3.5 rounded-lg border transition-all space-y-2 ${useQoqPbrLimit
+            className={`p-3.5 rounded-lg border transition-all space-y-2 ${useMcapTier
               ? 'bg-amber-950/40 border-amber-500/80 text-white'
               : 'bg-gray-900/40 border-gray-800 text-gray-400 opacity-60'
               }`}
           >
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <label className="flex items-center gap-2 cursor-pointer font-bold">
                 <input
                   type="checkbox"
-                  checked={useQoqPbrLimit}
-                  onChange={(e) => setUseQoqPbrLimit(e.target.checked)}
+                  checked={useMcapTier}
+                  onChange={(e) => setUseMcapTier(e.target.checked)}
                   className="w-4 h-4 accent-amber-500 rounded"
                 />
-                <span>④ 전분기 대비 PBR 증가폭 상한</span>
+                <span>④ 시가총액 규모 (대·중·소형주)</span>
               </label>
-              <span className="font-mono text-amber-300 font-bold">
-                ΔPBR ≤ +{maxQoqPbrDiff}배 (≤+{maxQoqPbrGrowthPct}%)
+              <span className="font-mono text-amber-300 font-bold text-[11px]">
+                {mcapTiers.length === 3
+                  ? '전규모 (대·중·소)'
+                  : mcapTiers
+                      .map((t) => (t === 'LARGE' ? '대형주' : t === 'MID' ? '중형주' : '소형주'))
+                      .join(' · ')}
               </span>
             </div>
             <p className="text-[11px] text-gray-400">
-              ROE 개선에도 아직 PBR이 크게 늘어나지 않은(멀티플 미확장) 종목만 선별
+              대형주(1조원↑) · 중형주(2천억~1조원) · 소형주(2천억원 미만) 복수 선택 분류
             </p>
-            <div className="space-y-1.5 pt-1">
-              <div className="flex items-center gap-2">
-                <span className="w-16 text-[11px] text-gray-400">ΔPBR 상한:</span>
-                <input
-                  type="range"
-                  min="0"
-                  max="3.0"
-                  step="0.05"
-                  value={maxQoqPbrDiff}
-                  disabled={!useQoqPbrLimit}
-                  onChange={(e) => setMaxQoqPbrDiff(Number(e.target.value))}
-                  className="w-full accent-amber-500"
-                />
-                <input
-                  type="number"
-                  step="0.05"
-                  value={maxQoqPbrDiff}
-                  disabled={!useQoqPbrLimit}
-                  onChange={(e) => setMaxQoqPbrDiff(Number(e.target.value))}
-                  className="w-14 bg-gray-800 border border-gray-700 text-center rounded px-1 py-0.5 text-xs text-white font-mono"
-                />
-              </div>
-              <div className="flex items-center gap-2">
-                <span className="w-16 text-[11px] text-gray-400">상승률 상한:</span>
-                <input
-                  type="range"
-                  min="-20"
-                  max="50"
-                  step="5"
-                  value={maxQoqPbrGrowthPct}
-                  disabled={!useQoqPbrLimit}
-                  onChange={(e) => setMaxQoqPbrGrowthPct(Number(e.target.value))}
-                  className="w-full accent-amber-500"
-                />
-                <input
-                  type="number"
-                  value={maxQoqPbrGrowthPct}
-                  disabled={!useQoqPbrLimit}
-                  onChange={(e) => setMaxQoqPbrGrowthPct(Number(e.target.value))}
-                  className="w-14 bg-gray-800 border border-gray-700 text-center rounded px-1 py-0.5 text-xs text-white font-mono"
-                />
-              </div>
+            <div className="grid grid-cols-4 gap-1.5 pt-1">
+              <button
+                type="button"
+                disabled={!useMcapTier}
+                onClick={() => {
+                  setUseMcapTier(true);
+                  setMcapTiers(['LARGE', 'MID', 'SMALL']);
+                }}
+                className={`px-2 py-1.5 rounded-md text-[11px] font-extrabold border transition-all cursor-pointer ${
+                  useMcapTier && mcapTiers.length === 3
+                    ? 'bg-amber-500 text-slate-950 border-amber-300 shadow'
+                    : 'bg-gray-900 text-gray-300 border-gray-700 hover:border-amber-500/60'
+                }`}
+              >
+                전체
+              </button>
+              <button
+                type="button"
+                disabled={!useMcapTier}
+                onClick={() => toggleMcapTier('LARGE')}
+                className={`px-2 py-1.5 rounded-md text-[11px] font-extrabold border transition-all cursor-pointer flex flex-col items-center leading-tight ${
+                  useMcapTier && mcapTiers.includes('LARGE')
+                    ? 'bg-amber-900/80 text-amber-200 border-amber-400 shadow'
+                    : 'bg-gray-900 text-gray-400 border-gray-700 hover:border-amber-500/50'
+                }`}
+              >
+                <span>🏢 대형주</span>
+                <span className="text-[9px] font-mono opacity-80">≥1조원</span>
+              </button>
+              <button
+                type="button"
+                disabled={!useMcapTier}
+                onClick={() => toggleMcapTier('MID')}
+                className={`px-2 py-1.5 rounded-md text-[11px] font-extrabold border transition-all cursor-pointer flex flex-col items-center leading-tight ${
+                  useMcapTier && mcapTiers.includes('MID')
+                    ? 'bg-sky-900/80 text-sky-200 border-sky-400 shadow'
+                    : 'bg-gray-900 text-gray-400 border-gray-700 hover:border-sky-500/50'
+                }`}
+              >
+                <span>🏬 중형주</span>
+                <span className="text-[9px] font-mono opacity-80">2천억~1조</span>
+              </button>
+              <button
+                type="button"
+                disabled={!useMcapTier}
+                onClick={() => toggleMcapTier('SMALL')}
+                className={`px-2 py-1.5 rounded-md text-[11px] font-extrabold border transition-all cursor-pointer flex flex-col items-center leading-tight ${
+                  useMcapTier && mcapTiers.includes('SMALL')
+                    ? 'bg-emerald-900/80 text-emerald-200 border-emerald-400 shadow'
+                    : 'bg-gray-900 text-gray-400 border-gray-700 hover:border-emerald-500/50'
+                }`}
+              >
+                <span>🏠 소형주</span>
+                <span className="text-[9px] font-mono opacity-80">&lt;2천억</span>
+              </button>
             </div>
           </div>
 
@@ -1311,75 +1400,111 @@ export default function TetrisScreenerView({
             </div>
           </div>
 
-          {/* ⑥ ROE / PBR 가성비 지수 (ROE ÷ PBR) 및 분기 주가 상승률 */}
+          {/* ⑥ 외국인 순매수 강도 (시총 대비 20일·5일 누적 순매수금액 증가 & 강도 변화율) */}
           <div
-            className={`p-3.5 rounded-lg border transition-all space-y-2 ${useRoePbrRatio || usePriceChange
+            className={`p-3.5 rounded-lg border transition-all space-y-2 ${useForeignIntensity
               ? 'bg-rose-950/40 border-rose-500/80 text-white'
-              : 'bg-gray-900/40 border-gray-800 text-gray-400 opacity-60'
+              : 'bg-gray-900/40 border-gray-800 text-gray-400 opacity-75'
               }`}
           >
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-1.5">
               <label className="flex items-center gap-2 cursor-pointer font-bold">
                 <input
                   type="checkbox"
-                  checked={useRoePbrRatio}
-                  onChange={(e) => setUseRoePbrRatio(e.target.checked)}
+                  checked={useForeignIntensity}
+                  onChange={(e) => setUseForeignIntensity(e.target.checked)}
                   className="w-4 h-4 accent-rose-500 rounded"
                 />
-                <span>⑥ 최소 ROE/PBR 가성비 (ROE÷PBR)</span>
+                <span>⑥ 외국인 순매수 강도 (시총대비 20D·5D)</span>
               </label>
-              <span className="font-mono text-rose-300 font-bold">{minRoePbrRatio} 이상</span>
-            </div>
-            <div className="flex items-center gap-2 pt-0.5">
-              <input
-                type="range"
-                min="0"
-                max="35"
-                step="1"
-                value={minRoePbrRatio}
-                disabled={!useRoePbrRatio}
-                onChange={(e) => setMinRoePbrRatio(Number(e.target.value))}
-                className="w-full accent-rose-500"
-              />
-              <input
-                type="number"
-                value={minRoePbrRatio}
-                disabled={!useRoePbrRatio}
-                onChange={(e) => setMinRoePbrRatio(Number(e.target.value))}
-                className="w-14 bg-gray-800 border border-gray-700 text-center rounded px-1 py-0.5 text-xs text-white font-mono"
-              />
+              <button
+                type="button"
+                disabled={syncingForeign}
+                onClick={handleSyncForeignFlow}
+                title="전종목(2,526개) 최근 20일·5일 누적 외국인 순매수금액을 네이버 금융에서 즉시 재수집합니다 (~30초)"
+                className="px-2 py-0.5 rounded bg-rose-900/70 hover:bg-rose-800 border border-rose-500/50 text-[10px] font-bold text-rose-200 cursor-pointer whitespace-nowrap"
+              >
+                {syncingForeign
+                  ? `⏳ 수집중 ${foreignSyncStatus?.progress || 0}/${foreignSyncStatus?.total || 2526}`
+                  : '🔄 전종목 수급갱신'}
+              </button>
             </div>
 
-            <div className="pt-2 border-t border-gray-800/80 flex items-center justify-between">
-              <label className="flex items-center gap-1.5 cursor-pointer text-[11px] font-bold text-gray-300">
-                <input
-                  type="checkbox"
-                  checked={usePriceChange}
-                  onChange={(e) => setUsePriceChange(e.target.checked)}
-                  className="w-3.5 h-3.5 accent-rose-500 rounded"
-                />
-                <span>전분기 주가등락률 범위 제한</span>
-              </label>
-              <span className="font-mono text-[11px] text-rose-200">
-                {minPriceChange}% ~ +{maxPriceChange}%
-              </span>
+            <div className="grid grid-cols-2 gap-1">
+              {[
+                { id: 'BOTH_20D_5D', label: '🔥 20일+5일 동시증가' },
+                { id: 'ACCEL_5D', label: '🚀 5일 강도가속(변화율+)' },
+                { id: 'ONLY_20D', label: '📈 20일 누적증가' },
+                { id: 'ONLY_5D', label: '⚡ 5일 누적증가' },
+              ].map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => {
+                    setUseForeignIntensity(true);
+                    setForeignMode(m.id as any);
+                  }}
+                  className={`px-2 py-1 rounded text-[10px] font-extrabold border transition-all cursor-pointer truncate ${
+                    useForeignIntensity && foreignMode === m.id
+                      ? 'bg-rose-600 text-white border-rose-300 shadow'
+                      : 'bg-gray-900 text-gray-300 border-gray-700 hover:border-rose-500/60'
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
             </div>
-            {usePriceChange && (
+
+            <div className="space-y-1 pt-0.5">
               <div className="flex items-center gap-2">
+                <span className="w-20 text-[10px] text-gray-400">20D 시총비≥</span>
+                <input
+                  type="range"
+                  min="-1"
+                  max="3"
+                  step="0.05"
+                  value={minForeign20dPct}
+                  disabled={!useForeignIntensity}
+                  onChange={(e) => setMinForeign20dPct(Number(e.target.value))}
+                  className="w-full accent-rose-500"
+                />
                 <input
                   type="number"
-                  value={minPriceChange}
-                  onChange={(e) => setMinPriceChange(Number(e.target.value))}
-                  className="w-16 bg-gray-800 border border-gray-700 text-center rounded px-1 py-0.5 text-xs text-white font-mono"
+                  step="0.05"
+                  value={minForeign20dPct}
+                  disabled={!useForeignIntensity}
+                  onChange={(e) => setMinForeign20dPct(Number(e.target.value))}
+                  className="w-14 bg-gray-800 border border-gray-700 text-center rounded px-1 py-0.5 text-[11px] text-white font-mono"
                 />
-                <span className="text-gray-400">~</span>
+                <span className="text-[10px] text-gray-400">%</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="w-20 text-[10px] text-gray-400">5D 시총비≥</span>
+                <input
+                  type="range"
+                  min="-1"
+                  max="2"
+                  step="0.05"
+                  value={minForeign5dPct}
+                  disabled={!useForeignIntensity}
+                  onChange={(e) => setMinForeign5dPct(Number(e.target.value))}
+                  className="w-full accent-rose-500"
+                />
                 <input
                   type="number"
-                  value={maxPriceChange}
-                  onChange={(e) => setMaxPriceChange(Number(e.target.value))}
-                  className="w-16 bg-gray-800 border border-gray-700 text-center rounded px-1 py-0.5 text-xs text-white font-mono"
+                  step="0.05"
+                  value={minForeign5dPct}
+                  disabled={!useForeignIntensity}
+                  onChange={(e) => setMinForeign5dPct(Number(e.target.value))}
+                  className="w-14 bg-gray-800 border border-gray-700 text-center rounded px-1 py-0.5 text-[11px] text-white font-mono"
                 />
-                <span className="text-gray-400 text-[11px]">% 이내</span>
+                <span className="text-[10px] text-gray-400">%</span>
+              </div>
+            </div>
+            {foreignSyncStatus?.db_latest_updated_at && (
+              <div className="text-[10px] text-gray-500 font-mono flex justify-between">
+                <span>적재: {foreignSyncStatus.db_synced}/{foreignSyncStatus.db_total}종목</span>
+                <span>갱신: {foreignSyncStatus.db_latest_updated_at}</span>
               </div>
             )}
           </div>
@@ -2091,9 +2216,9 @@ export default function TetrisScreenerView({
                         ? 'bg-amber-500 text-slate-950 border-yellow-200 shadow-lg ring-1 ring-amber-300'
                         : 'bg-amber-950/70 text-amber-200 border-amber-500/50 hover:bg-amber-900'
                     }`}
-                    title="④ΔPBR 상승폭 제한, ⑤PER 상한, ⑥ROE/PBR 가성비 등 모든 밸류에이션 필터를 해제하여 한국콜마·코스맥스 등 업종 내 전종목(2,473개)을 빠짐없이 차트에 표시합니다"
+                    title="④시가총액 규모, ⑤PER 상한, ⑥외국인 순매수 강도 등 모든 필터를 해제하여 업종 내 전종목(2,526개)을 빠짐없이 차트에 표시합니다"
                   >
-                    <span>{bypassValuationFilters ? '🔓 전종목 제한해제 ON (필터 없이 업종 내 전종목 표시중)' : '🔓 업종 내 전종목 모두 보기 (④ΔPBR·⑤PER·⑥가성비 제한 일괄해제)'}</span>
+                    <span>{bypassValuationFilters ? '🔓 전종목 제한해제 ON (필터 없이 업종 내 전종목 표시중)' : '🔓 업종 내 전종목 모두 보기 (④시총·⑤PER·⑥외국인강도 일괄해제)'}</span>
                   </button>
                 </div>
 
@@ -2250,7 +2375,9 @@ export default function TetrisScreenerView({
                     </span>
 
                     <span className="text-rose-300 font-extrabold text-xs sm:text-sm">
-                      가성비: <strong className="text-rose-200">{hoveredStock.roe_pbr_ratio}</strong>
+                      외국인강도: <strong className="text-emerald-200">20D {Number(hoveredStock.foreign_intensity_20d_pct ?? 0) >= 0 ? '+' : ''}{Number(hoveredStock.foreign_intensity_20d_pct ?? 0).toFixed(2)}%</strong>
+                      {' / '}
+                      <strong className="text-cyan-200">5D {Number(hoveredStock.foreign_intensity_5d_pct ?? 0) >= 0 ? '+' : ''}{Number(hoveredStock.foreign_intensity_5d_pct ?? 0).toFixed(2)}%</strong>
                     </span>
 
                     {setGlobalSearchTicker && (
@@ -2822,13 +2949,13 @@ export default function TetrisScreenerView({
                     </span>
                   </th>
                   <th
-                    onClick={() => handleTableSort('QOQ_PBR_DIFF')}
-                    title="클릭하여 전분기비 ΔPBR 오름차순/내림차순 정렬"
+                    onClick={() => handleTableSort('FOREIGN_20D')}
+                    title="클릭하여 시가총액 대비 20일 누적 외국인 순매수 강도 오름차순/내림차순 정렬"
                     className="p-2.5 text-right text-amber-300 cursor-pointer hover:bg-gray-800/80 transition-colors"
                   >
-                    전분기비 ΔPBR (변동률){' '}
-                    <span className={tableSortKey === 'QOQ_PBR_DIFF' ? 'text-amber-400 font-extrabold' : 'text-gray-600'}>
-                      {tableSortKey === 'QOQ_PBR_DIFF' ? (tableSortDir === 'asc' ? '▲' : '▼') : '⇅'}
+                    외국인 강도 (20D / 5D 시총비){' '}
+                    <span className={tableSortKey === 'FOREIGN_20D' ? 'text-amber-400 font-extrabold' : 'text-gray-600'}>
+                      {tableSortKey === 'FOREIGN_20D' ? (tableSortDir === 'asc' ? '▲' : '▼') : '⇅'}
                     </span>
                   </th>
                   <th
@@ -2842,13 +2969,13 @@ export default function TetrisScreenerView({
                     </span>
                   </th>
                   <th
-                    onClick={() => handleTableSort('ROE_PBR_RATIO')}
-                    title="클릭하여 ROE/PBR 가성비 오름차순/내림차순 정렬"
+                    onClick={() => handleTableSort('FOREIGN_ACCEL')}
+                    title="클릭하여 20일 평균 대비 최근 5일 외국인 순매수 강도 변화율(가속도) 정렬"
                     className="p-2.5 text-right text-rose-300 cursor-pointer hover:bg-gray-800/80 transition-colors"
                   >
-                    ROE / PBR 가성비{' '}
-                    <span className={tableSortKey === 'ROE_PBR_RATIO' ? 'text-amber-400 font-extrabold' : 'text-gray-600'}>
-                      {tableSortKey === 'ROE_PBR_RATIO' ? (tableSortDir === 'asc' ? '▲' : '▼') : '⇅'}
+                    외국인 강도 변화율 (5D가속){' '}
+                    <span className={tableSortKey === 'FOREIGN_ACCEL' ? 'text-amber-400 font-extrabold' : 'text-gray-600'}>
+                      {tableSortKey === 'FOREIGN_ACCEL' ? (tableSortDir === 'asc' ? '▲' : '▼') : '⇅'}
                     </span>
                   </th>
                   <th
@@ -2939,8 +3066,17 @@ export default function TetrisScreenerView({
                         <div className="text-white font-bold">
                           {Number(item.price || 0).toLocaleString()}원
                         </div>
-                        <div className="text-[10px] text-gray-400">
-                          {Number(item.market_cap_eok || 0).toLocaleString()}억
+                        <div className="text-[10px] text-gray-400 flex items-center justify-end gap-1">
+                          <span className={`px-1 rounded text-[9px] font-extrabold ${
+                            item.mcap_tier === 'LARGE'
+                              ? 'bg-amber-900/70 text-amber-200 border border-amber-500/40'
+                              : item.mcap_tier === 'MID'
+                              ? 'bg-sky-900/70 text-sky-200 border border-sky-500/40'
+                              : 'bg-emerald-900/70 text-emerald-200 border border-emerald-500/40'
+                          }`}>
+                            {item.mcap_tier_label || (Number(item.market_cap_eok || 0) >= 10000 ? '대형주' : Number(item.market_cap_eok || 0) >= 2000 ? '중형주' : '소형주')}
+                          </span>
+                          <span>{Number(item.market_cap_eok || 0).toLocaleString()}억</span>
                         </div>
                       </td>
 
@@ -3005,19 +3141,13 @@ export default function TetrisScreenerView({
                       </td>
 
                       <td className="p-2.5 text-right">
-                        <div
-                          className={`font-bold ${(item.qoq_pbr_diff ?? 0) <= 0
-                            ? 'text-emerald-300'
-                            : pbrStable
-                              ? 'text-amber-300'
-                              : 'text-rose-400'
-                            }`}
-                        >
-                          {(item.qoq_pbr_diff ?? 0) >= 0 ? `+${item.qoq_pbr_diff}배` : `${item.qoq_pbr_diff}배`}
+                        <div className={`font-bold ${Number(item.foreign_intensity_20d_pct ?? 0) > 0 ? 'text-emerald-300' : Number(item.foreign_intensity_20d_pct ?? 0) < 0 ? 'text-rose-400' : 'text-gray-400'}`}>
+                          20D {Number(item.foreign_intensity_20d_pct ?? 0) >= 0 ? '+' : ''}{Number(item.foreign_intensity_20d_pct ?? 0).toFixed(2)}%
+                          <span className="text-[10px] text-gray-400 ml-1">({Number(item.foreign_net_20d_eok ?? 0) >= 0 ? '+' : ''}{Number(item.foreign_net_20d_eok ?? 0).toFixed(0)}억)</span>
                         </div>
-                        <div className="text-[10px] text-gray-400">
-                          ({(item.qoq_pbr_growth_pct ?? 0) >= 0 ? '+' : ''}
-                          {item.qoq_pbr_growth_pct}%)
+                        <div className={`text-[10px] font-bold ${Number(item.foreign_intensity_5d_pct ?? 0) > 0 ? 'text-cyan-300' : Number(item.foreign_intensity_5d_pct ?? 0) < 0 ? 'text-rose-400' : 'text-gray-500'}`}>
+                          5D {Number(item.foreign_intensity_5d_pct ?? 0) >= 0 ? '+' : ''}{Number(item.foreign_intensity_5d_pct ?? 0).toFixed(2)}%
+                          <span className="text-gray-400 ml-1">({Number(item.foreign_net_5d_eok ?? 0) >= 0 ? '+' : ''}{Number(item.foreign_net_5d_eok ?? 0).toFixed(0)}억)</span>
                         </div>
                       </td>
 
@@ -3031,10 +3161,12 @@ export default function TetrisScreenerView({
                       </td>
 
                       <td className="p-2.5 text-right">
-                        <div className="font-extrabold text-rose-300 text-sm">
-                          {item.roe_pbr_ratio}
+                        <div className={`font-extrabold text-sm ${Number(item.foreign_intensity_change_pct ?? 0) > 0 ? 'text-emerald-300' : Number(item.foreign_intensity_change_pct ?? 0) < 0 ? 'text-rose-400' : 'text-gray-400'}`}>
+                          {Number(item.foreign_intensity_change_pct ?? 0) >= 0 ? '+' : ''}{Number(item.foreign_intensity_change_pct ?? 0).toFixed(2)}%p
                         </div>
-                        <div className="text-[10px] text-gray-400">ROE÷PBR</div>
+                        <div className="text-[10px] text-gray-400">
+                          보유 {Number(item.foreign_hold_ratio ?? 0).toFixed(1)}% ({Number(item.foreign_hold_diff_20d ?? 0) >= 0 ? '+' : ''}{Number(item.foreign_hold_diff_20d ?? 0).toFixed(2)}%p)
+                        </div>
                       </td>
 
                       <td className="p-2.5 text-right">

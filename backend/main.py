@@ -283,6 +283,18 @@ def start_scheduler():
                 print("RS Charts update error:", e)
                 
         scheduler.add_job(update_rs_charts, CronTrigger(hour=7, minute=30, timezone='Asia/Seoul'), id="update_rs_charts", replace_existing=True)
+
+        # 전종목(2,500+) 20일·5일 누적 외국인 순매수금액 매일 장마감 후 자동 동기화 (평일 16:15 KST)
+        def _sync_tetris_foreign_daily():
+            from tetris_foreign_sync import sync_all_tetris_foreign_flow
+            sync_all_tetris_foreign_flow(max_workers=16)
+
+        scheduler.add_job(
+            _safe_job(_sync_tetris_foreign_daily, "sync_tetris_foreign_daily"),
+            CronTrigger(hour=16, minute=15, day_of_week='mon-fri', timezone='Asia/Seoul'),
+            id="sync_tetris_foreign_daily",
+            replace_existing=True,
+        )
         
         if not scheduler.running:
             scheduler.start()
@@ -326,6 +338,19 @@ def api_save_dart_screener_config(payload: Dict[str, Any], request: Request):
     cfg_input = payload.get("config") if isinstance(payload.get("config"), dict) else payload
     data = db.save_tetris_screener_config(cfg_input, uid)
     return {"success": True, **data}
+
+
+@app.get("/api/dart/screener/foreign-status")
+def api_get_tetris_foreign_status():
+    from tetris_foreign_sync import get_foreign_sync_status
+    return {"success": True, "status": get_foreign_sync_status()}
+
+
+@app.post("/api/dart/screener/sync-foreign")
+def api_sync_tetris_foreign_flow():
+    from tetris_foreign_sync import trigger_background_foreign_sync
+    res = trigger_background_foreign_sync()
+    return {"success": True, **res}
 
 @app.get("/api/dart/fundamentals/{ticker}")
 def get_dart_fundamentals(ticker: str):
