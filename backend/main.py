@@ -408,24 +408,25 @@ def get_dart_fundamentals(ticker: str):
     if need_refresh:
         try:
             from ingestion.scrapers.dart_scraper import dart_scraper
-            data_12q = dart_scraper.get_financials_12quarters(clean_ticker)
-            if data_12q:
-                for d in data_12q:
-                    db.insert_dart_financials(
-                        clean_ticker,
-                        d["year"],
-                        d["quarter"],
-                        d["assets"],
-                        d["equity"],
-                        d["liabilities"],
-                        d.get("discrete_revenue", d["revenue"]),
-                        d.get("discrete_operating_profit", d["operating_profit"]),
-                        d.get("discrete_net_profit", d["net_profit"]),
-                        revenue_ttm=d["revenue"],
-                        operating_profit_ttm=d["operating_profit"],
-                        net_profit_ttm=d["net_profit"],
-                    )
-                financials = db.get_dart_financials(clean_ticker)
+            if not dart_scraper.is_recently_fetched(clean_ticker):
+                data_12q = dart_scraper.get_financials_12quarters(clean_ticker)
+                if data_12q:
+                    for d in data_12q:
+                        db.insert_dart_financials(
+                            clean_ticker,
+                            d["year"],
+                            d["quarter"],
+                            d["assets"],
+                            d["equity"],
+                            d["liabilities"],
+                            d.get("discrete_revenue", d["revenue"]),
+                            d.get("discrete_operating_profit", d["operating_profit"]),
+                            d.get("discrete_net_profit", d["net_profit"]),
+                            revenue_ttm=d["revenue"],
+                            operating_profit_ttm=d["operating_profit"],
+                            net_profit_ttm=d["net_profit"],
+                        )
+                    financials = db.get_dart_financials(clean_ticker)
         except Exception as e:
             print(f"Error fetching 12 quarters DART data for {clean_ticker}: {e}")
 
@@ -2946,7 +2947,37 @@ def api_get_fundamentals(ticker: str):
     Returns fundamental metrics (PER, PBR, EPS, ROE) and yearly EPS trend for a given ticker via yfinance.
     """
     import yfinance as yf
+    import re as _re
     try:
+        # 한글 종목명(예: "동원산업")이 직접 전달된 경우 DB에서 6자리 종목코드 자동 해석
+        raw_input_ticker = str(ticker).strip()
+        if _re.search(r"[가-힣]", raw_input_ticker):
+            try:
+                _conn = db.get_db_connection()
+                _cur = _conn.cursor()
+                _cur.execute(
+                    "SELECT ticker FROM tetris_roe_pbr_screener WHERE name = ? LIMIT 1",
+                    (raw_input_ticker,),
+                )
+                _row = _cur.fetchone()
+                if not _row:
+                    _cur.execute(
+                        "SELECT ticker FROM stocks WHERE name = ? LIMIT 1",
+                        (raw_input_ticker,),
+                    )
+                    _row = _cur.fetchone()
+                if not _row:
+                    _cur.execute(
+                        "SELECT ticker FROM tetris_roe_pbr_screener WHERE name LIKE ? ORDER BY market_cap_eok DESC LIMIT 1",
+                        (f"%{raw_input_ticker}%",),
+                    )
+                    _row = _cur.fetchone()
+                _conn.close()
+                if _row and _row["ticker"]:
+                    ticker = str(_row["ticker"]).strip()
+            except Exception:
+                pass
+
         pure_ticker = to_pure_ticker(ticker)
         is_krx = is_korean_stock(ticker)
         yf_ticker = to_yf_ticker(ticker)
@@ -2954,12 +2985,23 @@ def api_get_fundamentals(ticker: str):
         info = {}
         targetMean = 0
         
+        # yfinance info 및 6개월 차트 다운로드를 선행 백그라운드로 동시 시작하여 총 응답시간 단축
+        def _bg_get_yf_info():
+            from utils.yf_util import get_yf_ticker
+            return get_yf_ticker(yf_ticker).info
+
+        benchmark = "^KS11" if yf_ticker.endswith(".KS") or yf_ticker.endswith(".KQ") else "^GSPC"
+        def _bg_download_yf_rs():
+            return (
+                yf.download(yf_ticker, period="6mo", interval="1d", progress=False),
+                yf.download(benchmark, period="6mo", interval="1d", progress=False),
+            )
+
+        yf_info_future = yf_executor.submit(_bg_get_yf_info)
+        yf_rs_future = yf_executor.submit(_bg_download_yf_rs)
+        
         try:
-            def get_info():
-                from utils.yf_util import get_yf_ticker
-                return get_yf_ticker(yf_ticker).info
-            future = yf_executor.submit(get_info)
-            info = future.result(timeout=3)
+            info = yf_info_future.result(timeout=2.8) or {}
             targetMean = info.get("targetMeanPrice", 0) or 0
         except Exception as e:
             print("yfinance info fetch error/timeout:", e)
@@ -3225,13 +3267,7 @@ def api_get_fundamentals(ticker: str):
         rs_chart = []
         price_chart = []
         try:
-            benchmark = "^KS11" if yf_ticker.endswith(".KS") or yf_ticker.endswith(".KQ") else "^GSPC"
-            def download_data():
-                return (yf.download(yf_ticker, period="6mo", interval="1d", progress=False),
-                        yf.download(benchmark, period="6mo", interval="1d", progress=False))
-            
-            future = yf_executor.submit(download_data)
-            df_stk, df_bnc = future.result(timeout=4)
+            df_stk, df_bnc = yf_rs_future.result(timeout=2.5)
             
             if not df_stk.empty:
                 s_close = df_stk['Close'] if 'Close' in df_stk.columns else df_stk.iloc[:, 3]

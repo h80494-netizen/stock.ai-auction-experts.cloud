@@ -178,11 +178,13 @@ def get_naver_fundamentals(code: str):
         if fund_data['market_cap'] > 0 and fund_data['current_price'] > 0:
             fund_data['shares'] = int(round(fund_data['market_cap'] / fund_data['current_price']))
 
-        # DART 12분기 DB에서 분기별/연간 자본총계(equity), 매출, 영업이익, 순이익 보조 맵 로드 (없으면 실시간 DART 12분기 수집)
+        # DART 12분기 DB에서 분기별/연간 자본총계(equity), 매출, 영업이익, 순이익 보조 맵 로드 (없으면 비차단/시간제한 DART 수집)
         dart_map_by_ym = {}
         latest_dart_equity = 0.0
         try:
+            import threading as _th
             import database as _db
+            from ingestion.scrapers.dart_scraper import dart_scraper as _dart_scraper
             d_rows = _db.get_dart_financials(clean_code) or []
             has_2026_3q = any(str(r.get('year')) == '2026' and str(r.get('quarter')) == '11014' for r in d_rows)
             need_dart_refresh = len(d_rows) < 8 or not has_2026_3q
@@ -192,29 +194,37 @@ def get_naver_fundamentals(code: str):
                 r_t = float(lf.get('revenue_ttm') or 0)
                 if r_t > 0 and (r_s > r_t * 0.85 or r_t > r_s * 6.5):
                     need_dart_refresh = True
-            if need_dart_refresh:
-                try:
-                    from ingestion.scrapers.dart_scraper import dart_scraper
-                    data_12q = dart_scraper.get_financials_12quarters(clean_code)
-                    if data_12q:
-                        for d in data_12q:
-                            _db.insert_dart_financials(
-                                clean_code,
-                                d['year'],
-                                d['quarter'],
-                                d['assets'],
-                                d['equity'],
-                                d['liabilities'],
-                                d.get('discrete_revenue', d['revenue']),
-                                d.get('discrete_operating_profit', d['operating_profit']),
-                                d.get('discrete_net_profit', d['net_profit']),
-                                revenue_ttm=d['revenue'],
-                                operating_profit_ttm=d['operating_profit'],
-                                net_profit_ttm=d['net_profit'],
-                            )
-                        d_rows = _db.get_dart_financials(clean_code) or []
-                except Exception:
-                    pass
+            if need_dart_refresh and not _dart_scraper.is_recently_fetched(clean_code):
+                done_evt = _th.Event()
+
+                def _bg_dart_refresh():
+                    try:
+                        data_12q = _dart_scraper.get_financials_12quarters(clean_code)
+                        if data_12q:
+                            for d in data_12q:
+                                _db.insert_dart_financials(
+                                    clean_code,
+                                    d['year'],
+                                    d['quarter'],
+                                    d['assets'],
+                                    d['equity'],
+                                    d['liabilities'],
+                                    d.get('discrete_revenue', d['revenue']),
+                                    d.get('discrete_operating_profit', d['operating_profit']),
+                                    d.get('discrete_net_profit', d['net_profit']),
+                                    revenue_ttm=d['revenue'],
+                                    operating_profit_ttm=d['operating_profit'],
+                                    net_profit_ttm=d['net_profit'],
+                                )
+                    except Exception:
+                        pass
+                    finally:
+                        done_evt.set()
+
+                _th.Thread(target=_bg_dart_refresh, daemon=True).start()
+                # 최대 3.5초까지만 대기하여 펀더멘털 API 타임아웃(500) 원천 차단; 초과 시 백그라운드에서 DB 캐싱 완료
+                if done_evt.wait(timeout=3.5):
+                    d_rows = _db.get_dart_financials(clean_code) or []
             q_to_mm = {'11013': '03', '11012': '06', '11014': '09', '11011': '12'}
             for dr in d_rows:
                 ym = f"{dr.get('year')}{q_to_mm.get(str(dr.get('quarter')), '12')}"

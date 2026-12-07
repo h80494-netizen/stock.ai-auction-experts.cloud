@@ -1,5 +1,10 @@
 import os
+import time
+import threading
+from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
+from requests.adapters import HTTPAdapter
 import zipfile
 import io
 import xml.etree.ElementTree as ET
@@ -24,7 +29,29 @@ class DartScraper:
     def __init__(self, api_key: str = None):
         self.api_key = api_key or os.environ.get("DART_API_KEY")
         self.corp_codes: Dict[str, str] = {}  # ticker -> corp_code
+        self._session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=12, pool_maxsize=12)
+        self._session.mount("https://", adapter)
+        self._session.mount("http://", adapter)
+        self._locks_guard = threading.Lock()
+        self._ticker_locks: Dict[str, threading.Lock] = {}
+        self._recent_fetch_ts: Dict[str, float] = {}
         self.load_corp_codes()
+
+    def _get_ticker_lock(self, ticker: str) -> threading.Lock:
+        with self._locks_guard:
+            lock = self._ticker_locks.get(ticker)
+            if lock is None:
+                lock = threading.Lock()
+                self._ticker_locks[ticker] = lock
+            return lock
+
+    def is_recently_fetched(self, ticker: str, cooldown_sec: int = 600) -> bool:
+        ts = self._recent_fetch_ts.get(str(ticker))
+        return bool(ts and (time.time() - ts) < cooldown_sec)
+
+    def mark_fetched(self, ticker: str):
+        self._recent_fetch_ts[str(ticker)] = time.time()
 
     def load_corp_codes(self):
         """DART 고유번호 ZIP을 다운로드하고 파싱하여 ticker -> corp_code 맵을 만듭니다."""
@@ -79,7 +106,7 @@ class DartScraper:
         }
         
         try:
-            res = requests.get(url, params=params, timeout=10)
+            res = self._session.get(url, params=params, timeout=4.5)
             res.raise_for_status()
             data = res.json()
             
@@ -167,100 +194,132 @@ class DartScraper:
 
     def get_financials_12quarters(self, ticker: str) -> List[Dict]:
         """
-        최근 3년 전부터 최근 분기까지 12개 분기 데이터를 수집하고,
-        '분기데이터 * 4' (연환산, Annualized)를 적용하여 정밀 반환합니다.
+        최근 3년 전부터 최근 분기까지 12개 분기 데이터를 병렬 수집하고,
+        4분기 롤링 합계(TTM)를 산출하여 빠르게 반환합니다.
         """
         corp_code = self.corp_codes.get(ticker)
         if not corp_code:
             print(f"DART corp code not found for {ticker}")
+            self.mark_fetched(ticker)
             return []
 
-        # 분기 코드: 11013 (1Q), 11012 (2Q), 11014 (3Q), 11011 (4Q)
-        # 최근 분기부터 역순 탐색
-        current_year = 2026
-        years_to_check = [current_year - i for i in range(5)] # 2026, 2025, 2024, 2023, 2022
-        quarter_codes = [
-            ("11011", "4Q"),
-            ("11014", "3Q"),
-            ("11012", "2Q"),
-            ("11013", "1Q")
-        ]
+        ticker_lock = self._get_ticker_lock(ticker)
+        with ticker_lock:
+            # 분기 코드: 11013 (1Q), 11012 (2Q), 11014 (3Q), 11011 (4Q)
+            now = datetime.now()
+            current_year = now.year
+            current_month = now.month
+            years_to_check = [current_year - i for i in range(4)]  # 최근 4개년 (최대 16분기)
+            quarter_codes = [
+                ("11011", "4Q"),
+                ("11014", "3Q"),
+                ("11012", "2Q"),
+                ("11013", "1Q"),
+            ]
 
-        collected_reports = {} # (year, q_code) -> raw data
+            # 아직 공시될 수 없는 미래 분기 제외하여 불필요한 API 호출 절감
+            candidate_tasks = []
+            for y in years_to_check:
+                for q_code, _ in quarter_codes:
+                    if y == current_year:
+                        if q_code == "11011":  # 당해연도 사업보고서는 익년 3월 공시
+                            continue
+                        if q_code == "11014" and current_month < 11:
+                            continue
+                        if q_code == "11012" and current_month < 8:
+                            continue
+                        if q_code == "11013" and current_month < 5:
+                            continue
+                    candidate_tasks.append((str(y), q_code))
 
-        for y in years_to_check:
-            for q_code, q_name in quarter_codes:
-                raw = self.get_raw_report_accounts(ticker, str(y), q_code)
-                if raw:
-                    collected_reports[(str(y), q_code)] = raw
-                    # 12분기를 채우기 위해 4Q 계산용 직전 분기 포함하여 충분히 수집 (최대 16개 확보 시 조기 종료 가능)
-                    if len(collected_reports) >= 15:
-                        break
-            if len(collected_reports) >= 15:
-                break
+            collected_reports = {}  # (year, q_code) -> raw data
 
-        if not collected_reports:
-            return []
+            def _fetch_one(task):
+                y_str, q_c = task
+                return (y_str, q_c), self.get_raw_report_accounts(ticker, y_str, q_c)
 
-        # 시간 오름차순 정렬 (연도 오름차순, 분기 오름차순) 후 4분기 롤링 합계(TTM) 산출
-        quarter_sort_weight = {"11013": 1, "11012": 2, "11014": 3, "11011": 4}
-        sorted_keys = sorted(
-            collected_reports.keys(),
-            key=lambda k: (int(k[0]), quarter_sort_weight.get(k[1], 0)),
-        )
+            # 최대 6개 스레드로 병렬 조회 (전체 상한 8초 내 완료)
+            executor = ThreadPoolExecutor(max_workers=6)
+            try:
+                futures = [executor.submit(_fetch_one, t) for t in candidate_tasks]
+                try:
+                    for fut in as_completed(futures, timeout=8.0):
+                        try:
+                            key, raw = fut.result()
+                            if raw:
+                                collected_reports[key] = raw
+                        except Exception:
+                            pass
+                except Exception:
+                    # 일부 요청 타임아웃 시 확보된 분기 데이터만으로 계산 진행
+                    pass
+            finally:
+                executor.shutdown(wait=False, cancel_futures=True)
 
-        discrete_items = []
-        for y, q_code in sorted_keys:
-            r = collected_reports[(y, q_code)]
-            if q_code == "11011":
-                fy_rev = r["revenue_raw"]
-                fy_op = r["op_raw"]
-                fy_np = r["np_raw"]
-                q3_rep = collected_reports.get((y, "11014"))
-                if q3_rep and q3_rep["revenue_add"] > 0:
-                    q4_rev = max(0, fy_rev - q3_rep["revenue_add"])
-                    q4_op = fy_op - q3_rep["op_add"]
-                    q4_np = fy_np - q3_rep["np_add"]
+            self.mark_fetched(ticker)
+
+            if not collected_reports:
+                return []
+
+            # 시간 오름차순 정렬 (연도 오름차순, 분기 오름차순) 후 4분기 롤링 합계(TTM) 산출
+            quarter_sort_weight = {"11013": 1, "11012": 2, "11014": 3, "11011": 4}
+            sorted_keys = sorted(
+                collected_reports.keys(),
+                key=lambda k: (int(k[0]), quarter_sort_weight.get(k[1], 0)),
+            )
+
+            discrete_items = []
+            for y, q_code in sorted_keys:
+                r = collected_reports[(y, q_code)]
+                if q_code == "11011":
+                    fy_rev = r["revenue_raw"]
+                    fy_op = r["op_raw"]
+                    fy_np = r["np_raw"]
+                    q3_rep = collected_reports.get((y, "11014"))
+                    if q3_rep and q3_rep["revenue_add"] > 0:
+                        q4_rev = max(0, fy_rev - q3_rep["revenue_add"])
+                        q4_op = fy_op - q3_rep["op_add"]
+                        q4_np = fy_np - q3_rep["np_add"]
+                    else:
+                        q4_rev = fy_rev / 4.0
+                        q4_op = fy_op / 4.0
+                        q4_np = fy_np / 4.0
+                    discrete_rev, discrete_op, discrete_np = q4_rev, q4_op, q4_np
                 else:
-                    q4_rev = fy_rev / 4.0
-                    q4_op = fy_op / 4.0
-                    q4_np = fy_np / 4.0
-                discrete_rev, discrete_op, discrete_np = q4_rev, q4_op, q4_np
-            else:
-                discrete_rev = r["revenue_raw"]
-                discrete_op = r["op_raw"]
-                discrete_np = r["np_raw"]
+                    discrete_rev = r["revenue_raw"]
+                    discrete_op = r["op_raw"]
+                    discrete_np = r["np_raw"]
 
-            q_label = "1Q" if q_code == "11013" else "2Q" if q_code == "11012" else "3Q" if q_code == "11014" else "4Q"
-            discrete_items.append({
-                "ticker": ticker,
-                "year": y,
-                "quarter": q_code,
-                "quarter_label": q_label,
-                "assets": r["assets"],       # 해당 분기말 시점 자산총계 (절대 합산 안 함)
-                "equity": r["equity"],       # 해당 분기말 시점 자본총계 (절대 합산 안 함)
-                "liabilities": r["liabilities"],
-                "discrete_revenue": discrete_rev,
-                "discrete_operating_profit": discrete_op,
-                "discrete_net_profit": discrete_np,
-            })
+                q_label = "1Q" if q_code == "11013" else "2Q" if q_code == "11012" else "3Q" if q_code == "11014" else "4Q"
+                discrete_items.append({
+                    "ticker": ticker,
+                    "year": y,
+                    "quarter": q_code,
+                    "quarter_label": q_label,
+                    "assets": r["assets"],       # 해당 분기말 시점 자산총계 (절대 합산 안 함)
+                    "equity": r["equity"],       # 해당 분기말 시점 자본총계 (절대 합산 안 함)
+                    "liabilities": r["liabilities"],
+                    "discrete_revenue": discrete_rev,
+                    "discrete_operating_profit": discrete_op,
+                    "discrete_net_profit": discrete_np,
+                })
 
-        calculated_list = []
-        for idx, item in enumerate(discrete_items):
-            win = discrete_items[max(0, idx - 3) : idx + 1]
-            factor = 4.0 / len(win) if win else 1.0
-            ttm_rev = sum(w["discrete_revenue"] for w in win) * factor
-            ttm_op = sum(w["discrete_operating_profit"] for w in win) * factor
-            ttm_np = sum(w["discrete_net_profit"] for w in win) * factor
-            calculated_list.append({
-                **item,
-                "revenue": ttm_rev,              # 최근 4분기 롤링 합계 (TTM, 예: 작년 4Q~금년 3Q)
-                "operating_profit": ttm_op,      # 최근 4분기 롤링 합계 (TTM)
-                "net_profit": ttm_np,            # 최근 4분기 롤링 합계 (TTM)
-            })
+            calculated_list = []
+            for idx, item in enumerate(discrete_items):
+                win = discrete_items[max(0, idx - 3) : idx + 1]
+                factor = 4.0 / len(win) if win else 1.0
+                ttm_rev = sum(w["discrete_revenue"] for w in win) * factor
+                ttm_op = sum(w["discrete_operating_profit"] for w in win) * factor
+                ttm_np = sum(w["discrete_net_profit"] for w in win) * factor
+                calculated_list.append({
+                    **item,
+                    "revenue": ttm_rev,              # 최근 4분기 롤링 합계 (TTM, 예: 작년 4Q~금년 3Q)
+                    "operating_profit": ttm_op,      # 최근 4분기 롤링 합계 (TTM)
+                    "net_profit": ttm_np,            # 최근 4분기 롤링 합계 (TTM)
+                })
 
-        # 최근 12개 분기만 슬라이싱
-        recent_12 = calculated_list[-12:]
-        return recent_12
+            # 최근 12개 분기만 슬라이싱
+            recent_12 = calculated_list[-12:]
+            return recent_12
 
 dart_scraper = DartScraper()

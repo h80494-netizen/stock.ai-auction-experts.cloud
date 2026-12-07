@@ -72,17 +72,23 @@ export default function TargetAnalysis({ stocks = [], globalStocks = [], onNavig
     }
 
     try {
-      const res = await fetch(`/api/fundamentals/${ticker}`);
+      const encodedTicker = encodeURIComponent(String(ticker).trim());
+      let res = await fetch(`/api/fundamentals/${encodedTicker}`);
+      if (!res.ok && res.status >= 500) {
+        // 일시적 서버/프록시 지연 시 1회 자동 재시도
+        await new Promise((resolve) => setTimeout(resolve, 800));
+        res = await fetch(`/api/fundamentals/${encodedTicker}`);
+      }
       if (!res.ok) {
         alert("서버 오류가 발생했습니다. 잠시 후 다시 시도해주세요.");
         return;
       }
-      if (!res.ok) throw new Error(res.statusText || 'API Error');
       const fund = await res.json();
       if (fund.error) {
         alert("해당 종목의 데이터가 없습니다.");
         return;
       }
+      const resolvedTicker = String(fund.ticker || ticker);
       
       let trend = 'FLAT';
       let target1mAgo = 0;
@@ -107,7 +113,7 @@ export default function TargetAnalysis({ stocks = [], globalStocks = [], onNavig
       
       // Determine country
       let country = 'US';
-      const tickerStr = String(ticker);
+      const tickerStr = String(resolvedTicker);
       if (tickerStr.endsWith('.KS') || tickerStr.endsWith('.KQ') || tickerStr.startsWith('KRX:') || (!isNaN(Number(tickerStr)) && tickerStr.length==6)) {
           country = 'KR';
       } else if (tickerStr.endsWith('.T')) {
@@ -126,16 +132,16 @@ export default function TargetAnalysis({ stocks = [], globalStocks = [], onNavig
         latestTargetDate: fund.target_history?.[0]?.time || ''
       };
       
-      targetCache[ticker] = cacheData;
+      targetCache[resolvedTicker] = cacheData;
       
       const newEntry = {
-        ticker,
-        symbol: ticker,
-        name: fund.name || ticker,
+        ticker: resolvedTicker,
+        symbol: resolvedTicker,
+        name: fund.name || resolvedTicker,
         ...cacheData
       };
       
-      setTargetData(prev => [newEntry, ...prev]);
+      setTargetData(prev => [newEntry, ...prev.filter(p => p.ticker !== resolvedTicker)]);
       setSelectedStock(newEntry);
     } catch (e) {
       alert("데이터를 가져오는 중 오류가 발생했습니다.");
