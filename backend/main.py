@@ -295,6 +295,30 @@ def start_scheduler():
             id="sync_tetris_foreign_daily",
             replace_existing=True,
         )
+
+        # 전종목(2,500+) 실시간 주가·시가총액·확정 재무비율(ROE/PBR/PER/BPS/EPS) 자동 동기화 (평일 09:10, 12:10, 15:45 KST)
+        def _sync_tetris_fundamentals_daily():
+            from tetris_fundamentals_sync import sync_all_tetris_fundamentals
+            sync_all_tetris_fundamentals(max_workers=20)
+
+        scheduler.add_job(
+            _safe_job(_sync_tetris_fundamentals_daily, "sync_tetris_fundamentals_0910"),
+            CronTrigger(hour=9, minute=10, day_of_week='mon-fri', timezone='Asia/Seoul'),
+            id="sync_tetris_fundamentals_0910",
+            replace_existing=True,
+        )
+        scheduler.add_job(
+            _safe_job(_sync_tetris_fundamentals_daily, "sync_tetris_fundamentals_1210"),
+            CronTrigger(hour=12, minute=10, day_of_week='mon-fri', timezone='Asia/Seoul'),
+            id="sync_tetris_fundamentals_1210",
+            replace_existing=True,
+        )
+        scheduler.add_job(
+            _safe_job(_sync_tetris_fundamentals_daily, "sync_tetris_fundamentals_1545"),
+            CronTrigger(hour=15, minute=45, day_of_week='mon-fri', timezone='Asia/Seoul'),
+            id="sync_tetris_fundamentals_1545",
+            replace_existing=True,
+        )
         
         if not scheduler.running:
             scheduler.start()
@@ -350,6 +374,19 @@ def api_get_tetris_foreign_status():
 def api_sync_tetris_foreign_flow():
     from tetris_foreign_sync import trigger_background_foreign_sync
     res = trigger_background_foreign_sync()
+    return {"success": True, **res}
+
+
+@app.get("/api/dart/screener/fundamentals-status")
+def api_get_tetris_fundamentals_status():
+    from tetris_fundamentals_sync import get_fundamentals_sync_status
+    return {"success": True, "status": get_fundamentals_sync_status()}
+
+
+@app.post("/api/dart/screener/sync-fundamentals")
+def api_sync_tetris_fundamentals():
+    from tetris_fundamentals_sync import trigger_background_fundamentals_sync
+    res = trigger_background_fundamentals_sync()
     return {"success": True, **res}
 
 @app.get("/api/dart/fundamentals/{ticker}")

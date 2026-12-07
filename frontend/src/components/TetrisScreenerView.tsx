@@ -78,6 +78,8 @@ export default function TetrisScreenerView({
   const [minForeign5dPct, setMinForeign5dPct] = useState<number>(0.05);
   const [foreignSyncStatus, setForeignSyncStatus] = useState<any>(null);
   const [syncingForeign, setSyncingForeign] = useState<boolean>(false);
+  const [fundSyncStatus, setFundSyncStatus] = useState<any>(null);
+  const [syncingFund, setSyncingFund] = useState<boolean>(false);
   // 하위 호환 상태 (기본 비활성화)
   const [useRoePbrRatio, setUseRoePbrRatio] = useState<boolean>(false);
   const [minRoePbrRatio, setMinRoePbrRatio] = useState<number>(10.0);
@@ -204,6 +206,45 @@ export default function TetrisScreenerView({
       use_mcap_tier: true,
       mcap_tiers: nextTiers,
     });
+  };
+
+  const fetchFundSyncStatus = async () => {
+    try {
+      const res = await fetch('/api/dart/screener/fundamentals-status', { cache: 'no-store' });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.status) {
+          setFundSyncStatus(data.status);
+          return data.status;
+        }
+      }
+    } catch {}
+    return null;
+  };
+
+  const handleSyncFundamentals = async () => {
+    setSyncingFund(true);
+    try {
+      await fetch('/api/dart/screener/sync-fundamentals', { method: 'POST' });
+      let tries = 0;
+      const poll = async () => {
+        tries += 1;
+        const st = await fetchFundSyncStatus();
+        if (st && !st.running) {
+          setSyncingFund(false);
+          await executeScreener();
+          return;
+        }
+        if (tries < 30) {
+          setTimeout(poll, 2500);
+        } else {
+          setSyncingFund(false);
+        }
+      };
+      setTimeout(poll, 2000);
+    } catch {
+      setSyncingFund(false);
+    }
   };
 
   const fetchForeignSyncStatus = async () => {
@@ -371,6 +412,7 @@ export default function TetrisScreenerView({
       }
       if (mounted) {
         fetchForeignSyncStatus();
+        fetchFundSyncStatus();
         // 전체 상장종목(2,526개) 유니버스를 백그라운드에서 함께 로드하여 64개 세부업종/31개 중분류 버튼과 전체 업종 종목수를 항상 누락 없이 표시
         fetch('/api/dart/screener', {
           method: 'POST',
@@ -990,10 +1032,29 @@ export default function TetrisScreenerView({
             <span>🧩 ROE · PBR · PER 밸류에이션 갭 종목 필터링 (Tetris Screener)</span>
           </h2>
           <p className="text-xs text-gray-400 mt-1">
-            <strong className="text-emerald-300">4분기 롤링 TTM 순이익 &amp; 분기말 자본 기준:</strong> 순이익·EPS는 분기마다 직전 4개 분기 합계(예: 작년 4Q~금년 3Q 합산)로 롤링하고, 자본·자산·BPS는 해당 분기말(예: 3분기말) 시점 잔액(비합산)을 적용해 ROE, PER, PBR 및 전분기 대비 개선폭(ΔROE)을 정밀 산출합니다.
+            <strong className="text-emerald-300">실시간 주가·시가총액 &amp; 4분기 확정 TTM 재무비율(ROE·PBR·PER):</strong> 네이버 금융 실시간 시가총액 및 최신 확정 분기 실적(`25.3Q~26.2Q → 25.4Q~26.3Q`) 기준으로 산출되며, 평일 09:10 · 12:10 · 15:45 자동 최신화됩니다.
+            {fundSyncStatus?.db_latest_updated_at && (
+              <span className="ml-2 text-cyan-300 font-mono">
+                (최근 재무·시세 갱신: {fundSyncStatus.db_latest_updated_at})
+              </span>
+            )}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={syncingFund}
+            onClick={handleSyncFundamentals}
+            className="bg-cyan-950/90 hover:bg-cyan-900 text-cyan-200 font-extrabold py-2.5 px-4 rounded-xl transition-all shadow-lg border border-cyan-400/60 active:scale-95 flex items-center gap-1.5 cursor-pointer text-xs sm:text-sm"
+            title="전종목(2,526개)의 실시간 주가, 시가총액, 최신 확정 ROE·PBR·PER을 네이버 금융에서 즉시 재수집합니다 (~35초)"
+          >
+            <span>🔄</span>
+            <span>
+              {syncingFund
+                ? `시세·재무 갱신중 (${fundSyncStatus?.progress || 0}/${fundSyncStatus?.total || 2526})`
+                : '전종목 주가·시총·재무 최신화'}
+            </span>
+          </button>
           {onNavigateSectorRS && (
             <button
               type="button"
