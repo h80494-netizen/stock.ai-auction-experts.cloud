@@ -400,6 +400,8 @@ export default function Home() {
                 { id: 'etf_strategy', label: '⚡ ETF 투자전략', accent: 'border-sky-500/50 text-sky-200' },
                 { id: 'etf_history', label: '📜 ETF 시뮬레이션 히스토리', accent: 'border-sky-500/50 text-sky-200' },
                 { id: 'etf', label: '🗺️ ETF/ETN 맵', accent: 'border-sky-500/50 text-sky-200' },
+                { id: 'sector_rs', label: '📈 섹터 상대강도 (Sector RS)', accent: 'border-rose-500/60 text-rose-200' },
+                { id: 'tetris', label: '🧱 종목 필터링 (Tetris)', accent: 'border-purple-500/50 text-purple-200' },
                 { id: 'target', label: '🎯 AI 목표가/수익률', accent: 'border-rose-500/60 text-rose-200' },
                 { id: 'dartlab', label: '📊 재무분석 (DartLab)', accent: 'border-indigo-500/60 text-indigo-200' },
                 { id: 'reports', label: '📑 증권사 리포트 요약', accent: 'border-indigo-500/50 text-indigo-200' },
@@ -412,8 +414,6 @@ export default function Home() {
                 { id: 'competitor', label: '⚔️ 경쟁업체 분석', accent: 'border-amber-500/50 text-amber-200' },
                 { id: 'global', label: '🌍 글로벌 지수', accent: 'border-orange-500/50 text-orange-200' },
                 { id: 'derivatives', label: '📊 파생/수급 랩', accent: 'border-teal-500/50 text-teal-200' },
-                { id: 'sector_rs', label: '📈 섹터 상대강도 (Sector RS)', accent: 'border-rose-500/60 text-rose-200' },
-                { id: 'tetris', label: '🧱 종목 필터링 (Tetris)', accent: 'border-purple-500/50 text-purple-200' },
                 { id: 'scanner', label: '🕷️ DB크롤링 스캐너', accent: 'border-blue-500/50 text-blue-200' },
               ].map(item => {
                 const locked = !isMenuAllowed(item.id);
@@ -514,6 +514,26 @@ export default function Home() {
             ETF/ETN 맵
           </button>
           <button
+            onClick={() => setActiveTab('sector_rs')}
+            className={`px-3 py-1.5 rounded font-bold text-xs border whitespace-nowrap flex-shrink-0 ${
+              activeTab === 'sector_rs'
+                ? 'bg-rose-900/40 border-rose-500 text-rose-300 shadow-md shadow-rose-900/30'
+                : 'bg-transparent border-transparent text-gray-300 hover:text-white'
+            }`}
+          >
+            📈 섹터 상대강도 (Sector RS)
+          </button>
+          <button
+            onClick={() => setActiveTab('tetris')}
+            className={`px-3 py-1.5 rounded font-bold text-xs border whitespace-nowrap flex-shrink-0 ${
+              activeTab === 'tetris' 
+                ? 'bg-purple-900/30 border-purple-700 text-purple-400' 
+                : 'bg-transparent border-transparent text-gray-300 hover:text-white'
+            }`}
+          >
+            종목 필터링 (Tetris)
+          </button>
+          <button
             onClick={() => setActiveTab('target')}
             className={`px-3 py-1.5 rounded font-bold text-xs border transition-colors whitespace-nowrap flex-shrink-0 ${
               activeTab === 'target' ? 'bg-rose-900/40 border-red-500 text-white' : 'border-transparent text-gray-300 hover:text-white'
@@ -612,26 +632,6 @@ export default function Home() {
             }`}
           >
             파생/수급 랩
-          </button>
-          <button
-            onClick={() => setActiveTab('sector_rs')}
-            className={`px-3 py-1.5 rounded font-bold text-xs border whitespace-nowrap flex-shrink-0 ${
-              activeTab === 'sector_rs'
-                ? 'bg-rose-900/40 border-rose-500 text-rose-300 shadow-md shadow-rose-900/30'
-                : 'bg-transparent border-transparent text-gray-400 hover:text-gray-200'
-            }`}
-          >
-            📈 섹터 상대강도 (Sector RS)
-          </button>
-          <button
-            onClick={() => setActiveTab('tetris')}
-            className={`px-3 py-1.5 rounded font-bold text-xs border whitespace-nowrap flex-shrink-0 ${
-              activeTab === 'tetris' 
-                ? 'bg-purple-900/30 border-purple-700 text-purple-400' 
-                : 'bg-transparent border-transparent text-gray-400 hover:text-gray-200'
-            }`}
-          >
-            종목 필터링 (Tetris)
           </button>
           <button
             onClick={() => setActiveTab('scanner')}
