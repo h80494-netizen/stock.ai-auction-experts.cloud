@@ -1,6 +1,7 @@
 import sqlite3
 import os
 import json
+from typing import Optional
 
 DB_FILE = os.path.join(os.path.dirname(__file__), "stock_data.sqlite3")
 

@@ -328,7 +328,8 @@ def start_scheduler():
 
 @app.on_event("shutdown")
 def stop_scheduler():
-    scheduler.shutdown()
+    if scheduler.running:
+        scheduler.shutdown()
 
 @app.get("/")
 def read_root():
