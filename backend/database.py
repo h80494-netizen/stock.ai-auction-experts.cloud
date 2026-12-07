@@ -1087,7 +1087,7 @@ def get_dart_screener_results(conditions: dict):
                     continue
             elif foreign_mode == "ACCEL_5D":
                 # 5일 시총대비 순매수 강도가 플러스(+)이면서 20일 평균 5일 페이스 대비 증가(가속)한 종목
-                if f_int_5d < max(0.01, min_foreign_5d_pct) or f_int_chg < max(0.0, min_foreign_change_pct):
+                if f_int_5d <= 0.0 or f_int_5d < min_foreign_5d_pct or f_int_chg < max(0.0, min_foreign_change_pct):
                     continue
             elif foreign_mode == "ONLY_20D":
                 if f_int_20d < min_foreign_20d_pct:

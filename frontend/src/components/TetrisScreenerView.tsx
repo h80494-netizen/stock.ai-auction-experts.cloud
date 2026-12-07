@@ -670,6 +670,15 @@ export default function TetrisScreenerView({
     return s ? s.name : item.ticker;
   };
 
+  // 영문 브랜드명(POSCO홀딩스 등)이 가나다순에서 맨 뒤로 밀리거나 '포스코' 한글 검색에서 누락되지 않도록 정규화
+  const normalizeKoreanSortKey = (rawName: string) => {
+    const s = String(rawName || '').trim();
+    const upper = s.toUpperCase();
+    if (upper.startsWith('POSCO')) return '포스코' + s.slice(5);
+    if (upper.startsWith('NAVER')) return '네이버' + s.slice(5);
+    return s;
+  };
+
   // 섹터(중분류 31개 vs 거래소 세부업종 64개) 기준 종목 수 집계 및 섹터 필터링된 결과
   const getItemSectorLabel = (it: any) => {
     if (sectorTaxonomyMode === 'SUB_SECTOR') {
@@ -729,16 +738,20 @@ export default function TetrisScreenerView({
     }
     if (stockSearchQuery.trim()) {
       const q = stockSearchQuery.trim().toLowerCase();
-      base = base.filter(
-        (it: any) =>
-          String(getStockName(it) || '').toLowerCase().includes(q) ||
+      base = base.filter((it: any) => {
+        const rawNm = String(getStockName(it) || '');
+        const normNm = normalizeKoreanSortKey(rawNm);
+        return (
+          rawNm.toLowerCase().includes(q) ||
+          normNm.toLowerCase().includes(q) ||
           String(it.ticker || '').toLowerCase().includes(q) ||
           String(it.sub_sector || '').toLowerCase().includes(q) ||
           String(it.business_desc || '').toLowerCase().includes(q)
-      );
+        );
+      });
     }
-    // ④ 시가총액 규모(대형주/중형주/소형주) 실시간 필터링 (특정 섹터 선택 상태에서도 대형주만 클릭 시 대형주만 표시)
-    if (useMcapTier && mcapTiers.length > 0 && mcapTiers.length < 3) {
+    // ④ 시가총액 규모(대형주/중형주/소형주) 실시간 필터링 (전종목 보기 ON 시 해제)
+    if (useMcapTier && !bypassValuationFilters && mcapTiers.length > 0 && mcapTiers.length < 3) {
       base = base.filter((it: any) => {
         const cap = Number(it.market_cap_eok || 0);
         const tier = it.mcap_tier || (cap >= 10000 ? 'LARGE' : cap >= 2000 ? 'MID' : 'SMALL');
@@ -755,7 +768,7 @@ export default function TetrisScreenerView({
           return f20 >= minForeign20dPct && f5 >= minForeign5dPct;
         }
         if (foreignMode === 'ACCEL_5D') {
-          return f5 >= Math.max(0.01, minForeign5dPct) && fChg >= 0;
+          return f5 > 0 && f5 >= minForeign5dPct && fChg >= 0;
         }
         if (foreignMode === 'ONLY_20D') {
           return f20 >= minForeign20dPct;
@@ -808,7 +821,7 @@ export default function TetrisScreenerView({
       base.sort((a: any, b: any) => {
         switch (tableSortKey) {
           case 'NAME':
-            return String(getStockName(a) || '').localeCompare(String(getStockName(b) || ''), 'ko') * dir;
+            return normalizeKoreanSortKey(getStockName(a)).localeCompare(normalizeKoreanSortKey(getStockName(b)), 'ko') * dir;
           case 'SECTOR': {
             const sa = `${a.market || ''} ${a.sector || ''}`;
             const sb = `${b.market || ''} ${b.sector || ''}`;
@@ -1715,7 +1728,7 @@ export default function TetrisScreenerView({
                   type="range"
                   min="-1"
                   max="3"
-                  step="0.05"
+                  step="0.01"
                   value={minForeign20dPct}
                   disabled={!useForeignIntensity}
                   onChange={(e) => setMinForeign20dPct(Number(e.target.value))}
@@ -1723,7 +1736,7 @@ export default function TetrisScreenerView({
                 />
                 <input
                   type="number"
-                  step="0.05"
+                  step="0.01"
                   value={minForeign20dPct}
                   disabled={!useForeignIntensity}
                   onChange={(e) => setMinForeign20dPct(Number(e.target.value))}
@@ -1737,7 +1750,7 @@ export default function TetrisScreenerView({
                   type="range"
                   min="-1"
                   max="2"
-                  step="0.05"
+                  step="0.01"
                   value={minForeign5dPct}
                   disabled={!useForeignIntensity}
                   onChange={(e) => setMinForeign5dPct(Number(e.target.value))}
@@ -1745,7 +1758,7 @@ export default function TetrisScreenerView({
                 />
                 <input
                   type="number"
-                  step="0.05"
+                  step="0.01"
                   value={minForeign5dPct}
                   disabled={!useForeignIntensity}
                   onChange={(e) => setMinForeign5dPct(Number(e.target.value))}
@@ -3025,6 +3038,19 @@ export default function TetrisScreenerView({
             <span className="text-xs bg-emerald-900/80 border border-emerald-500/40 text-emerald-200 px-3 py-0.5 rounded-full font-mono">
               차트 표기 {chartPlotState.visibleItems.length}개 종목 (1:1 동기화)
             </span>
+            {!bypassValuationFilters && (useMcapTier || useForeignIntensity) && (
+              <span className="text-[11px] bg-amber-950/70 border border-amber-500/40 text-amber-200 px-2.5 py-0.5 rounded-full font-mono">
+                적용필터:{' '}
+                {useMcapTier
+                  ? mcapTiers.length === 3
+                    ? '전규모'
+                    : mcapTiers.map((t) => (t === 'LARGE' ? '대형주' : t === 'MID' ? '중형주' : '소형주')).join('·')
+                  : '전규모'}
+                {useForeignIntensity
+                  ? ` · ⑥외국인(${foreignMode === 'ACCEL_5D' ? '5D가속' : foreignMode === 'BOTH_20D_5D' ? '20D+5D' : foreignMode} 5D≥${minForeign5dPct}%)`
+                  : ''}
+              </span>
+            )}
           </h3>
           <span className="text-xs text-gray-400">
             종목 클릭 시 상단 종목 상세 분석 리포트로 즉시 연동됩니다.
