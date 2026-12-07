@@ -858,6 +858,193 @@ def ensure_tetris_roe_pbr_seeded():
         conn.close()
 
 
+CYCLICAL_SECTORS = {
+    "반도체", "전기·전자", "철강금속", "화학", "조선", "기계", "건설업",
+    "자동차", "자동차부품", "운수·운송", "에너지", "디스플레이", "금융",
+    "레저·엔터", "종이·포장", "휴대폰",
+}
+DEFENSIVE_SECTORS = {
+    "식음료", "생활용품", "통신", "제약", "유통", "섬유·패션", "서비스", "미디어·교육",
+}
+
+
+def _classify_cyclical_type(sector: str, sub_sector: str = ""):
+    sec = str(sector or "").strip()
+    if sec in CYCLICAL_SECTORS:
+        return "CYCLICAL", "경기민감"
+    if sec in DEFENSIVE_SECTORS:
+        return "DEFENSIVE", "경기둔감"
+    return "GROWTH", "구조성장"
+
+
+def _clamp(v: float, lo: float = 0.0, hi: float = 100.0) -> float:
+    return max(lo, min(hi, float(v)))
+
+
+def _compute_tetris_investment_score(
+    roe: float,
+    prev_q_roe: float,
+    qoq_roe_diff: float,
+    pbr: float,
+    roe_pbr_ratio: float,
+    price_chg_60d: float,
+    price_chg_20d: float,
+    target_upside_pct: float,
+    target_price_source: str,
+    f_int_20d: float,
+    f_int_5d: float,
+    f_int_chg: float,
+    mcap_tier: str,
+    cyclical_type: str,
+    roe_turnaround_type: str,
+    weights: Optional[dict] = None,
+    macro_regime: str = "BALANCED",
+    mcap_preference: str = "LARGE_PREF",
+) -> dict:
+    """
+    7대 멀티팩터 투자순위 정량 스코어링 (0~100점):
+    - 1순위: ROE 상승(ΔROE>0)하는데 최근 주가가 하락(60D<0)한 저평가 종목
+    - 2순위: 주가가 상승하지만 이익(ROE) 증가폭이 주가 상승률보다 더 큰 종목
+    - 목표가 대비 상승여력(잠재력), PBR 저평가, 외국인 20D·5D 순매수 강도, 대중소형주, 경기민감/둔감 반영
+    """
+    w = weights or {}
+    w_div = float(w.get("divergence", 26.0))
+    w_roe = float(w.get("roe", 18.0))
+    w_target = float(w.get("target", 16.0))
+    w_pbr = float(w.get("pbr", 14.0))
+    w_foreign = float(w.get("foreign", 14.0))
+    w_mcap = float(w.get("mcap", 6.0))
+    w_macro = float(w.get("macro", 6.0))
+    w_sum = max(1.0, w_div + w_roe + w_target + w_pbr + w_foreign + w_mcap + w_macro)
+
+    # ① 실적-주가 괴리 알파 (1순위: ROE↑ + 주가↓, 2순위: 주가↑이나 이익증가폭이 더 큼)
+    # 이익(ROE) 상대 증가율(%) 추정: 전분기 대비 ROE 개선률
+    roe_rel_growth_pct = (qoq_roe_diff / max(3.0, abs(prev_q_roe))) * 100.0 if qoq_roe_diff > 0 else qoq_roe_diff * 5.0
+    is_roe_rising = (qoq_roe_diff > 0.2 and roe > 0.0) or (roe_turnaround_type == "TURNAROUND_PROFIT")
+    eff_price_chg = price_chg_60d if abs(price_chg_60d) > 0.01 else price_chg_20d
+
+    if is_roe_rising and eff_price_chg < 0.0:
+        # 🥇 1순위: ROE 상승하는데 주가는 빠진 저평가 괴리 종목
+        drop_bonus = min(10.0, abs(eff_price_chg) * 0.35)
+        roe_up_bonus = min(10.0, qoq_roe_diff * 1.4)
+        score_div = _clamp(80.0 + drop_bonus + roe_up_bonus)
+        alpha_code = "PRIORITY_1_ROE_UP_PRICE_DOWN"
+        alpha_label = "🥇 1순위: ROE↑·주가↓ 저평가"
+    elif is_roe_rising and eff_price_chg >= 0.0 and (roe_rel_growth_pct > eff_price_chg * 1.15 or (qoq_roe_diff * 4.5 > eff_price_chg and pbr <= 2.2)):
+        # 🥈 2순위: 주가가 상승하지만 이익(ROE) 증가폭이 주가 상승률보다 더 큰 종목
+        outpace_gap = max(0.0, roe_rel_growth_pct - eff_price_chg)
+        score_div = _clamp(68.0 + min(20.0, outpace_gap * 0.25 + qoq_roe_diff * 1.2))
+        alpha_code = "PRIORITY_2_EARNINGS_OUTPACE_PRICE"
+        alpha_label = "🥈 2순위: 이익증가 > 주가상승"
+    elif is_roe_rising:
+        score_div = _clamp(50.0 + min(15.0, qoq_roe_diff * 1.5) - min(15.0, max(0.0, eff_price_chg - 25.0) * 0.4))
+        alpha_code = "ROE_UP_MOMENTUM"
+        alpha_label = "📈 ROE 개선 추세"
+    elif roe >= 12.0 and eff_price_chg < -5.0:
+        score_div = _clamp(52.0 + min(16.0, abs(eff_price_chg) * 0.4))
+        alpha_code = "HIGH_ROE_DIP"
+        alpha_label = "💎 고ROE 주가조정"
+    else:
+        score_div = _clamp(32.0 + qoq_roe_diff * 2.5 - max(0.0, eff_price_chg) * 0.4)
+        alpha_code = "GENERAL"
+        alpha_label = "⚪ 일반"
+
+    # ② ROE 절대수준 & 개선폭
+    roe_lvl_s = _clamp((roe / 28.0) * 60.0, 0.0, 60.0) if roe > 0 else _clamp(10.0 + roe * 0.5, 0.0, 10.0)
+    roe_diff_s = _clamp(((qoq_roe_diff + 4.0) / 12.0) * 40.0, 0.0, 40.0)
+    turn_bonus = 12.0 if roe_turnaround_type == "TURNAROUND_PROFIT" else (-15.0 if roe_turnaround_type == "TURNAROUND_LOSS" else 0.0)
+    score_roe = _clamp(roe_lvl_s + roe_diff_s + turn_bonus)
+
+    # ③ PBR 저평가 (밸류에이션 갭)
+    if pbr <= 0:
+        score_pbr = 20.0
+    elif pbr <= 0.5:
+        score_pbr = 95.0
+    elif pbr <= 1.2:
+        score_pbr = 95.0 - ((pbr - 0.5) / 0.7) * 23.0
+    elif pbr <= 2.5:
+        score_pbr = 72.0 - ((pbr - 1.2) / 1.3) * 27.0
+    elif pbr <= 5.0:
+        score_pbr = 45.0 - ((pbr - 2.5) / 2.5) * 25.0
+    else:
+        score_pbr = max(5.0, 20.0 - (pbr - 5.0) * 2.0)
+    if roe_pbr_ratio >= 12.0 and roe > 0:
+        score_pbr = _clamp(score_pbr + min(10.0, (roe_pbr_ratio - 10.0) * 0.4))
+
+    # ④ 목표가 대비 잠재력 (상승여력 %)
+    if target_price_source == "CONSENSUS":
+        score_target = _clamp(((target_upside_pct + 15.0) / 115.0) * 92.0 + 8.0)
+    elif target_price_source == "RIM_EST":
+        score_target = _clamp(((target_upside_pct + 15.0) / 125.0) * 80.0)
+    else:
+        score_target = 35.0
+
+    # ⑤ 외국인 순매수 강도 (20D · 5D · 5D 가속)
+    s_f20 = _clamp(50.0 + f_int_20d * 22.0)
+    s_f5 = _clamp(50.0 + f_int_5d * 40.0)
+    s_fchg = _clamp(50.0 + f_int_chg * 35.0)
+    dual_buy_bonus = 10.0 if (f_int_20d > 0.05 and f_int_5d > 0.02) else 0.0
+    score_foreign = _clamp(s_f20 * 0.40 + s_f5 * 0.35 + s_fchg * 0.25 + dual_buy_bonus)
+
+    # ⑥ 시가총액 규모 (대·중·소형주 선호)
+    mp = str(mcap_preference or "LARGE_PREF").upper()
+    if mp == "SMALL_MID_PREF":
+        score_mcap = 88.0 if mcap_tier == "SMALL" else (84.0 if mcap_tier == "MID" else 60.0)
+    elif mp == "BALANCED":
+        score_mcap = 75.0
+    else:  # LARGE_PREF
+        score_mcap = 90.0 if mcap_tier == "LARGE" else (76.0 if mcap_tier == "MID" else 58.0)
+
+    # ⑦ 경기민감 / 경기둔감 매크로 적합도
+    mr = str(macro_regime or "BALANCED").upper()
+    if mr == "CYCLICAL_PREF":
+        score_macro = 96.0 if cyclical_type == "CYCLICAL" else (74.0 if cyclical_type == "GROWTH" else 52.0)
+    elif mr == "DEFENSIVE_PREF":
+        score_macro = 96.0 if cyclical_type == "DEFENSIVE" else (68.0 if cyclical_type == "GROWTH" else 50.0)
+    else:
+        score_macro = 75.0
+
+    total_score = (
+        score_div * w_div
+        + score_roe * w_roe
+        + score_target * w_target
+        + score_pbr * w_pbr
+        + score_foreign * w_foreign
+        + score_mcap * w_mcap
+        + score_macro * w_macro
+    ) / w_sum
+    total_score = round(_clamp(total_score), 1)
+
+    if total_score >= 80.0:
+        grade = "S"
+    elif total_score >= 72.0:
+        grade = "A+"
+    elif total_score >= 65.0:
+        grade = "A"
+    elif total_score >= 55.0:
+        grade = "B+"
+    elif total_score >= 45.0:
+        grade = "B"
+    else:
+        grade = "C"
+
+    return {
+        "invest_score": total_score,
+        "invest_grade": grade,
+        "alpha_priority_code": alpha_code,
+        "alpha_priority_label": alpha_label,
+        "factor_scores": {
+            "divergence": round(score_div, 1),
+            "roe": round(score_roe, 1),
+            "target": round(score_target, 1),
+            "pbr": round(score_pbr, 1),
+            "foreign": round(score_foreign, 1),
+            "mcap": round(score_mcap, 1),
+            "macro": round(score_macro, 1),
+        },
+    }
+
+
 def get_dart_screener_results(conditions: dict):
     """
     ROE / PBR / PER 관점의 핵심 종목 필터링 엔진:
@@ -869,6 +1056,11 @@ def get_dart_screener_results(conditions: dict):
     try:
         from tetris_foreign_sync import ensure_tetris_foreign_columns
         ensure_tetris_foreign_columns()
+    except Exception:
+        pass
+    try:
+        from tetris_fundamentals_sync import ensure_tetris_fundamentals_columns
+        ensure_tetris_fundamentals_columns()
     except Exception:
         pass
     conn = get_db_connection()
@@ -952,7 +1144,11 @@ def get_dart_screener_results(conditions: dict):
     sub_sector_filter = str(conditions.get("sub_sector_filter", "ALL")).strip()
     bypass_valuation_filters = bool(conditions.get("bypass_valuation_filters", False))
     turnaround_filter = str(conditions.get("turnaround_filter", "ALL")).upper()
-    sort_by = str(conditions.get("sort_by", "NAME_ASC")).upper()
+    sort_by = str(conditions.get("sort_by", "SCORE_DESC")).upper()
+    score_weights = conditions.get("score_weights") if isinstance(conditions.get("score_weights"), dict) else None
+    macro_regime = str(conditions.get("macro_regime", "BALANCED")).upper()
+    mcap_preference = str(conditions.get("mcap_preference", "LARGE_PREF")).upper()
+    cyclical_filter = str(conditions.get("cyclical_filter", "ALL")).upper()
 
     results = []
     for r in rows:
@@ -986,11 +1182,18 @@ def get_dart_screener_results(conditions: dict):
         f_hold_ratio = float(r.get("foreign_hold_ratio") or 0.0)
         f_hold_diff_20d = float(r.get("foreign_hold_diff_20d") or 0.0)
         f_updated_at = str(r.get("foreign_updated_at") or "")
+        target_price = float(r.get("target_price") or 0.0)
+        target_upside_pct = float(r.get("target_upside_pct") or 0.0)
+        target_price_source = str(r.get("target_price_source") or "NONE")
+        price_change_20d_pct = float(r.get("price_change_20d_pct") or 0.0)
 
         mkt = str(r.get("market") or "")
         sec = str(r.get("sector") or "").strip()
         sub_sec = str(r.get("sub_sector") or sec or "기타").strip()
         biz_desc = str(r.get("business_desc") or "").strip()
+        cyclical_type, cyclical_label = _classify_cyclical_type(sec, sub_sec)
+        if cyclical_filter in ("CYCLICAL", "DEFENSIVE", "GROWTH") and cyclical_type != cyclical_filter:
+            continue
 
         # ROE 적자↔흑자 턴어라운드 / 반전 유형 분류:
         if prev_q_roe < 0 and roe > 0:
@@ -1113,8 +1316,34 @@ def get_dart_screener_results(conditions: dict):
             if max_mcap_eok > 0 and mcap_eok > max_mcap_eok:
                 continue
 
+        score_info = _compute_tetris_investment_score(
+            roe=roe,
+            prev_q_roe=prev_q_roe,
+            qoq_roe_diff=qoq_roe_diff,
+            pbr=pbr,
+            roe_pbr_ratio=roe_pbr_ratio,
+            price_chg_60d=qoq_price_g,
+            price_chg_20d=price_change_20d_pct,
+            target_upside_pct=target_upside_pct,
+            target_price_source=target_price_source,
+            f_int_20d=f_int_20d,
+            f_int_5d=f_int_5d,
+            f_int_chg=f_int_chg,
+            mcap_tier=mcap_tier,
+            cyclical_type=cyclical_type,
+            roe_turnaround_type=roe_turnaround_type,
+            weights=score_weights,
+            macro_regime=macro_regime,
+            mcap_preference=mcap_preference,
+        )
+
         # 선별 사유 태그 생성
         tags = []
+        if score_info["alpha_priority_code"] in ("PRIORITY_1_ROE_UP_PRICE_DOWN", "PRIORITY_2_EARNINGS_OUTPACE_PRICE"):
+            tags.append(score_info["alpha_priority_label"])
+        tags.append(f"{'🔥' if cyclical_type == 'CYCLICAL' else ('🛡️' if cyclical_type == 'DEFENSIVE' else '🚀')}{cyclical_label}")
+        if target_price_source == "CONSENSUS" and target_upside_pct >= 20.0:
+            tags.append(f"🎯목표가 +{target_upside_pct:.0f}%")
         if mcap_tier == "LARGE":
             tags.append("🏢대형주")
         elif mcap_tier == "MID":
@@ -1145,11 +1374,22 @@ def get_dart_screener_results(conditions: dict):
             "sector": sec,
             "sub_sector": sub_sec,
             "business_desc": biz_desc,
+            "cyclical_type": cyclical_type,
+            "cyclical_label": cyclical_label,
             "style": r["style"],
             "price": int(r.get("price") or 0),
             "market_cap_eok": round(mcap_eok, 1),
             "mcap_tier": mcap_tier,
             "mcap_tier_label": mcap_tier_label,
+            "target_price": int(target_price),
+            "target_upside_pct": round(target_upside_pct, 1),
+            "target_price_source": target_price_source,
+            "price_change_20d_pct": round(price_change_20d_pct, 2),
+            "invest_score": score_info["invest_score"],
+            "invest_grade": score_info["invest_grade"],
+            "alpha_priority_code": score_info["alpha_priority_code"],
+            "alpha_priority_label": score_info["alpha_priority_label"],
+            "factor_scores": score_info["factor_scores"],
             "foreign_net_20d_eok": round(f_net_20d, 2),
             "foreign_net_5d_eok": round(f_net_5d, 2),
             "foreign_intensity_20d_pct": round(f_int_20d, 3),
@@ -1183,8 +1423,12 @@ def get_dart_screener_results(conditions: dict):
             "selection_tags": tags,
         })
 
-    if sort_by in ("NAME_ASC", "NAME"):
+    if sort_by == "SCORE_DESC":
+        results.sort(key=lambda x: (x["invest_score"], x["target_upside_pct"], x["qoq_roe_diff"]), reverse=True)
+    elif sort_by in ("NAME_ASC", "NAME"):
         results.sort(key=lambda x: str(x.get("name") or ""))
+    elif sort_by == "TARGET_UPSIDE":
+        results.sort(key=lambda x: (x["target_upside_pct"], x["invest_score"]), reverse=True)
     elif sort_by == "QOQ_ROE_DIFF":
         results.sort(key=lambda x: (x["qoq_roe_diff"], x["roe_pbr_ratio"]), reverse=True)
     elif sort_by == "ROE_DESC":

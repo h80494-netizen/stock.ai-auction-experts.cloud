@@ -47,11 +47,18 @@ def ensure_tetris_fundamentals_columns():
     c = conn.cursor()
     c.execute("PRAGMA table_info(tetris_roe_pbr_screener)")
     existing = {row[1] for row in c.fetchall()}
-    if "fundamentals_updated_at" not in existing:
-        try:
-            c.execute("ALTER TABLE tetris_roe_pbr_screener ADD COLUMN fundamentals_updated_at TEXT DEFAULT ''")
-        except Exception:
-            pass
+    for col_name, col_def in [
+        ("fundamentals_updated_at", "TEXT DEFAULT ''"),
+        ("target_price", "REAL DEFAULT 0"),
+        ("target_upside_pct", "REAL DEFAULT 0"),
+        ("target_price_source", "TEXT DEFAULT ''"),
+        ("price_change_20d_pct", "REAL DEFAULT 0"),
+    ]:
+        if col_name not in existing:
+            try:
+                c.execute(f"ALTER TABLE tetris_roe_pbr_screener ADD COLUMN {col_name} {col_def}")
+            except Exception:
+                pass
     conn.commit()
     conn.close()
 
@@ -151,8 +158,9 @@ def _fetch_single_fundamentals(
     eps_live = None
     bps_live = None
     div_yield = None
+    consensus_target = None
 
-    # 1) /integration 에서 공식 PER, PBR, EPS, BPS, 배당수익률, 시가총액 수집
+    # 1) /integration 에서 공식 PER, PBR, EPS, BPS, 배당수익률, 시가총액, 증권사 컨센서스 목표주가 수집
     try:
         r_int = requests.get(
             f"https://m.stock.naver.com/api/stock/{clean_code}/integration",
@@ -169,11 +177,35 @@ def _fetch_single_fundamentals(
             eps_live = _parse_num(infos.get("eps"))
             bps_live = _parse_num(infos.get("bps"))
             div_yield = _parse_num(infos.get("dividendYieldRatio"))
+            ci = j_int.get("consensusInfo") or {}
+            consensus_target = _parse_num(ci.get("priceTargetMean"))
             if not price:
-                # dealTrendInfos[0].closePrice 폴백
                 deals = j_int.get("dealTrendInfos") or []
                 if deals:
                     price = _parse_num(deals[0].get("closePrice"))
+    except Exception:
+        pass
+
+    # 1.5) /trend?pageSize=60 에서 최신 실제 20거래일 / 60거래일(분기) 주가 등락률 수집
+    chg_20d = None
+    chg_60d = None
+    try:
+        r_tr = requests.get(
+            f"https://m.stock.naver.com/api/stock/{clean_code}/trend?pageSize=60&page=1",
+            headers=headers,
+            timeout=6.0,
+        )
+        if r_tr.status_code == 200 and r_tr.text.startswith("["):
+            t_arr = r_tr.json()
+            if isinstance(t_arr, list) and len(t_arr) >= 2:
+                p_now_t = _parse_num(t_arr[0].get("closePrice"))
+                p_20_t = _parse_num(t_arr[min(19, len(t_arr) - 1)].get("closePrice"))
+                p_60_t = _parse_num(t_arr[-1].get("closePrice"))
+                if p_now_t and p_now_t > 0:
+                    if p_20_t and p_20_t > 0:
+                        chg_20d = round(((p_now_t / p_20_t) - 1.0) * 100.0, 2)
+                    if p_60_t and p_60_t > 0:
+                        chg_60d = round(((p_now_t / p_60_t) - 1.0) * 100.0, 2)
     except Exception:
         pass
 
@@ -311,6 +343,23 @@ def _fetch_single_fundamentals(
     roe_pbr_ratio = round(final_roe / final_pbr, 2) if final_pbr > 0 else 0.0
     final_div = round(div_yield, 2) if (div_yield is not None and div_yield >= 0) else 0.0
 
+    # 목표주가 및 상승여력(잠재력 %): 증권사 컨센서스 우선, 미보유 시 ROE·BPS 기반 RIM 내재가치 추정
+    if consensus_target is not None and consensus_target > 0 and final_price > 0:
+        final_target_price = round(consensus_target, 0)
+        final_target_upside = round(((final_target_price / final_price) - 1.0) * 100.0, 2)
+        final_target_source = "CONSENSUS"
+    elif final_bps > 0 and final_roe > 0 and final_price > 0:
+        # RIM 보수적 적정가: BPS * (ROE / 9.5%), 상한 3.5배 BPS
+        fair_mult = max(0.4, min(3.5, final_roe / 9.5))
+        est_target = round(final_bps * fair_mult, 0)
+        final_target_price = est_target
+        final_target_upside = round(max(-60.0, min(150.0, ((est_target / final_price) - 1.0) * 100.0)), 2)
+        final_target_source = "RIM_EST"
+    else:
+        final_target_price = 0.0
+        final_target_upside = 0.0
+        final_target_source = "NONE"
+
     return ticker, {
         "price": round(final_price, 0),
         "market_cap_eok": round(final_mcap, 1),
@@ -328,6 +377,11 @@ def _fetch_single_fundamentals(
         "eps": round(final_eps, 0),
         "div_yield": final_div,
         "roe_pbr_ratio": roe_pbr_ratio,
+        "target_price": final_target_price,
+        "target_upside_pct": final_target_upside,
+        "target_price_source": final_target_source,
+        "price_change_20d_pct": chg_20d if chg_20d is not None else 0.0,
+        "qoq_price_growth_pct": chg_60d if chg_60d is not None else (chg_20d if chg_20d is not None else 0.0),
         "quarter_label": quarter_label or "전분기(25.3Q~26.2Q) → 현재분기(25.4Q~26.3Q)",
     }
 
@@ -430,6 +484,11 @@ def sync_all_tetris_fundamentals(max_workers: int = 20) -> Dict[str, Any]:
                         m["eps"],
                         m["div_yield"],
                         m["roe_pbr_ratio"],
+                        m["target_price"],
+                        m["target_upside_pct"],
+                        m["target_price_source"],
+                        m["price_change_20d_pct"],
+                        m["qoq_price_growth_pct"],
                         m["quarter_label"],
                         kst_now,
                         tk,
@@ -463,6 +522,11 @@ def sync_all_tetris_fundamentals(max_workers: int = 20) -> Dict[str, Any]:
                     eps = ?,
                     div_yield = ?,
                     roe_pbr_ratio = ?,
+                    target_price = ?,
+                    target_upside_pct = ?,
+                    target_price_source = ?,
+                    price_change_20d_pct = ?,
+                    qoq_price_growth_pct = ?,
                     quarter_label = ?,
                     fundamentals_updated_at = ?
                 WHERE ticker = ?

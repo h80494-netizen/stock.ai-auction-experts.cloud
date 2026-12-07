@@ -97,26 +97,43 @@ export default function TetrisScreenerView({
   const [colorMode, setColorMode] = useState<'FOREIGN_5D' | 'SECTOR' | 'ROE_STATUS'>('FOREIGN_5D');
   const [useMcapBubbleSize, setUseMcapBubbleSize] = useState<boolean>(true);
   const [trimOutliers5Pct, setTrimOutliers5Pct] = useState<boolean>(true); // 차트 내 극단값(PER, ROE, ΔROE, PBR) 상하위 5% 제거 (기본 ON)
-  const [sortBy, setSortBy] = useState<string>('NAME_ASC');
+  const [sortBy, setSortBy] = useState<string>('SCORE_DESC');
   const [turnaroundFilter, setTurnaroundFilter] = useState<
     'ALL' | 'TURNAROUND_PROFIT' | 'TURNAROUND_LOSS' | 'BOTH_REVERSAL'
   >('ALL');
   const [chartSizePct, setChartSizePct] = useState<number>(75); // 그래프 박스 크기 축소/확대 비율 (50% ~ 100%, 디폴트 75%로 한눈에 표시)
 
+  // 🏆 7대 멀티팩터 투자순위 스코어링 가중치 & 매크로/시총 선호 설정
+  const [scoreWeights, setScoreWeights] = useState({
+    divergence: 26, // ① 실적-주가 괴리 알파 (1순위 ROE↑·주가↓, 2순위 이익증가>주가↑)
+    roe: 18,        // ② ROE 절대수준 & ΔROE 개선폭
+    target: 16,     // ③ 목표가 대비 잠재력 (상승여력)
+    pbr: 14,        // ④ PBR 저평가 (밸류에이션 갭)
+    foreign: 14,    // ⑤ 외국인 순매수 강도 (20D·5D·가속)
+    mcap: 6,        // ⑥ 시가총액 규모 (대·중·소형주)
+    macro: 6,       // ⑦ 경기민감 / 경기둔감 매크로 적합도
+  });
+  const [macroRegime, setMacroRegime] = useState<'BALANCED' | 'CYCLICAL_PREF' | 'DEFENSIVE_PREF'>('BALANCED');
+  const [mcapPreference, setMcapPreference] = useState<'LARGE_PREF' | 'BALANCED' | 'SMALL_MID_PREF'>('LARGE_PREF');
+  const [cyclicalFilter, setCyclicalFilter] = useState<'ALL' | 'CYCLICAL' | 'DEFENSIVE' | 'GROWTH'>('ALL');
+  const [showScoringPanel, setShowScoringPanel] = useState<boolean>(true);
+
   type TableSortKey =
+    | 'INVEST_SCORE'
     | 'NAME'
     | 'SECTOR'
     | 'MARKET_CAP'
     | 'ROE'
     | 'QOQ_ROE_DIFF'
     | 'PBR'
+    | 'TARGET_UPSIDE'
     | 'FOREIGN_20D'
     | 'FOREIGN_ACCEL'
     | 'PER'
     | 'PRICE_GROWTH'
     | 'TAGS';
-  const [tableSortKey, setTableSortKey] = useState<TableSortKey | null>('NAME');
-  const [tableSortDir, setTableSortDir] = useState<'asc' | 'desc'>('asc');
+  const [tableSortKey, setTableSortKey] = useState<TableSortKey | null>('INVEST_SCORE');
+  const [tableSortDir, setTableSortDir] = useState<'asc' | 'desc'>('desc');
 
   const handleTableSort = (key: TableSortKey) => {
     if (tableSortKey === key) {
@@ -193,7 +210,104 @@ export default function TetrisScreenerView({
     turnaround_filter: turnaroundFilter,
     bypass_valuation_filters: bypassValuationFilters,
     sort_by: sortBy,
+    score_weights: scoreWeights,
+    macro_regime: macroRegime,
+    mcap_preference: mcapPreference,
+    cyclical_filter: cyclicalFilter,
   });
+
+  // 실시간 팩터 비중·매크로 국면·시총 선호 변경 시 즉시 종합 투자점수(0~100) 및 등급 재계산
+  const computeLiveInvestScore = (it: any) => {
+    const fs = it?.factor_scores || {};
+    const sDiv = Number(fs.divergence ?? 50);
+    const sRoe = Number(fs.roe ?? 50);
+    const sTarget = Number(fs.target ?? 45);
+    const sPbr = Number(fs.pbr ?? 50);
+    const sForeign = Number(fs.foreign ?? 50);
+
+    const tier = it?.mcap_tier || (Number(it?.market_cap_eok || 0) >= 10000 ? 'LARGE' : Number(it?.market_cap_eok || 0) >= 2000 ? 'MID' : 'SMALL');
+    const sMcap =
+      mcapPreference === 'SMALL_MID_PREF'
+        ? tier === 'SMALL'
+          ? 88
+          : tier === 'MID'
+            ? 84
+            : 60
+        : mcapPreference === 'BALANCED'
+          ? 75
+          : tier === 'LARGE'
+            ? 90
+            : tier === 'MID'
+              ? 76
+              : 58;
+
+    const cyc = it?.cyclical_type || 'GROWTH';
+    const sMacro =
+      macroRegime === 'CYCLICAL_PREF'
+        ? cyc === 'CYCLICAL'
+          ? 96
+          : cyc === 'GROWTH'
+            ? 74
+            : 52
+        : macroRegime === 'DEFENSIVE_PREF'
+          ? cyc === 'DEFENSIVE'
+            ? 96
+            : cyc === 'GROWTH'
+              ? 68
+              : 50
+          : 75;
+
+    const wSum = Math.max(
+      1,
+      scoreWeights.divergence +
+        scoreWeights.roe +
+        scoreWeights.target +
+        scoreWeights.pbr +
+        scoreWeights.foreign +
+        scoreWeights.mcap +
+        scoreWeights.macro
+    );
+
+    const total = Number(
+      (
+        (sDiv * scoreWeights.divergence +
+          sRoe * scoreWeights.roe +
+          sTarget * scoreWeights.target +
+          sPbr * scoreWeights.pbr +
+          sForeign * scoreWeights.foreign +
+          sMcap * scoreWeights.mcap +
+          sMacro * scoreWeights.macro) /
+        wSum
+      ).toFixed(1)
+    );
+
+    const grade =
+      total >= 80
+        ? 'S'
+        : total >= 72
+          ? 'A+'
+          : total >= 65
+            ? 'A'
+            : total >= 55
+              ? 'B+'
+              : total >= 45
+                ? 'B'
+                : 'C';
+
+    return {
+      score: total,
+      grade,
+      breakdown: {
+        divergence: sDiv,
+        roe: sRoe,
+        target: sTarget,
+        pbr: sPbr,
+        foreign: sForeign,
+        mcap: sMcap,
+        macro: sMacro,
+      },
+    };
+  };
 
   const selectMcapTier = (mode: 'ALL' | 'LARGE' | 'MID' | 'SMALL') => {
     const nextTiers: Array<'LARGE' | 'MID' | 'SMALL'> =
@@ -433,20 +547,20 @@ export default function TetrisScreenerView({
           loadedCfg.max_qoq_pbr_diff !== undefined && Number(loadedCfg.max_qoq_pbr_diff) < 0
             ? 0.15
             : loadedCfg.max_qoq_pbr_diff;
-        const cfgWithAlphabetDefault = {
+        const cfgWithScoreDefault = {
           ...loadedCfg,
           use_qoq_pbr_limit: false,
           use_roe_pbr_ratio: false,
-          sort_by: 'NAME_ASC',
+          sort_by: 'SCORE_DESC',
         };
-        applyFilterConfigToState(cfgWithAlphabetDefault);
-        setTableSortKey('NAME');
-        setTableSortDir('asc');
-        await executeScreener(cfgWithAlphabetDefault);
+        applyFilterConfigToState(cfgWithScoreDefault);
+        setTableSortKey('INVEST_SCORE');
+        setTableSortDir('desc');
+        await executeScreener(cfgWithScoreDefault);
       } else if (mounted) {
-        setTableSortKey('NAME');
-        setTableSortDir('asc');
-        await executeScreener({ sort_by: 'NAME_ASC' });
+        setTableSortKey('INVEST_SCORE');
+        setTableSortDir('desc');
+        await executeScreener({ sort_by: 'SCORE_DESC' });
       }
     };
     initFromSavedConfig();
@@ -816,10 +930,31 @@ export default function TetrisScreenerView({
       );
     }
 
+    if (cyclicalFilter !== 'ALL') {
+      base = base.filter((it: any) => (it.cyclical_type || 'GROWTH') === cyclicalFilter);
+    }
+    // 각 종목에 실시간 팩터 비중이 반영된 투자점수(_liveScore, _liveGrade, _liveBreakdown) 부여
+    base = base.map((it: any) => {
+      const sc = computeLiveInvestScore(it);
+      return {
+        ...it,
+        _liveScore: sc.score,
+        _liveGrade: sc.grade,
+        _liveBreakdown: sc.breakdown,
+      };
+    });
+
     if (tableSortKey) {
       const dir = tableSortDir === 'asc' ? 1 : -1;
       base.sort((a: any, b: any) => {
         switch (tableSortKey) {
+          case 'INVEST_SCORE': {
+            const diff = Number(a._liveScore ?? a.invest_score ?? 0) - Number(b._liveScore ?? b.invest_score ?? 0);
+            if (Math.abs(diff) > 0.001) return diff * dir;
+            return (Number(a.target_upside_pct ?? 0) - Number(b.target_upside_pct ?? 0)) * dir;
+          }
+          case 'TARGET_UPSIDE':
+            return (Number(a.target_upside_pct ?? -999) - Number(b.target_upside_pct ?? -999)) * dir;
           case 'NAME':
             return normalizeKoreanSortKey(getStockName(a)).localeCompare(normalizeKoreanSortKey(getStockName(b)), 'ko') * dir;
           case 'SECTOR': {
@@ -880,6 +1015,10 @@ export default function TetrisScreenerView({
     foreignMode,
     minForeign20dPct,
     minForeign5dPct,
+    cyclicalFilter,
+    scoreWeights,
+    macroRegime,
+    mcapPreference,
   ]);
 
   // ★ 산점도 차트와 하단 'ROE/PBR 저평가·실적개선 발굴 종목 리스트'가 100% 동일한 표기 종목을 공유하도록 상위에서 계산
@@ -1161,7 +1300,13 @@ export default function TetrisScreenerView({
             onChange={(e) => {
               const s = e.target.value;
               setSortBy(s);
-              if (s === 'NAME_ASC') {
+              if (s === 'SCORE_DESC') {
+                setTableSortKey('INVEST_SCORE');
+                setTableSortDir('desc');
+              } else if (s === 'TARGET_UPSIDE') {
+                setTableSortKey('TARGET_UPSIDE');
+                setTableSortDir('desc');
+              } else if (s === 'NAME_ASC') {
                 setTableSortKey('NAME');
                 setTableSortDir('asc');
               } else if (s === 'FOREIGN_20D') {
@@ -1190,7 +1335,9 @@ export default function TetrisScreenerView({
             }}
             className="bg-gray-900 border border-gray-700 rounded-lg px-2.5 py-1.5 text-emerald-300 font-bold"
           >
-            <option value="NAME_ASC">정렬: 종목명 가나다순 (기본)</option>
+            <option value="SCORE_DESC">🏆 정렬: 멀티팩터 투자순위 높은 순 (기본)</option>
+            <option value="TARGET_UPSIDE">🎯 정렬: 목표가 대비 상승여력(잠재력) 큰 순</option>
+            <option value="NAME_ASC">정렬: 종목명 가나다순</option>
             <option value="FOREIGN_20D">정렬: 외국인 20D 시총대비 순매수 강도순</option>
             <option value="FOREIGN_ACCEL">정렬: 외국인 5D 강도 가속(변화율)순</option>
             <option value="MARKET_CAP_DESC">정렬: 시가총액 큰 순 (대형주 우선)</option>
@@ -3030,11 +3177,11 @@ export default function TetrisScreenerView({
         );
       })()}
 
-      {/* 검색 결과 테이블 */}
+      {/* 검색 결과 테이블 & 🏆 멀티팩터 투자순위 스코어링 패널 */}
       <div className="bg-[#111] border border-gray-800 p-5 rounded-xl shadow-xl space-y-4 flex-1">
         <div className="flex flex-wrap justify-between items-center gap-2 border-b border-gray-800 pb-3">
-          <h3 className="font-bold text-base text-white flex items-center gap-2">
-            <span>📋 ROE/PBR 저평가·실적개선 발굴 종목 리스트 {selectedSector !== 'ALL' ? `([${selectedSector}] 섹터)` : ''}</span>
+          <h3 className="font-bold text-base text-white flex flex-wrap items-center gap-2">
+            <span>🏆 멀티팩터 투자순위 &amp; ROE/PBR 발굴 종목 리스트 {selectedSector !== 'ALL' ? `([${selectedSector}] 섹터)` : ''}</span>
             <span className="text-xs bg-emerald-900/80 border border-emerald-500/40 text-emerald-200 px-3 py-0.5 rounded-full font-mono">
               차트 표기 {chartPlotState.visibleItems.length}개 종목 (1:1 동기화)
             </span>
@@ -3052,10 +3199,195 @@ export default function TetrisScreenerView({
               </span>
             )}
           </h3>
-          <span className="text-xs text-gray-400">
-            종목 클릭 시 상단 종목 상세 분석 리포트로 즉시 연동됩니다.
-          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowScoringPanel((p) => !p)}
+              className="px-2.5 py-1 rounded-lg text-xs font-extrabold bg-indigo-950/80 hover:bg-indigo-900 text-indigo-200 border border-indigo-500/50 cursor-pointer"
+            >
+              {showScoringPanel ? '🎛️ 팩터 비중 패널 접기 ▲' : '🎛️ 팩터 비중·경기성향 조절 ▼'}
+            </button>
+          </div>
         </div>
+
+        {/* 🎛️ 7대 멀티팩터 비중 조정 & 경기민감/둔감·시총선호 실시간 스코어링 컨트롤러 */}
+        {showScoringPanel && (() => {
+          const totalW =
+            scoreWeights.divergence +
+            scoreWeights.roe +
+            scoreWeights.target +
+            scoreWeights.pbr +
+            scoreWeights.foreign +
+            scoreWeights.mcap +
+            scoreWeights.macro;
+          return (
+            <div className="bg-gradient-to-br from-slate-950 via-gray-900/90 to-indigo-950/40 border border-indigo-500/40 rounded-xl p-4 space-y-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-800/80 pb-2.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="font-extrabold text-amber-300">⚡ 스코어링 전략 프리셋:</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setScoreWeights({ divergence: 26, roe: 18, target: 16, pbr: 14, foreign: 14, mcap: 6, macro: 6 });
+                      setMacroRegime('BALANCED');
+                      setMcapPreference('LARGE_PREF');
+                      setCyclicalFilter('ALL');
+                      setTableSortKey('INVEST_SCORE');
+                      setTableSortDir('desc');
+                    }}
+                    className="px-2.5 py-1 rounded-md bg-amber-900/60 hover:bg-amber-800/80 border border-amber-400/50 text-amber-100 font-bold cursor-pointer"
+                  >
+                    🏆 기본 1·2순위 알파 (ROE↑주가↓+이익가속)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setScoreWeights({ divergence: 28, roe: 14, target: 18, pbr: 10, foreign: 14, mcap: 4, macro: 12 });
+                      setMacroRegime('CYCLICAL_PREF');
+                      setTableSortKey('INVEST_SCORE');
+                      setTableSortDir('desc');
+                    }}
+                    className="px-2.5 py-1 rounded-md bg-rose-950/70 hover:bg-rose-900/80 border border-rose-500/50 text-rose-200 font-bold cursor-pointer"
+                  >
+                    🔥 경기민감 반등 집중
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setScoreWeights({ divergence: 20, roe: 20, target: 12, pbr: 20, foreign: 10, mcap: 6, macro: 12 });
+                      setMacroRegime('DEFENSIVE_PREF');
+                      setTableSortKey('INVEST_SCORE');
+                      setTableSortDir('desc');
+                    }}
+                    className="px-2.5 py-1 rounded-md bg-emerald-950/70 hover:bg-emerald-900/80 border border-emerald-500/50 text-emerald-200 font-bold cursor-pointer"
+                  >
+                    🛡️ 경기둔감 방어·저평가
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setScoreWeights({ divergence: 20, roe: 12, target: 26, pbr: 10, foreign: 22, mcap: 5, macro: 5 });
+                      setMacroRegime('BALANCED');
+                      setTableSortKey('INVEST_SCORE');
+                      setTableSortDir('desc');
+                    }}
+                    className="px-2.5 py-1 rounded-md bg-cyan-950/70 hover:bg-cyan-900/80 border border-cyan-500/50 text-cyan-200 font-bold cursor-pointer"
+                  >
+                    🎯 목표가 잠재력 + 외국인 매집
+                  </button>
+                </div>
+                <span className="font-mono text-[11px] text-indigo-300 font-bold">
+                  가중치 합계: {totalW}% (자동 정규화 100점 환산)
+                </span>
+              </div>
+
+              {/* 경기성향 & 시총선호 선택 바 */}
+              <div className="flex flex-wrap items-center gap-3">
+                <div className="flex items-center gap-1 bg-gray-950/80 border border-gray-800 rounded-lg p-1">
+                  <span className="px-1.5 text-[11px] text-gray-400 font-bold">경기구분 필터:</span>
+                  {([
+                    { id: 'ALL', label: '전체' },
+                    { id: 'CYCLICAL', label: '🔥 경기민감' },
+                    { id: 'DEFENSIVE', label: '🛡️ 경기둔감' },
+                    { id: 'GROWTH', label: '🚀 구조성장' },
+                  ] as const).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setCyclicalFilter(item.id)}
+                      className={`px-2 py-0.5 rounded text-[11px] font-bold cursor-pointer ${
+                        cyclicalFilter === item.id
+                          ? 'bg-indigo-600 text-white'
+                          : 'text-gray-400 hover:text-white'
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex items-center gap-1 bg-gray-950/80 border border-gray-800 rounded-lg p-1">
+                  <span className="px-1.5 text-[11px] text-gray-400 font-bold">경기 가중치:</span>
+                  {([
+                    { id: 'BALANCED', label: '⚖️ 균형' },
+                    { id: 'CYCLICAL_PREF', label: '🔥 경기민감 우대' },
+                    { id: 'DEFENSIVE_PREF', label: '🛡️ 경기둔감 우대' },
+                  ] as const).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setMacroRegime(item.id)}
+                      className={`px-2 py-0.5 rounded text-[11px] font-bold cursor-pointer ${
+                        macroRegime === item.id
+                          ? 'bg-rose-600 text-white'
+                          : 'text-gray-400 hover:text-white'
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex items-center gap-1 bg-gray-950/80 border border-gray-800 rounded-lg p-1">
+                  <span className="px-1.5 text-[11px] text-gray-400 font-bold">시총 선호:</span>
+                  {([
+                    { id: 'LARGE_PREF', label: '🏢 대형주 우대' },
+                    { id: 'BALANCED', label: '⚖️ 균등' },
+                    { id: 'SMALL_MID_PREF', label: '🚀 중소형 탄력' },
+                  ] as const).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setMcapPreference(item.id)}
+                      className={`px-2 py-0.5 rounded text-[11px] font-bold cursor-pointer ${
+                        mcapPreference === item.id
+                          ? 'bg-amber-600 text-white'
+                          : 'text-gray-400 hover:text-white'
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* 7대 팩터 비중 슬라이더 */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 pt-1">
+                {([
+                  { key: 'divergence', label: '🥇 실적-주가괴리', desc: 'ROE↑주가↓·이익가속', color: 'accent-amber-400 text-amber-300' },
+                  { key: 'roe', label: '📈 ROE·ΔROE', desc: '수익성 & 개선폭', color: 'accent-emerald-400 text-emerald-300' },
+                  { key: 'target', label: '🎯 목표가 잠재력', desc: '컨센서스 상승여력', color: 'accent-cyan-400 text-cyan-300' },
+                  { key: 'pbr', label: '💎 PBR 저평가', desc: '자산대비 저평가', color: 'accent-sky-400 text-sky-300' },
+                  { key: 'foreign', label: '🔥 외국인 강도', desc: '20D·5D·가속', color: 'accent-rose-400 text-rose-300' },
+                  { key: 'mcap', label: '🏢 시총 규모', desc: '대·중·소형주', color: 'accent-yellow-400 text-yellow-300' },
+                  { key: 'macro', label: '🌐 경기민감/둔감', desc: '매크로 적합도', color: 'accent-purple-400 text-purple-300' },
+                ] as const).map((f) => (
+                  <div key={f.key} className="bg-gray-950/90 border border-gray-800 rounded-lg p-2 space-y-1">
+                    <div className="flex items-center justify-between gap-1">
+                      <span className={`font-extrabold text-[11px] truncate ${f.color.split(' ')[1]}`}>{f.label}</span>
+                      <span className="font-mono font-extrabold text-white text-[11px]">{scoreWeights[f.key]}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      min="0"
+                      max="50"
+                      step="1"
+                      value={scoreWeights[f.key]}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        setScoreWeights((prev) => ({ ...prev, [f.key]: val }));
+                        setTableSortKey('INVEST_SCORE');
+                        setTableSortDir('desc');
+                      }}
+                      className={`w-full h-1.5 cursor-pointer ${f.color.split(' ')[0]}`}
+                    />
+                    <div className="text-[9px] text-gray-500 truncate">{f.desc}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          );
+        })()}
 
         {error && (
           <div className="text-red-400 text-xs p-3 bg-red-950/40 border border-red-800 rounded">
@@ -3069,11 +3401,21 @@ export default function TetrisScreenerView({
               <thead>
                 <tr className="bg-gray-900/90 text-gray-300 border-b border-gray-800 select-none">
                   <th
+                    onClick={() => handleTableSort('INVEST_SCORE')}
+                    title="클릭하여 7대 멀티팩터 투자순위 종합점수 정렬"
+                    className="p-2.5 font-sans text-amber-300 cursor-pointer hover:bg-gray-800/80 transition-colors"
+                  >
+                    🏆 투자순위 (점수·유형){' '}
+                    <span className={tableSortKey === 'INVEST_SCORE' ? 'text-amber-400 font-extrabold' : 'text-gray-600'}>
+                      {tableSortKey === 'INVEST_SCORE' ? (tableSortDir === 'asc' ? '▲' : '▼') : '⇅'}
+                    </span>
+                  </th>
+                  <th
                     onClick={() => handleTableSort('NAME')}
                     title="클릭하여 종목명 오름차순/내림차순 정렬"
                     className="p-2.5 font-sans cursor-pointer hover:bg-gray-800/80 transition-colors"
                   >
-                    순위 / 종목명 (코드){' '}
+                    종목명 (코드){' '}
                     <span className={tableSortKey === 'NAME' ? 'text-amber-400 font-extrabold' : 'text-gray-600'}>
                       {tableSortKey === 'NAME' ? (tableSortDir === 'asc' ? '▲' : '▼') : '⇅'}
                     </span>
@@ -3159,11 +3501,21 @@ export default function TetrisScreenerView({
                     </span>
                   </th>
                   <th
+                    onClick={() => handleTableSort('TARGET_UPSIDE')}
+                    title="클릭하여 목표가 대비 상승여력(잠재력 %) 정렬"
+                    className="p-2.5 text-right text-cyan-300 cursor-pointer hover:bg-gray-800/80 transition-colors"
+                  >
+                    🎯 목표가 (잠재력){' '}
+                    <span className={tableSortKey === 'TARGET_UPSIDE' ? 'text-amber-400 font-extrabold' : 'text-gray-600'}>
+                      {tableSortKey === 'TARGET_UPSIDE' ? (tableSortDir === 'asc' ? '▲' : '▼') : '⇅'}
+                    </span>
+                  </th>
+                  <th
                     onClick={() => handleTableSort('PRICE_GROWTH')}
-                    title="클릭하여 분기 주가상승률 오름차순/내림차순 정렬"
+                    title="클릭하여 60일(분기) 주가등락률 정렬"
                     className="p-2.5 text-right cursor-pointer hover:bg-gray-800/80 transition-colors"
                   >
-                    분기 주가상승률{' '}
+                    60D / 20D 주가등락{' '}
                     <span className={tableSortKey === 'PRICE_GROWTH' ? 'text-amber-400 font-extrabold' : 'text-gray-600'}>
                       {tableSortKey === 'PRICE_GROWTH' ? (tableSortDir === 'asc' ? '▲' : '▼') : '⇅'}
                     </span>
@@ -3191,6 +3543,11 @@ export default function TetrisScreenerView({
                     item.roe_turnaround_type === 'TURNAROUND_LOSS' || (prevRoe > 0 && curRoe < 0);
                   const pbrStable = (item.qoq_pbr_diff ?? 0) <= 0.15;
                   const qPriceG = Number(item.qoq_price_growth_pct ?? 0);
+                  const p20G = Number(item.price_change_20d_pct ?? 0);
+                  const liveScore = Number(item._liveScore ?? item.invest_score ?? 0);
+                  const liveGrade = String(item._liveGrade ?? item.invest_grade ?? 'B');
+                  const bd = item._liveBreakdown || item.factor_scores || {};
+                  const scoreTooltip = `괴리알파:${bd.divergence ?? '-'} | ROE:${bd.roe ?? '-'} | 목표가:${bd.target ?? '-'} | PBR:${bd.pbr ?? '-'} | 외국인:${bd.foreign ?? '-'} | 시총:${bd.mcap ?? '-'} | 경기:${bd.macro ?? '-'}`;
                   return (
                     <tr
                       key={item.ticker}
@@ -3201,36 +3558,80 @@ export default function TetrisScreenerView({
                         ? 'bg-amber-950/20'
                         : isTurnaroundLoss
                           ? 'bg-fuchsia-950/20'
-                          : ''
+                          : idx < 3 && tableSortKey === 'INVEST_SCORE'
+                            ? 'bg-indigo-950/25'
+                            : ''
                         }`}
                     >
-                      <td className="p-2.5 font-sans">
-                        <div className="flex items-center gap-2">
-                          <span className="px-1.5 py-0.5 rounded bg-gray-800 text-gray-400 font-mono text-[10px]">
+                      <td className="p-2.5 font-sans" title={scoreTooltip}>
+                        <div className="flex items-center gap-1.5">
+                          <span className={`px-1.5 py-0.5 rounded font-mono text-[11px] font-extrabold ${
+                            idx === 0
+                              ? 'bg-amber-400 text-slate-950 shadow'
+                              : idx === 1
+                              ? 'bg-gray-300 text-slate-950'
+                              : idx === 2
+                              ? 'bg-amber-700 text-amber-100'
+                              : 'bg-gray-800 text-gray-300'
+                          }`}>
                             #{idx + 1}
                           </span>
-                          <div>
-                            <div className="font-bold text-white group-hover:text-emerald-300 flex items-center gap-1.5">
-                              <span>{getStockName(item)}</span>
-                              {isTurnaroundProfit && (
-                                <span className="px-1.5 py-0.2 rounded bg-amber-400 text-slate-950 text-[10px] font-extrabold">
-                                  🔥흑자전환
-                                </span>
-                              )}
-                              {isTurnaroundLoss && (
-                                <span className="px-1.5 py-0.2 rounded bg-fuchsia-600 text-white text-[10px] font-extrabold">
-                                  ⚠️적자반전
-                                </span>
-                              )}
-                            </div>
-                            <div className="text-[10px] text-gray-500 font-mono">{item.ticker}</div>
+                          <span className={`px-1.5 py-0.5 rounded font-mono text-[11px] font-extrabold border ${
+                            liveGrade === 'S'
+                              ? 'bg-amber-500/20 text-amber-300 border-amber-400/60'
+                              : liveGrade === 'A+'
+                              ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/60'
+                              : liveGrade === 'A'
+                              ? 'bg-cyan-500/20 text-cyan-300 border-cyan-400/60'
+                              : 'bg-gray-800/80 text-gray-300 border-gray-700'
+                          }`}>
+                            {liveGrade} · {liveScore.toFixed(1)}
+                          </span>
+                        </div>
+                        {item.alpha_priority_label && (
+                          <div className={`text-[10px] font-bold mt-0.5 ${
+                            item.alpha_priority_code === 'PRIORITY_1_ROE_UP_PRICE_DOWN'
+                              ? 'text-amber-300'
+                              : item.alpha_priority_code === 'PRIORITY_2_EARNINGS_OUTPACE_PRICE'
+                              ? 'text-emerald-300'
+                              : 'text-gray-400'
+                          }`}>
+                            {item.alpha_priority_label}
                           </div>
+                        )}
+                      </td>
+
+                      <td className="p-2.5 font-sans">
+                        <div>
+                          <div className="font-bold text-white group-hover:text-emerald-300 flex items-center gap-1.5">
+                            <span>{getStockName(item)}</span>
+                            {isTurnaroundProfit && (
+                              <span className="px-1.5 py-0.2 rounded bg-amber-400 text-slate-950 text-[10px] font-extrabold">
+                                🔥흑자전환
+                              </span>
+                            )}
+                            {isTurnaroundLoss && (
+                              <span className="px-1.5 py-0.2 rounded bg-fuchsia-600 text-white text-[10px] font-extrabold">
+                                ⚠️적자반전
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[10px] text-gray-500 font-mono">{item.ticker}</div>
                         </div>
                       </td>
 
                       <td className="p-2.5 font-sans">
-                        <div className="text-gray-200 font-semibold">
-                          {item.market || '코스피'} · <span className="text-emerald-300">{item.sector || '-'}</span>
+                        <div className="text-gray-200 font-semibold flex items-center gap-1">
+                          <span>{item.market || '코스피'} · <span className="text-emerald-300">{item.sector || '-'}</span></span>
+                          <span className={`px-1 py-0.2 rounded text-[9px] font-extrabold border ${
+                            item.cyclical_type === 'CYCLICAL'
+                              ? 'bg-rose-950/70 text-rose-300 border-rose-500/40'
+                              : item.cyclical_type === 'DEFENSIVE'
+                              ? 'bg-emerald-950/70 text-emerald-300 border-emerald-500/40'
+                              : 'bg-indigo-950/70 text-indigo-300 border-indigo-500/40'
+                          }`}>
+                            {item.cyclical_label || '성장'}
+                          </span>
                         </div>
                         <div className="text-[10px] text-indigo-300 font-semibold">
                           세부: {item.sub_sector || item.sector || '-'}
@@ -3350,12 +3751,29 @@ export default function TetrisScreenerView({
                       </td>
 
                       <td className="p-2.5 text-right">
+                        {Number(item.target_price || 0) > 0 ? (
+                          <>
+                            <div className={`font-extrabold text-sm ${Number(item.target_upside_pct ?? 0) >= 20 ? 'text-cyan-300' : Number(item.target_upside_pct ?? 0) >= 0 ? 'text-emerald-300' : 'text-rose-400'}`}>
+                              {Number(item.target_upside_pct ?? 0) >= 0 ? '+' : ''}{Number(item.target_upside_pct ?? 0).toFixed(1)}%
+                            </div>
+                            <div className="text-[10px] text-gray-400">
+                              {Number(item.target_price).toLocaleString()}원{' '}
+                              <span className={item.target_price_source === 'CONSENSUS' ? 'text-cyan-400 font-bold' : 'text-gray-500'}>
+                                ({item.target_price_source === 'CONSENSUS' ? '컨센' : '내재'})
+                              </span>
+                            </div>
+                          </>
+                        ) : (
+                          <span className="text-gray-500">-</span>
+                        )}
+                      </td>
+
+                      <td className="p-2.5 text-right">
                         <div className={`font-bold ${qPriceG >= 0 ? 'text-emerald-400' : 'text-sky-400'}`}>
-                          {qPriceG >= 0 ? `+${qPriceG}%` : `${qPriceG}%`}
+                          60D {qPriceG >= 0 ? `+${qPriceG}%` : `${qPriceG}%`}
                         </div>
-                        <div className="text-[10px] text-gray-500">
-                          YoY {(item.yoy_price_growth_pct ?? 0) >= 0 ? '+' : ''}
-                          {item.yoy_price_growth_pct ?? 0}%
+                        <div className={`text-[10px] ${p20G >= 0 ? 'text-emerald-300/80' : 'text-sky-300/80'}`}>
+                          20D {p20G >= 0 ? `+${p20G}%` : `${p20G}%`}
                         </div>
                       </td>
 
