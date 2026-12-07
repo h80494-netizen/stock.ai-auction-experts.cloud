@@ -117,6 +117,7 @@ export default function TetrisScreenerView({
   const [mcapPreference, setMcapPreference] = useState<'LARGE_PREF' | 'BALANCED' | 'SMALL_MID_PREF'>('LARGE_PREF');
   const [cyclicalFilter, setCyclicalFilter] = useState<'ALL' | 'CYCLICAL' | 'DEFENSIVE' | 'GROWTH'>('ALL');
   const [showScoringPanel, setShowScoringPanel] = useState<boolean>(true);
+  const [showScoringManualModal, setShowScoringManualModal] = useState<boolean>(false);
 
   type TableSortKey =
     | 'INVEST_SCORE'
@@ -3202,6 +3203,15 @@ export default function TetrisScreenerView({
           <div className="flex items-center gap-2">
             <button
               type="button"
+              onClick={() => setShowScoringManualModal(true)}
+              className="px-3 py-1 rounded-lg text-xs font-extrabold bg-amber-950/80 hover:bg-amber-900 text-amber-200 border border-amber-400/60 cursor-pointer shadow flex items-center gap-1"
+              title="7대 멀티팩터 투자순위 점수 산출 공식, 세부 가중치, 등급 기준, 경기민감/둔감 업종 분류표를 확인합니다"
+            >
+              <span>📘</span>
+              <span>투자순위 가중치 매뉴얼</span>
+            </button>
+            <button
+              type="button"
               onClick={() => setShowScoringPanel((p) => !p)}
               className="px-2.5 py-1 rounded-lg text-xs font-extrabold bg-indigo-950/80 hover:bg-indigo-900 text-indigo-200 border border-indigo-500/50 cursor-pointer"
             >
@@ -3809,6 +3819,248 @@ export default function TetrisScreenerView({
           </div>
         )}
       </div>
+
+      {/* 📘 멀티팩터 투자순위 가중치·산출식 상세 매뉴얼 모달 */}
+      {showScoringManualModal && (() => {
+        const wSum = Math.max(
+          1,
+          scoreWeights.divergence +
+            scoreWeights.roe +
+            scoreWeights.target +
+            scoreWeights.pbr +
+            scoreWeights.foreign +
+            scoreWeights.mcap +
+            scoreWeights.macro
+        );
+        const effPct = (val: number) => `${((val / wSum) * 100).toFixed(1)}%`;
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+            onClick={() => setShowScoringManualModal(false)}
+          >
+            <div
+              className="bg-[#0d1117] border border-amber-500/60 rounded-2xl shadow-2xl max-w-4xl w-full max-h-[88vh] overflow-y-auto p-5 sm:p-6 space-y-5 text-xs text-gray-200"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-start justify-between gap-3 border-b border-gray-800 pb-3">
+                <div>
+                  <h3 className="text-lg sm:text-xl font-extrabold text-amber-300 flex items-center gap-2">
+                    <span>📘</span>
+                    <span>멀티팩터 투자순위 스코어링 가중치 매뉴얼</span>
+                  </h3>
+                  <p className="text-[11px] text-gray-400 mt-1">
+                    종목필터링 하단 리스트의 투자순위(#1, #2, ...)와 종합점수(100점 만점)를 산출하는 7대 팩터 가중치·수식·등급 기준입니다.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowScoringManualModal(false)}
+                  className="px-3 py-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 text-gray-200 font-bold text-xs cursor-pointer"
+                >
+                  ✕ 닫기
+                </button>
+              </div>
+
+              {/* 1. 종합 점수 공식 & 등급 기준 */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div className="bg-gray-900/90 border border-indigo-500/40 rounded-xl p-3.5 space-y-1.5">
+                  <div className="font-extrabold text-indigo-300">📐 종합 투자점수 공식 (자동 정규화 100점 만점)</div>
+                  <div className="font-mono text-[11px] bg-black/50 p-2 rounded border border-gray-800 text-amber-200">
+                    종합점수 = Σ (팩터별 점수[0~100] × 팩터 가중치) ÷ 가중치 총합({wSum}%)
+                  </div>
+                  <p className="text-[11px] text-gray-400 leading-relaxed">
+                    슬라이더로 개별 팩터 비중을 자유롭게 늘리거나 줄여도 분모(총합)로 자동 정규화되어 항상 0~100점 기준으로 순위가 즉시 재정렬됩니다. 동점 시 목표가 상승여력 → ΔROE 순으로 우선 배치합니다.
+                  </p>
+                </div>
+                <div className="bg-gray-900/90 border border-emerald-500/40 rounded-xl p-3.5 space-y-2">
+                  <div className="font-extrabold text-emerald-300">🏅 종합 점수 등급 기준</div>
+                  <div className="grid grid-cols-3 gap-1.5 font-mono text-[11px]">
+                    <div className="bg-amber-500/15 border border-amber-400/50 rounded px-2 py-1 text-amber-300 font-extrabold">S 등급: 80점 ↑</div>
+                    <div className="bg-emerald-500/15 border border-emerald-400/50 rounded px-2 py-1 text-emerald-300 font-extrabold">A+ 등급: 72점 ↑</div>
+                    <div className="bg-cyan-500/15 border border-cyan-400/50 rounded px-2 py-1 text-cyan-300 font-extrabold">A 등급: 65점 ↑</div>
+                    <div className="bg-gray-800 border border-gray-700 rounded px-2 py-1 text-gray-200">B+ 등급: 55점 ↑</div>
+                    <div className="bg-gray-800 border border-gray-700 rounded px-2 py-1 text-gray-300">B 등급: 45점 ↑</div>
+                    <div className="bg-gray-900 border border-gray-800 rounded px-2 py-1 text-gray-500">C 등급: 45점 미만</div>
+                  </div>
+                </div>
+              </div>
+
+              {/* 2. 7대 팩터별 가중치 & 구체적 산출 수식표 */}
+              <div className="space-y-2">
+                <div className="font-extrabold text-white text-sm">📊 7대 멀티팩터별 가중치 및 세부 점수 산출 기준</div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse border border-gray-800 text-[11px]">
+                    <thead>
+                      <tr className="bg-gray-900 text-gray-300">
+                        <th className="p-2 border border-gray-800 w-36">팩터명</th>
+                        <th className="p-2 border border-gray-800 text-center w-20">기본 비중</th>
+                        <th className="p-2 border border-gray-800 text-center w-24">현재 적용</th>
+                        <th className="p-2 border border-gray-800">세부 점수(0~100점) 산출 수식 및 우선순위 로직</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-800">
+                      <tr className="bg-amber-950/20">
+                        <td className="p-2 border border-gray-800 font-extrabold text-amber-300">① 실적-주가 괴리 알파</td>
+                        <td className="p-2 border border-gray-800 text-center font-mono font-bold">26%</td>
+                        <td className="p-2 border border-gray-800 text-center font-mono font-extrabold text-amber-200">{scoreWeights.divergence}% ({effPct(scoreWeights.divergence)})</td>
+                        <td className="p-2 border border-gray-800 space-y-1 leading-relaxed">
+                          <div><strong className="text-amber-300">🥇 1순위 (ROE↑ · 주가↓ 저평가, 80~100점)</strong>: ΔROE &gt; +0.2%p &amp; ROE &gt; 0 &amp; 60일 주가 하락(&lt;0%) → <span className="font-mono text-gray-300">80 + min(10, |낙폭|×0.35) + min(10, ΔROE×1.4)</span></div>
+                          <div><strong className="text-emerald-300">🥈 2순위 (주가↑ · 이익증가 더 큼, 68~88점)</strong>: 주가 상승(≥0%)이나 ROE 상대증가율 &gt; 주가상승률×1.15 또는 (ΔROE×4.5 &gt; 주가상승률 &amp; PBR≤2.2) → <span className="font-mono text-gray-300">68 + min(20, 초과성장×0.25 + ΔROE×1.2)</span></div>
+                          <div className="text-gray-400">• 일반 ROE 개선(50~65점) · 고ROE 주가조정(52~68점) · ROE 하락+주가급등(0~35점)</div>
+                        </td>
+                      </tr>
+                      <tr>
+                        <td className="p-2 border border-gray-800 font-extrabold text-emerald-300">② ROE 수준 &amp; ΔROE</td>
+                        <td className="p-2 border border-gray-800 text-center font-mono font-bold">18%</td>
+                        <td className="p-2 border border-gray-800 text-center font-mono font-extrabold text-emerald-200">{scoreWeights.roe}% ({effPct(scoreWeights.roe)})</td>
+                        <td className="p-2 border border-gray-800 leading-relaxed">
+                          • 현재 확정 TTM ROE 절대수준(<span className="font-mono">0~28% → 최대 60점</span>) + 전분기비 ΔROE(<span className="font-mono">-4%p~+8%p → 최대 40점</span>)<br />
+                          • <strong className="text-amber-300">적자→흑자 턴어라운드 +12점 가점</strong> / 흑자→적자 반전 -15점 감점
+                        </td>
+                      </tr>
+                      <tr>
+                        <td className="p-2 border border-gray-800 font-extrabold text-cyan-300">③ 목표가 대비 잠재력</td>
+                        <td className="p-2 border border-gray-800 text-center font-mono font-bold">16%</td>
+                        <td className="p-2 border border-gray-800 text-center font-mono font-extrabold text-cyan-200">{scoreWeights.target}% ({effPct(scoreWeights.target)})</td>
+                        <td className="p-2 border border-gray-800 leading-relaxed">
+                          • <strong>증권사 컨센서스 보유 종목</strong>: <span className="font-mono">((상승여력 + 15%) ÷ 115%) × 92 + 8점(신뢰도 가점)</span><br />
+                          • <strong>컨센서스 미보유 중소형주</strong>: <span className="font-mono">RIM 내재적정가 = BPS × clamp(ROE ÷ 9.5%, 0.4~3.5)</span> 기준 보수적 80점 스케일 반영
+                        </td>
+                      </tr>
+                      <tr>
+                        <td className="p-2 border border-gray-800 font-extrabold text-sky-300">④ PBR 저평가</td>
+                        <td className="p-2 border border-gray-800 text-center font-mono font-bold">14%</td>
+                        <td className="p-2 border border-gray-800 text-center font-mono font-extrabold text-sky-200">{scoreWeights.pbr}% ({effPct(scoreWeights.pbr)})</td>
+                        <td className="p-2 border border-gray-800 leading-relaxed">
+                          • 구간별 점수: <span className="font-mono">PBR≤0.5배(95점) · 0.5~1.2배(72~95점) · 1.2~2.5배(45~72점) · 2.5~5.0배(20~45점) · 5배초과(5~20점)</span><br />
+                          • <span className="font-mono">ROE ÷ PBR ≥ 12</span> 고효율 종목 최대 <strong>+10점</strong> 추가 보정
+                        </td>
+                      </tr>
+                      <tr>
+                        <td className="p-2 border border-gray-800 font-extrabold text-rose-300">⑤ 외국인 순매수 강도</td>
+                        <td className="p-2 border border-gray-800 text-center font-mono font-bold">14%</td>
+                        <td className="p-2 border border-gray-800 text-center font-mono font-extrabold text-rose-200">{scoreWeights.foreign}% ({effPct(scoreWeights.foreign)})</td>
+                        <td className="p-2 border border-gray-800 leading-relaxed">
+                          • 시총 대비 20일 누적 강도(<strong>40%</strong>) + 5일 누적 강도(<strong>35%</strong>) + 5일 강도 가속도(<strong>25%</strong>)<br />
+                          • 20일(&gt;+0.05%) · 5일(&gt;+0.02%) <strong>동시 순매집 종목 +10점 보너스</strong>
+                        </td>
+                      </tr>
+                      <tr>
+                        <td className="p-2 border border-gray-800 font-extrabold text-yellow-300">⑥ 시가총액 규모</td>
+                        <td className="p-2 border border-gray-800 text-center font-mono font-bold">6%</td>
+                        <td className="p-2 border border-gray-800 text-center font-mono font-extrabold text-yellow-200">{scoreWeights.mcap}% ({effPct(scoreWeights.mcap)})</td>
+                        <td className="p-2 border border-gray-800 leading-relaxed">
+                          • <strong>대형주 우대(기본)</strong>: 대형(≥1조) 90점 / 중형(2천억~1조) 76점 / 소형(&lt;2천억) 58점<br />
+                          • <strong>균등</strong>: 전규모 75점 · <strong>중소형 탄력</strong>: 소형 88점 / 중형 84점 / 대형 60점
+                        </td>
+                      </tr>
+                      <tr>
+                        <td className="p-2 border border-gray-800 font-extrabold text-purple-300">⑦ 경기민감 / 경기둔감</td>
+                        <td className="p-2 border border-gray-800 text-center font-mono font-bold">6%</td>
+                        <td className="p-2 border border-gray-800 text-center font-mono font-extrabold text-purple-200">{scoreWeights.macro}% ({effPct(scoreWeights.macro)})</td>
+                        <td className="p-2 border border-gray-800 leading-relaxed">
+                          • <strong>균형(기본)</strong>: 전 업종 75점 (중립)<br />
+                          • <strong>경기민감 우대</strong>: 민감 96점 / 구조성장 74점 / 둔감 52점 · <strong>경기둔감 우대</strong>: 둔감 96점 / 성장 68점 / 민감 50점
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              {/* 3. 경기민감 / 경기둔감 / 구조성장 업종 분류표 */}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                <div className="bg-rose-950/25 border border-rose-500/40 rounded-xl p-3 space-y-1">
+                  <div className="font-extrabold text-rose-300">🔥 경기민감 업종 (16개)</div>
+                  <div className="text-[11px] text-gray-300 leading-relaxed">
+                    반도체, 전기·전자, 철강금속, 화학, 조선, 기계, 건설업, 자동차, 자동차부품, 운수·운송, 에너지, 디스플레이, 금융, 레저·엔터, 종이·포장, 휴대폰
+                  </div>
+                </div>
+                <div className="bg-emerald-950/25 border border-emerald-500/40 rounded-xl p-3 space-y-1">
+                  <div className="font-extrabold text-emerald-300">🛡️ 경기둔감(방어) 업종 (8개)</div>
+                  <div className="text-[11px] text-gray-300 leading-relaxed">
+                    식음료, 생활용품, 통신, 제약, 유통, 섬유·패션, 서비스, 미디어·교육
+                  </div>
+                </div>
+                <div className="bg-indigo-950/25 border border-indigo-500/40 rounded-xl p-3 space-y-1">
+                  <div className="font-extrabold text-indigo-300">🚀 구조성장 업종 (6개)</div>
+                  <div className="text-[11px] text-gray-300 leading-relaxed">
+                    바이오, 의료장비, IT, IT소프트웨어, 게임, 기타
+                  </div>
+                </div>
+              </div>
+
+              {/* 4. 4대 원클릭 전략 프리셋 가중치 비교표 */}
+              <div className="space-y-1.5">
+                <div className="font-extrabold text-white text-sm">⚡ 4대 원클릭 스코어링 프리셋 가중치 비교</div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-center border-collapse border border-gray-800 text-[11px] font-mono">
+                    <thead>
+                      <tr className="bg-gray-900 text-gray-300 font-sans">
+                        <th className="p-2 border border-gray-800 text-left">프리셋명</th>
+                        <th className="p-2 border border-gray-800">괴리알파</th>
+                        <th className="p-2 border border-gray-800">ROE·ΔROE</th>
+                        <th className="p-2 border border-gray-800">목표가</th>
+                        <th className="p-2 border border-gray-800">PBR</th>
+                        <th className="p-2 border border-gray-800">외국인</th>
+                        <th className="p-2 border border-gray-800">시총</th>
+                        <th className="p-2 border border-gray-800">경기</th>
+                        <th className="p-2 border border-gray-800 font-sans">매크로 모드</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr>
+                        <td className="p-2 border border-gray-800 text-left font-sans font-bold text-amber-300">🏆 기본 1·2순위 알파</td>
+                        <td className="p-2 border border-gray-800 font-bold text-amber-200">26%</td>
+                        <td className="p-2 border border-gray-800">18%</td>
+                        <td className="p-2 border border-gray-800">16%</td>
+                        <td className="p-2 border border-gray-800">14%</td>
+                        <td className="p-2 border border-gray-800">14%</td>
+                        <td className="p-2 border border-gray-800">6%</td>
+                        <td className="p-2 border border-gray-800">6%</td>
+                        <td className="p-2 border border-gray-800 font-sans">균형</td>
+                      </tr>
+                      <tr>
+                        <td className="p-2 border border-gray-800 text-left font-sans font-bold text-rose-300">🔥 경기민감 반등 집중</td>
+                        <td className="p-2 border border-gray-800 font-bold text-amber-200">28%</td>
+                        <td className="p-2 border border-gray-800">14%</td>
+                        <td className="p-2 border border-gray-800">18%</td>
+                        <td className="p-2 border border-gray-800">10%</td>
+                        <td className="p-2 border border-gray-800">14%</td>
+                        <td className="p-2 border border-gray-800">4%</td>
+                        <td className="p-2 border border-gray-800 font-bold text-rose-300">12%</td>
+                        <td className="p-2 border border-gray-800 font-sans text-rose-300">경기민감 우대</td>
+                      </tr>
+                      <tr>
+                        <td className="p-2 border border-gray-800 text-left font-sans font-bold text-emerald-300">🛡️ 경기둔감 방어·저평가</td>
+                        <td className="p-2 border border-gray-800">20%</td>
+                        <td className="p-2 border border-gray-800 font-bold text-emerald-200">20%</td>
+                        <td className="p-2 border border-gray-800">12%</td>
+                        <td className="p-2 border border-gray-800 font-bold text-sky-200">20%</td>
+                        <td className="p-2 border border-gray-800">10%</td>
+                        <td className="p-2 border border-gray-800">6%</td>
+                        <td className="p-2 border border-gray-800 font-bold text-emerald-300">12%</td>
+                        <td className="p-2 border border-gray-800 font-sans text-emerald-300">경기둔감 우대</td>
+                      </tr>
+                      <tr>
+                        <td className="p-2 border border-gray-800 text-left font-sans font-bold text-cyan-300">🎯 목표가 잠재력 + 외국인</td>
+                        <td className="p-2 border border-gray-800">20%</td>
+                        <td className="p-2 border border-gray-800">12%</td>
+                        <td className="p-2 border border-gray-800 font-bold text-cyan-200">26%</td>
+                        <td className="p-2 border border-gray-800">10%</td>
+                        <td className="p-2 border border-gray-800 font-bold text-rose-200">22%</td>
+                        <td className="p-2 border border-gray-800">5%</td>
+                        <td className="p-2 border border-gray-800">5%</td>
+                        <td className="p-2 border border-gray-800 font-sans">균형</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }
