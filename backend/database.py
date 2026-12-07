@@ -1115,7 +1115,12 @@ def get_dart_screener_results(conditions: dict):
     else:
         mcap_tiers = {"LARGE", "MID", "SMALL"}
 
-    # 5) PER 필터 (적자 기업 제외 또는 저PER 필터)
+    # 5) ⑤ 배당수익률 (%) 범위 필터 (기존 PER 범위 대체)
+    use_div_yield = bool(conditions.get("use_div_yield", False))
+    min_div_yield = float(conditions.get("min_div_yield", 0.0))
+    max_div_yield = float(conditions.get("max_div_yield", 20.0))
+
+    # 하위 호환용 PER 필터 (기본 비활성화)
     use_per = bool(conditions.get("use_per", False))
     min_per = float(conditions.get("min_per", 0.5))
     max_per = float(conditions.get("max_per", 25.0))
@@ -1161,6 +1166,17 @@ def get_dart_screener_results(conditions: dict):
         qoq_pbr_diff = float(r.get("qoq_pbr_diff") or 0.0)
         qoq_pbr_growth_pct = float(r.get("qoq_pbr_growth_pct") or 0.0)
         per = float(r.get("per") or 0.0)
+        div_yield = float(r.get("div_yield") or 0.0)
+        price_val = float(r.get("price") or 0.0)
+        eps_val = float(r.get("eps") or 0.0)
+        dps_val = float(r.get("dps") or 0.0)
+        if dps_val <= 0 and div_yield > 0 and price_val > 0:
+            dps_val = round(price_val * div_yield / 100.0, 0)
+        payout_ratio = float(r.get("payout_ratio") or 0.0)
+        if payout_ratio <= 0 and dps_val > 0 and eps_val > 0:
+            pr_calc = (dps_val / eps_val) * 100.0
+            if 0 < pr_calc <= 300.0:
+                payout_ratio = round(pr_calc, 1)
         roe_pbr_ratio = float(r.get("roe_pbr_ratio") or 0.0)
         qoq_price_g = float(r.get("qoq_price_growth_pct") or 0.0)
         yoy_price_g = float(r.get("yoy_price_growth_pct") or 0.0)
@@ -1279,7 +1295,12 @@ def get_dart_screener_results(conditions: dict):
             if mcap_tier not in mcap_tiers:
                 continue
 
-        # [핵심 조건 5] ⑤ PER 범위 필터
+        # [핵심 조건 5] ⑤ 배당수익률 (%) 범위 필터
+        if use_div_yield and not is_loss_reversal_mode:
+            if div_yield < min_div_yield or div_yield > max_div_yield:
+                continue
+
+        # [하위 호환] PER 범위 필터
         if use_per and not is_loss_reversal_mode:
             if per <= 0 or per < min_per or per > max_per:
                 continue
@@ -1367,6 +1388,8 @@ def get_dart_screener_results(conditions: dict):
             tags.append(f"전분기비 ROE +{qoq_roe_diff:.1f}%p↑")
         if pbr <= 0.8:
             tags.append(f"저PBR({pbr:.2f}배)")
+        if div_yield >= 3.0:
+            tags.append(f"💰고배당({div_yield:.1f}%)")
 
         results.append({
             "ticker": r["ticker"],
@@ -1416,7 +1439,9 @@ def get_dart_screener_results(conditions: dict):
             "prev_q_per": round(float(r.get("prev_q_per") or 0.0), 2),
             "bps": int(r.get("bps") or 0),
             "eps": int(r.get("eps") or 0),
-            "div_yield": round(float(r.get("div_yield") or 0.0), 2),
+            "dps": int(round(dps_val)),
+            "div_yield": round(div_yield, 2),
+            "payout_ratio": round(payout_ratio, 1),
             "roe_pbr_ratio": round(roe_pbr_ratio, 2),
             "qoq_price_growth_pct": round(qoq_price_g, 2),
             "yoy_price_growth_pct": round(yoy_price_g, 2),
@@ -1428,6 +1453,10 @@ def get_dart_screener_results(conditions: dict):
         results.sort(key=lambda x: (x["invest_score"], x["target_upside_pct"], x["qoq_roe_diff"]), reverse=True)
     elif sort_by in ("NAME_ASC", "NAME"):
         results.sort(key=lambda x: str(x.get("name") or ""))
+    elif sort_by == "DIV_YIELD_DESC":
+        results.sort(key=lambda x: (x["div_yield"], x["invest_score"]), reverse=True)
+    elif sort_by == "DIV_YIELD_ASC":
+        results.sort(key=lambda x: (x["div_yield"], -x["invest_score"]))
     elif sort_by == "TARGET_UPSIDE":
         results.sort(key=lambda x: (x["target_upside_pct"], x["invest_score"]), reverse=True)
     elif sort_by == "QOQ_ROE_DIFF":
@@ -1472,7 +1501,10 @@ DEFAULT_TETRIS_SCREENER_CONFIG = {
     "max_qoq_pbr_growth_pct": 15.0,
     "use_mcap_tier": True,
     "mcap_tiers": ["LARGE", "MID", "SMALL"],
-    "use_per": True,
+    "use_div_yield": False,
+    "min_div_yield": 0.0,
+    "max_div_yield": 15.0,
+    "use_per": False,
     "min_per": 1.0,
     "max_per": 15.0,
     "use_foreign_intensity": False,

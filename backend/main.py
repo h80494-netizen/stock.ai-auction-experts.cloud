@@ -468,7 +468,9 @@ def get_db_stock_info(ticker: str):
             "pbr": 0,
             "eps": 0,
             "bps": 0,
+            "dps": 0,
             "div_yield": 0,
+            "payout_ratio": 0,
             "price": 0
         }
     else:
@@ -3452,6 +3454,60 @@ def api_get_fundamentals(ticker: str):
             or (krx_price * resolved_shares if krx_price and resolved_shares else 0)
         )
 
+        # 기본 배당 3종 (주당배당금 dps, 배당수익률 div_yield %, 배당성향 payout_ratio %) 통합 산출
+        resolved_dps = 0.0
+        resolved_div_yield = 0.0
+        resolved_payout_ratio = 0.0
+        if is_krx and nv_fund:
+            resolved_dps = float(nv_fund.get("dps") or 0.0)
+            resolved_div_yield = float(nv_fund.get("div_yield") or 0.0)
+            try:
+                resolved_payout_ratio = float(nv_fund.get("payout_ratio") or 0.0)
+            except Exception:
+                resolved_payout_ratio = 0.0
+        if resolved_dps <= 0:
+            yf_div_rate = info.get("dividendRate") or info.get("trailingAnnualDividendRate") or 0
+            try:
+                resolved_dps = float(yf_div_rate or 0.0)
+            except Exception:
+                resolved_dps = 0.0
+        if resolved_div_yield <= 0:
+            if resolved_dps > 0 and live_price_val > 0:
+                resolved_div_yield = round((resolved_dps / live_price_val) * 100.0, 2)
+            else:
+                yf_dy = info.get("dividendYield") or info.get("trailingAnnualDividendYield") or 0
+                try:
+                    yf_dy_f = float(yf_dy or 0.0)
+                    # yfinance 버전에 따라 0.031(비율) 또는 3.1(%)로 올 수 있으므로 합리적 정규화
+                    if 0 < yf_dy_f < 0.35:
+                        resolved_div_yield = round(yf_dy_f * 100.0, 2)
+                    elif 0 < yf_dy_f <= 35.0:
+                        resolved_div_yield = round(yf_dy_f, 2)
+                except Exception:
+                    pass
+        if resolved_dps <= 0 and resolved_div_yield > 0 and live_price_val > 0:
+            resolved_dps = round(live_price_val * resolved_div_yield / 100.0, 0 if is_krx else 2)
+        if resolved_payout_ratio <= 0:
+            yf_pr = info.get("payoutRatio") or 0
+            try:
+                yf_pr_f = float(yf_pr or 0.0)
+                if 0 < yf_pr_f <= 3.0:
+                    resolved_payout_ratio = round(yf_pr_f * 100.0, 1)
+                elif 3.0 < yf_pr_f <= 300.0:
+                    resolved_payout_ratio = round(yf_pr_f, 1)
+            except Exception:
+                pass
+        if resolved_payout_ratio <= 0 and resolved_dps > 0:
+            eps_ref = nv_fund.get("eps") if (nv_fund and isinstance(nv_fund.get("eps"), (int, float))) else (info.get("trailingEps") or 0)
+            try:
+                eps_ref_f = float(eps_ref or 0.0)
+                if eps_ref_f > 0:
+                    pr_c = (resolved_dps / eps_ref_f) * 100.0
+                    if 0 < pr_c <= 300.0:
+                        resolved_payout_ratio = round(pr_c, 1)
+            except Exception:
+                pass
+
         import math
         def _sanitize_json(obj):
             if isinstance(obj, float):
@@ -3474,6 +3530,9 @@ def api_get_fundamentals(ticker: str):
             "eps_next": nv_fund.get("eps_next", "N/A"),
             "roe": nv_fund.get("roe", "N/A") if nv_fund and nv_fund.get("roe") != "N/A" else round((info.get("returnOnEquity", 0) or 0) * 100, 2),
             "roe_next": nv_fund.get("roe_next", "N/A"),
+            "dps": round(resolved_dps, 0 if is_krx else 2),
+            "div_yield": round(resolved_div_yield, 2),
+            "payout_ratio": round(resolved_payout_ratio, 1),
             "targetHigh": info.get("targetHighPrice", 0),
             "targetMean": targetMean,
             "targetLow": info.get("targetLowPrice", 0),
@@ -3486,7 +3545,6 @@ def api_get_fundamentals(ticker: str):
             "rs_chart": rs_chart,
             "eps_trend": eps_trend,
             "net_income_trend": nv_fund.get("net_income_trend", []),
-            "payout_ratio": nv_fund.get("payout_ratio", "N/A"),
             "shares": resolved_shares,
             "outstanding_shares": resolved_shares,
             "target_history": target_history,

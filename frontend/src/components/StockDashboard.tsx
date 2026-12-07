@@ -291,12 +291,24 @@ export default function StockDashboard({ stocks = [], globalStocks = [], globalS
                   const calculatedEquity = typeof latestBps === 'number' && latestBps > 0 ? latestBps * outShares : 0;
                   const totalEquity = latestEquity > 0 ? latestEquity : (calculatedEquity > 0 ? calculatedEquity : (s.capital || 0));
 
+                  const rawDps = Number(s.dps || 0);
+                  const rawDivYield = Number(s.div_yield || 0);
+                  const dispDps = rawDps > 0 ? rawDps : (rawDivYield > 0 && currentPrice > 0 ? Math.round((currentPrice * rawDivYield) / 100) : 0);
+                  const dispDivYield = rawDivYield > 0 ? rawDivYield : (dispDps > 0 && currentPrice > 0 ? (dispDps / currentPrice) * 100 : 0);
+                  const rawPayout = Number(s.payout_ratio || 0);
+                  const refEps = Number(s.eps || (refFinList.length > 0 ? (refFinList[refFinList.length - 1].eps_ttm || refFinList[refFinList.length - 1].eps) : 0) || 0);
+                  const calcPayout = dispDps > 0 && refEps > 0 ? (dispDps / refEps) * 100 : 0;
+                  const dispPayout = rawPayout > 0 ? rawPayout : (calcPayout > 0 && calcPayout <= 300 ? calcPayout : 0);
+
                   return (
                     <>
                       <div className="text-gray-500">주식발행수</div><div className="text-right">{outShares.toLocaleString()} 주</div>
                       <div className="text-gray-500">액면가</div><div className="text-right">{(s.par_value || 0).toLocaleString()} {currencyInfo.basic}</div>
                       <div className="text-gray-500">자본(총계)</div><div className="text-right">{(totalEquity / currencyInfo.div).toLocaleString(undefined, {maximumFractionDigits:1})} {currencyInfo.hm}</div>
                       <div className="text-gray-500">시가총액</div><div className="text-right">{(mcap / currencyInfo.div).toLocaleString(undefined, {maximumFractionDigits:0})} {currencyInfo.hm}</div>
+                      <div className="text-gray-500">주당배당금 (DPS)</div><div className="text-right text-amber-300">{dispDps > 0 ? `${dispDps.toLocaleString()} ${currencyInfo.basic}` : '-'}</div>
+                      <div className="text-gray-500">배당수익률</div><div className="text-right text-emerald-400 font-bold">{dispDivYield > 0 ? `${dispDivYield.toFixed(2)}%` : '-'}</div>
+                      <div className="text-gray-500">배당성향</div><div className="text-right text-cyan-300">{dispPayout > 0 ? `${dispPayout.toFixed(1)}%` : '-'}</div>
                     </>
                   );
                 })()}
@@ -442,6 +454,28 @@ export default function StockDashboard({ stocks = [], globalStocks = [], globalS
                     per = pbr / (roe / 100.0);
                   }
 
+                  // 주당배당금(DPS), 배당수익률(%), 배당성향(%)
+                  let dps = Number(f.dps ?? 0);
+                  if (dps <= 0 && isQuarterly && Number(s.dps) > 0) {
+                    dps = Number(s.dps);
+                  }
+                  let divYield = Number(f.div_yield ?? 0);
+                  if (divYield <= 0 && dps > 0 && curPrice > 0) {
+                    divYield = (dps / curPrice) * 100.0;
+                  } else if (divYield <= 0 && isQuarterly && Number(s.div_yield) > 0) {
+                    divYield = Number(s.div_yield);
+                  }
+                  if (dps <= 0 && divYield > 0 && curPrice > 0) {
+                    dps = Math.round((curPrice * divYield) / 100.0);
+                  }
+                  let payoutRatio = Number(f.payout_ratio ?? 0);
+                  if (payoutRatio <= 0 && dps > 0 && eps > 0) {
+                    const pr = (dps / eps) * 100.0;
+                    if (pr > 0 && pr <= 300) payoutRatio = pr;
+                  } else if (payoutRatio <= 0 && isQuarterly && Number(s.payout_ratio) > 0) {
+                    payoutRatio = Number(s.payout_ratio);
+                  }
+
                   return {
                     ...f,
                     _singleOp: singleOp,
@@ -454,6 +488,9 @@ export default function StockDashboard({ stocks = [], globalStocks = [], globalS
                     _per: per,
                     _pbr: pbr,
                     _roe: roe,
+                    _dps: dps,
+                    _divYield: divYield,
+                    _payoutRatio: payoutRatio,
                   };
                 });
 
@@ -549,11 +586,35 @@ export default function StockDashboard({ stocks = [], globalStocks = [], globalS
                           </td>
                         ))}
                       </tr>
-                      <tr>
+                      <tr className="border-b border-gray-800">
                         <td className="py-2 text-left text-gray-400">ROE (%)</td>
                         {filteredFins.map((f: any) => (
                           <td key={f.period} className="px-1 text-blue-400">
                             {f._roe !== 0 ? f._roe.toFixed(2) : '-'}
+                          </td>
+                        ))}
+                      </tr>
+                      <tr className="border-b border-gray-800">
+                        <td className="py-2 text-left text-emerald-400 font-semibold">배당수익률 (%)</td>
+                        {filteredFins.map((f: any) => (
+                          <td key={f.period} className="px-1 text-emerald-400 font-bold">
+                            {f._divYield > 0 ? `${f._divYield.toFixed(2)}%` : '-'}
+                          </td>
+                        ))}
+                      </tr>
+                      <tr className="border-b border-gray-800">
+                        <td className="py-2 text-left text-gray-400">주당배당금</td>
+                        {filteredFins.map((f: any) => (
+                          <td key={f.period} className="px-1 text-amber-300">
+                            {f._dps > 0 ? Math.round(f._dps).toLocaleString() : '-'}
+                          </td>
+                        ))}
+                      </tr>
+                      <tr>
+                        <td className="py-2 text-left text-gray-400">배당성향 (%)</td>
+                        {filteredFins.map((f: any) => (
+                          <td key={f.period} className="px-1 text-cyan-300">
+                            {f._payoutRatio > 0 ? `${f._payoutRatio.toFixed(1)}%` : '-'}
                           </td>
                         ))}
                       </tr>

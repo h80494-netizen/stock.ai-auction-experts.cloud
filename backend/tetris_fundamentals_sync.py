@@ -53,6 +53,8 @@ def ensure_tetris_fundamentals_columns():
         ("target_upside_pct", "REAL DEFAULT 0"),
         ("target_price_source", "TEXT DEFAULT ''"),
         ("price_change_20d_pct", "REAL DEFAULT 0"),
+        ("dps", "REAL DEFAULT 0"),
+        ("payout_ratio", "REAL DEFAULT 0"),
     ]:
         if col_name not in existing:
             try:
@@ -157,10 +159,11 @@ def _fetch_single_fundamentals(
     pbr_live = None
     eps_live = None
     bps_live = None
+    dps_live = None
     div_yield = None
     consensus_target = None
 
-    # 1) /integration 에서 공식 PER, PBR, EPS, BPS, 배당수익률, 시가총액, 증권사 컨센서스 목표주가 수집
+    # 1) /integration 에서 공식 PER, PBR, EPS, BPS, 주당배당금(DPS), 배당수익률, 시가총액, 증권사 컨센서스 목표주가 수집
     try:
         r_int = requests.get(
             f"https://m.stock.naver.com/api/stock/{clean_code}/integration",
@@ -176,6 +179,7 @@ def _fetch_single_fundamentals(
             pbr_live = _parse_num(infos.get("pbr"))
             eps_live = _parse_num(infos.get("eps"))
             bps_live = _parse_num(infos.get("bps"))
+            dps_live = _parse_num(infos.get("dividend"))
             div_yield = _parse_num(infos.get("dividendYieldRatio"))
             ci = j_int.get("consensusInfo") or {}
             consensus_target = _parse_num(ci.get("priceTargetMean"))
@@ -342,6 +346,16 @@ def _fetch_single_fundamentals(
     qoq_roe_diff = round(final_roe - final_prev_roe, 2)
     roe_pbr_ratio = round(final_roe / final_pbr, 2) if final_pbr > 0 else 0.0
     final_div = round(div_yield, 2) if (div_yield is not None and div_yield >= 0) else 0.0
+    final_dps = round(dps_live, 0) if (dps_live is not None and dps_live >= 0) else 0.0
+    if final_div <= 0 and final_dps > 0 and final_price > 0:
+        final_div = round((final_dps / final_price) * 100.0, 2)
+    elif final_dps <= 0 and final_div > 0 and final_price > 0:
+        final_dps = round(final_price * final_div / 100.0, 0)
+    final_payout_ratio = 0.0
+    if final_dps > 0 and final_eps > 0:
+        pr_val = (final_dps / final_eps) * 100.0
+        if 0 < pr_val <= 300.0:
+            final_payout_ratio = round(pr_val, 1)
 
     # 목표주가 및 상승여력(잠재력 %): 증권사 컨센서스 우선, 미보유 시 ROE·BPS 기반 RIM 내재가치 추정
     if consensus_target is not None and consensus_target > 0 and final_price > 0:
@@ -375,7 +389,9 @@ def _fetch_single_fundamentals(
         "bps": round(final_bps, 0),
         "prev_q_bps": round(final_prev_bps, 0),
         "eps": round(final_eps, 0),
+        "dps": final_dps,
         "div_yield": final_div,
+        "payout_ratio": final_payout_ratio,
         "roe_pbr_ratio": roe_pbr_ratio,
         "target_price": final_target_price,
         "target_upside_pct": final_target_upside,
@@ -482,7 +498,9 @@ def sync_all_tetris_fundamentals(max_workers: int = 20) -> Dict[str, Any]:
                         m["bps"],
                         m["prev_q_bps"],
                         m["eps"],
+                        m["dps"],
                         m["div_yield"],
+                        m["payout_ratio"],
                         m["roe_pbr_ratio"],
                         m["target_price"],
                         m["target_upside_pct"],
@@ -520,7 +538,9 @@ def sync_all_tetris_fundamentals(max_workers: int = 20) -> Dict[str, Any]:
                     bps = ?,
                     prev_q_bps = ?,
                     eps = ?,
+                    dps = ?,
                     div_yield = ?,
+                    payout_ratio = ?,
                     roe_pbr_ratio = ?,
                     target_price = ?,
                     target_upside_pct = ?,

@@ -66,10 +66,10 @@ export default function TetrisScreenerView({
   const [maxQoqPbrDiff, setMaxQoqPbrDiff] = useState<number>(0.15);
   const [maxQoqPbrGrowthPct, setMaxQoqPbrGrowthPct] = useState<number>(15);
 
-  // (5) PER 밸류에이션 필터
-  const [usePer, setUsePer] = useState<boolean>(true);
-  const [minPer, setMinPer] = useState<number>(1.0);
-  const [maxPer, setMaxPer] = useState<number>(15.0);
+  // (5) 배당수익률 (%) 범위 필터 (기존 PER 범위 대체)
+  const [useDivYield, setUseDivYield] = useState<boolean>(false);
+  const [minDivYield, setMinDivYield] = useState<number>(2.0);
+  const [maxDivYield, setMaxDivYield] = useState<number>(15.0);
 
   // (6) 외국인 순매수 강도 필터 (시총 대비 20일 · 5일 누적 순매수금액 증가 & 강도 변화율)
   const [useForeignIntensity, setUseForeignIntensity] = useState<boolean>(false);
@@ -124,6 +124,7 @@ export default function TetrisScreenerView({
     | 'NAME'
     | 'SECTOR'
     | 'MARKET_CAP'
+    | 'DIV_YIELD'
     | 'ROE'
     | 'QOQ_ROE_DIFF'
     | 'PBR'
@@ -195,9 +196,10 @@ export default function TetrisScreenerView({
     max_qoq_pbr_growth_pct: maxQoqPbrGrowthPct,
     use_mcap_tier: useMcapTier,
     mcap_tiers: mcapTiers,
-    use_per: usePer,
-    min_per: minPer,
-    max_per: maxPer,
+    use_div_yield: useDivYield,
+    min_div_yield: minDivYield,
+    max_div_yield: maxDivYield,
+    use_per: false,
     use_foreign_intensity: useForeignIntensity,
     foreign_mode: foreignMode,
     min_foreign_20d_pct: minForeign20dPct,
@@ -420,9 +422,9 @@ export default function TetrisScreenerView({
     if (Array.isArray(cfg.mcap_tiers) && cfg.mcap_tiers.length > 0) {
       setMcapTiers(cfg.mcap_tiers as Array<'LARGE' | 'MID' | 'SMALL'>);
     }
-    if (cfg.use_per !== undefined) setUsePer(Boolean(cfg.use_per));
-    if (cfg.min_per !== undefined) setMinPer(Number(cfg.min_per));
-    if (cfg.max_per !== undefined) setMaxPer(Number(cfg.max_per));
+    if (cfg.use_div_yield !== undefined) setUseDivYield(Boolean(cfg.use_div_yield));
+    if (cfg.min_div_yield !== undefined) setMinDivYield(Number(cfg.min_div_yield));
+    if (cfg.max_div_yield !== undefined) setMaxDivYield(Number(cfg.max_div_yield));
     if (cfg.use_foreign_intensity !== undefined) setUseForeignIntensity(Boolean(cfg.use_foreign_intensity));
     if (cfg.foreign_mode) setForeignMode(cfg.foreign_mode);
     if (cfg.min_foreign_20d_pct !== undefined) setMinForeign20dPct(Number(cfg.min_foreign_20d_pct));
@@ -551,6 +553,7 @@ export default function TetrisScreenerView({
         const cfgWithScoreDefault = {
           ...loadedCfg,
           use_qoq_pbr_limit: false,
+          use_per: false,
           use_roe_pbr_ratio: false,
           sort_by: 'SCORE_DESC',
         };
@@ -589,9 +592,9 @@ export default function TetrisScreenerView({
       setUseQoqPbrLimit(true);
       setMaxQoqPbrDiff(0.15);
       setMaxQoqPbrGrowthPct(15);
-      setUsePer(true);
-      setMinPer(1.0);
-      setMaxPer(15.0);
+      setUseDivYield(false);
+      setMinDivYield(2.0);
+      setMaxDivYield(15.0);
       setUseRoePbrRatio(true);
       setMinRoePbrRatio(10.0);
       executeScreener({
@@ -609,9 +612,10 @@ export default function TetrisScreenerView({
         use_qoq_pbr_limit: false,
         max_qoq_pbr_diff: 0.15,
         max_qoq_pbr_growth_pct: 15,
-        use_per: true,
-        min_per: 1.0,
-        max_per: 15.0,
+        use_div_yield: false,
+        min_div_yield: 2.0,
+        max_div_yield: 15.0,
+        use_per: false,
         use_roe_pbr_ratio: false,
         min_roe_pbr_ratio: 10.0,
       });
@@ -632,7 +636,7 @@ export default function TetrisScreenerView({
       setMinPbr(0.15);
       setMaxPbr(20.0);
       setUseQoqPbrLimit(false);
-      setUsePer(false);
+      setUseDivYield(false);
       setUseRoePbrRatio(false);
       setShowQoqTrajectory(true);
       setSortBy('QOQ_ROE_DIFF');
@@ -649,6 +653,7 @@ export default function TetrisScreenerView({
         min_pbr: 0.15,
         max_pbr: 20.0,
         use_qoq_pbr_limit: false,
+        use_div_yield: false,
         use_per: false,
         use_roe_pbr_ratio: false,
         sort_by: 'QOQ_ROE_DIFF',
@@ -667,9 +672,7 @@ export default function TetrisScreenerView({
       setUseQoqPbrLimit(true);
       setMaxQoqPbrDiff(0.05);
       setMaxQoqPbrGrowthPct(10);
-      setUsePer(true);
-      setMinPer(0.5);
-      setMaxPer(20.0);
+      setUseDivYield(false);
       setUseRoePbrRatio(true);
       setMinRoePbrRatio(8.0);
       setSortBy('QOQ_ROE_DIFF');
@@ -686,15 +689,14 @@ export default function TetrisScreenerView({
         use_qoq_pbr_limit: false,
         max_qoq_pbr_diff: 0.05,
         max_qoq_pbr_growth_pct: 10,
-        use_per: true,
-        min_per: 0.5,
-        max_per: 20.0,
+        use_div_yield: false,
+        use_per: false,
         use_roe_pbr_ratio: false,
         min_roe_pbr_ratio: 8.0,
         sort_by: 'QOQ_ROE_DIFF',
       });
     } else if (preset === 'DEEP_VALUE') {
-      // 초저PBR(<=0.8배) + 고ROE(>=12%) + 저PER(<=10배)
+      // 초저PBR(<=0.8배) + 고ROE(>=12%) + 고배당(>=3%)
       setRoeFilterMode('HIGH_OR_UP');
       setOnlyUpwardSlope(false);
       setUseRoe(true);
@@ -707,12 +709,14 @@ export default function TetrisScreenerView({
       setUseQoqPbrLimit(true);
       setMaxQoqPbrDiff(0.10);
       setMaxQoqPbrGrowthPct(12);
-      setUsePer(true);
-      setMinPer(0.5);
-      setMaxPer(10.0);
+      setUseDivYield(true);
+      setMinDivYield(3.0);
+      setMaxDivYield(15.0);
       setUseRoePbrRatio(true);
       setMinRoePbrRatio(15.0);
-      setSortBy('ROE_PBR_RATIO');
+      setSortBy('DIV_YIELD_DESC');
+      setTableSortKey('DIV_YIELD');
+      setTableSortDir('desc');
       executeScreener({
         roe_filter_mode: 'HIGH_OR_UP',
         only_upward_slope: false,
@@ -726,12 +730,13 @@ export default function TetrisScreenerView({
         use_qoq_pbr_limit: false,
         max_qoq_pbr_diff: 0.10,
         max_qoq_pbr_growth_pct: 12,
-        use_per: true,
-        min_per: 0.5,
-        max_per: 10.0,
+        use_div_yield: true,
+        min_div_yield: 3.0,
+        max_div_yield: 15.0,
+        use_per: false,
         use_roe_pbr_ratio: false,
         min_roe_pbr_ratio: 15.0,
-        sort_by: 'FOREIGN_20D',
+        sort_by: 'DIV_YIELD_DESC',
       });
     } else if (preset === 'STRICT_BOTH') {
       // ROE >= 10% 이면서 동시에(AND) 전분기 대비 ROE +1.5%p 이상 상승 + PBR <= 1.0배 + PBR 증가 <= +0.10배
@@ -749,9 +754,7 @@ export default function TetrisScreenerView({
       setUseQoqPbrLimit(true);
       setMaxQoqPbrDiff(0.10);
       setMaxQoqPbrGrowthPct(10);
-      setUsePer(true);
-      setMinPer(1.0);
-      setMaxPer(12.0);
+      setUseDivYield(false);
       setUseRoePbrRatio(true);
       setMinRoePbrRatio(12.0);
       executeScreener({
@@ -769,9 +772,8 @@ export default function TetrisScreenerView({
         use_qoq_pbr_limit: false,
         max_qoq_pbr_diff: 0.10,
         max_qoq_pbr_growth_pct: 10,
-        use_per: true,
-        min_per: 1.0,
-        max_per: 12.0,
+        use_div_yield: false,
+        use_per: false,
         use_roe_pbr_ratio: false,
         min_roe_pbr_ratio: 12.0,
       });
@@ -873,6 +875,13 @@ export default function TetrisScreenerView({
         return mcapTiers.includes(tier);
       });
     }
+    // ⑤ 배당수익률 (%) 범위 실시간 필터링
+    if (useDivYield && !bypassValuationFilters) {
+      base = base.filter((it: any) => {
+        const dy = Number(it.div_yield ?? 0);
+        return dy >= minDivYield && dy <= maxDivYield;
+      });
+    }
     // ⑥ 외국인 순매수 강도(20D/5D 시총대비 & 가속) 실시간 필터링
     if (useForeignIntensity && !bypassValuationFilters) {
       base = base.filter((it: any) => {
@@ -965,6 +974,11 @@ export default function TetrisScreenerView({
           }
           case 'MARKET_CAP':
             return (Number(a.market_cap_eok ?? a.price ?? 0) - Number(b.market_cap_eok ?? b.price ?? 0)) * dir;
+          case 'DIV_YIELD': {
+            const diff = Number(a.div_yield ?? 0) - Number(b.div_yield ?? 0);
+            if (Math.abs(diff) > 0.001) return diff * dir;
+            return (Number(a._liveScore ?? a.invest_score ?? 0) - Number(b._liveScore ?? b.invest_score ?? 0)) * dir;
+          }
           case 'ROE':
             return (Number(a.roe ?? -9999) - Number(b.roe ?? -9999)) * dir;
           case 'QOQ_ROE_DIFF':
@@ -1012,6 +1026,9 @@ export default function TetrisScreenerView({
     stockSearchQuery,
     useMcapTier,
     mcapTiers,
+    useDivYield,
+    minDivYield,
+    maxDivYield,
     useForeignIntensity,
     foreignMode,
     minForeign20dPct,
@@ -1304,6 +1321,9 @@ export default function TetrisScreenerView({
               if (s === 'SCORE_DESC') {
                 setTableSortKey('INVEST_SCORE');
                 setTableSortDir('desc');
+              } else if (s === 'DIV_YIELD_DESC') {
+                setTableSortKey('DIV_YIELD');
+                setTableSortDir('desc');
               } else if (s === 'TARGET_UPSIDE') {
                 setTableSortKey('TARGET_UPSIDE');
                 setTableSortDir('desc');
@@ -1337,6 +1357,7 @@ export default function TetrisScreenerView({
             className="bg-gray-900 border border-gray-700 rounded-lg px-2.5 py-1.5 text-emerald-300 font-bold"
           >
             <option value="SCORE_DESC">🏆 정렬: 멀티팩터 투자순위 높은 순 (기본)</option>
+            <option value="DIV_YIELD_DESC">💰 정렬: 배당수익률 높은 순 (고배당 우선)</option>
             <option value="TARGET_UPSIDE">🎯 정렬: 목표가 대비 상승여력(잠재력) 큰 순</option>
             <option value="NAME_ASC">정렬: 종목명 가나다순</option>
             <option value="FOREIGN_20D">정렬: 외국인 20D 시총대비 순매수 강도순</option>
@@ -1350,11 +1371,11 @@ export default function TetrisScreenerView({
         </div>
       </div>
 
-      {/* 핵심 ROE / PBR / PER 6대 필터링 컨트롤 그리드 */}
+      {/* 핵심 ROE / PBR / 배당수익률 6대 필터링 컨트롤 그리드 */}
       <div className="bg-[#111] border border-gray-800 p-5 rounded-xl shadow-xl space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-800 pb-3">
           <div className="text-sm font-bold text-emerald-300 flex flex-wrap items-center gap-2">
-            <span>🎯 ROE · PBR · PER 핵심 밸류에이션 필터</span>
+            <span>🎯 ROE · PBR · 배당수익률 핵심 밸류에이션 필터</span>
             <span className="text-xs text-gray-400 font-normal">
               (이익: 최근 4분기 롤링합계[TTM] ÷ 자본: 최신 분기말 시점 잔액 기준)
             </span>
@@ -1419,7 +1440,7 @@ export default function TetrisScreenerView({
                     setMinRoeFloorForQoq(10.0);
                     setUsePbr(false);
                     setUseQoqPbrLimit(false);
-                    setUsePer(false);
+                    setUseDivYield(false);
                     setUseRoePbrRatio(false);
                     setShowQoqTrajectory(true);
                     executeScreener({
@@ -1432,6 +1453,7 @@ export default function TetrisScreenerView({
                       min_roe_floor_for_qoq: 10.0,
                       use_pbr: false,
                       use_qoq_pbr_limit: false,
+                      use_div_yield: false,
                       use_per: false,
                       use_roe_pbr_ratio: false,
                     });
@@ -1743,47 +1765,67 @@ export default function TetrisScreenerView({
             </div>
           </div>
 
-          {/* ⑤ PER 범위 (배) */}
+          {/* ⑤ 배당수익률 (%) 범위 (기존 PER 범위 대체) */}
           <div
-            className={`p-3.5 rounded-lg border transition-all space-y-2 ${usePer
-              ? 'bg-purple-950/40 border-purple-500/80 text-white'
-              : 'bg-gray-900/40 border-gray-800 text-gray-400 opacity-60'
+            className={`p-3.5 rounded-lg border transition-all space-y-2 ${useDivYield
+              ? 'bg-emerald-950/40 border-emerald-500/80 text-white'
+              : 'bg-gray-900/40 border-gray-800 text-gray-400 opacity-75'
               }`}
           >
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-1.5">
               <label className="flex items-center gap-2 cursor-pointer font-bold">
                 <input
                   type="checkbox"
-                  checked={usePer}
-                  onChange={(e) => setUsePer(e.target.checked)}
-                  className="w-4 h-4 accent-purple-500 rounded"
+                  checked={useDivYield}
+                  onChange={(e) => setUseDivYield(e.target.checked)}
+                  className="w-4 h-4 accent-emerald-500 rounded"
                 />
-                <span>⑤ PER (주가수익비율) 범위</span>
+                <span>⑤ 💰 배당수익률 (%) 범위</span>
               </label>
-              <span className="font-mono text-purple-300 font-bold">
-                {minPer}배 ~ {maxPer}배 이하
+              <span className="font-mono text-emerald-300 font-bold">
+                {minDivYield.toFixed(1)}% ~ {maxDivYield.toFixed(1)}%
               </span>
             </div>
-            <p className="text-[11px] text-gray-400">이익 대비 주가 멀티플(PER = PBR ÷ ROE) 저평가 검증</p>
-            <div className="space-y-1.5 pt-1">
+            <div className="flex flex-wrap items-center gap-1">
+              {[
+                { label: '전체해제', active: !useDivYield, onClick: () => { setUseDivYield(false); executeScreener({ use_div_yield: false }); } },
+                { label: '배당주 1%+', active: useDivYield && minDivYield === 1 && maxDivYield === 15, onClick: () => { setUseDivYield(true); setMinDivYield(1.0); setMaxDivYield(15.0); executeScreener({ use_div_yield: true, min_div_yield: 1.0, max_div_yield: 15.0 }); } },
+                { label: '고배당 3%+', active: useDivYield && minDivYield === 3 && maxDivYield === 15, onClick: () => { setUseDivYield(true); setMinDivYield(3.0); setMaxDivYield(15.0); setTableSortKey('DIV_YIELD'); setTableSortDir('desc'); executeScreener({ use_div_yield: true, min_div_yield: 3.0, max_div_yield: 15.0, sort_by: 'DIV_YIELD_DESC' }); } },
+                { label: '초고배당 5%+', active: useDivYield && minDivYield === 5 && maxDivYield === 20, onClick: () => { setUseDivYield(true); setMinDivYield(5.0); setMaxDivYield(20.0); setTableSortKey('DIV_YIELD'); setTableSortDir('desc'); executeScreener({ use_div_yield: true, min_div_yield: 5.0, max_div_yield: 20.0, sort_by: 'DIV_YIELD_DESC' }); } },
+              ].map((b) => (
+                <button
+                  key={b.label}
+                  type="button"
+                  onClick={b.onClick}
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold border cursor-pointer transition ${
+                    b.active
+                      ? 'bg-emerald-600 text-white border-emerald-300'
+                      : 'bg-gray-900 text-gray-300 border-gray-700 hover:border-emerald-500/60'
+                  }`}
+                >
+                  {b.label}
+                </button>
+              ))}
+            </div>
+            <div className="space-y-1.5 pt-0.5">
               <div className="flex items-center gap-2">
                 <span className="w-12 text-[11px] text-gray-400">최소:</span>
                 <input
                   type="range"
-                  min="0.5"
-                  max="15"
+                  min="0"
+                  max="10"
                   step="0.5"
-                  value={minPer}
-                  disabled={!usePer}
-                  onChange={(e) => setMinPer(Number(e.target.value))}
-                  className="w-full accent-purple-500"
+                  value={minDivYield}
+                  disabled={!useDivYield}
+                  onChange={(e) => setMinDivYield(Number(e.target.value))}
+                  className="w-full accent-emerald-500"
                 />
                 <input
                   type="number"
                   step="0.5"
-                  value={minPer}
-                  disabled={!usePer}
-                  onChange={(e) => setMinPer(Number(e.target.value))}
+                  value={minDivYield}
+                  disabled={!useDivYield}
+                  onChange={(e) => setMinDivYield(Number(e.target.value))}
                   className="w-14 bg-gray-800 border border-gray-700 text-center rounded px-1 py-0.5 text-xs text-white font-mono"
                 />
               </div>
@@ -1791,19 +1833,20 @@ export default function TetrisScreenerView({
                 <span className="w-12 text-[11px] text-gray-400">최대:</span>
                 <input
                   type="range"
-                  min="3"
-                  max="50"
-                  step="1"
-                  value={maxPer}
-                  disabled={!usePer}
-                  onChange={(e) => setMaxPer(Number(e.target.value))}
-                  className="w-full accent-purple-500"
+                  min="1"
+                  max="25"
+                  step="0.5"
+                  value={maxDivYield}
+                  disabled={!useDivYield}
+                  onChange={(e) => setMaxDivYield(Number(e.target.value))}
+                  className="w-full accent-emerald-500"
                 />
                 <input
                   type="number"
-                  value={maxPer}
-                  disabled={!usePer}
-                  onChange={(e) => setMaxPer(Number(e.target.value))}
+                  step="0.5"
+                  value={maxDivYield}
+                  disabled={!useDivYield}
+                  onChange={(e) => setMaxDivYield(Number(e.target.value))}
                   className="w-14 bg-gray-800 border border-gray-700 text-center rounded px-1 py-0.5 text-xs text-white font-mono"
                 />
               </div>
@@ -2502,7 +2545,7 @@ export default function TetrisScreenerView({
                       if (nextBypass) {
                         setOnlyUpwardSlope(false);
                         setUseQoqPbrLimit(false);
-                        setUsePer(false);
+                        setUseDivYield(false);
                         setUseRoePbrRatio(false);
                         setUsePbr(false);
                         setUseRoe(false);
@@ -2512,7 +2555,8 @@ export default function TetrisScreenerView({
                         bypass_valuation_filters: nextBypass,
                         only_upward_slope: false,
                         use_qoq_pbr_limit: nextBypass ? false : useQoqPbrLimit,
-                        use_per: nextBypass ? false : usePer,
+                        use_div_yield: nextBypass ? false : useDivYield,
+                        use_per: false,
                         use_roe_pbr_ratio: nextBypass ? false : useRoePbrRatio,
                         use_pbr: nextBypass ? false : usePbr,
                         use_roe: nextBypass ? false : useRoe,
@@ -2524,9 +2568,9 @@ export default function TetrisScreenerView({
                         ? 'bg-amber-500 text-slate-950 border-yellow-200 shadow-lg ring-1 ring-amber-300'
                         : 'bg-amber-950/70 text-amber-200 border-amber-500/50 hover:bg-amber-900'
                     }`}
-                    title="④시가총액 규모, ⑤PER 상한, ⑥외국인 순매수 강도 등 모든 필터를 해제하여 업종 내 전종목(2,526개)을 빠짐없이 차트에 표시합니다"
+                    title="④시가총액 규모, ⑤배당수익률 범위, ⑥외국인 순매수 강도 등 모든 필터를 해제하여 업종 내 전종목(2,526개)을 빠짐없이 차트에 표시합니다"
                   >
-                    <span>{bypassValuationFilters ? '🔓 전종목 제한해제 ON (필터 없이 업종 내 전종목 표시중)' : '🔓 업종 내 전종목 모두 보기 (④시총·⑤PER·⑥외국인강도 일괄해제)'}</span>
+                    <span>{bypassValuationFilters ? '🔓 전종목 제한해제 ON (필터 없이 업종 내 전종목 표시중)' : '🔓 업종 내 전종목 모두 보기 (④시총·⑤배당수익률·⑥외국인강도 일괄해제)'}</span>
                   </button>
                 </div>
 
@@ -2676,6 +2720,13 @@ export default function TetrisScreenerView({
                         ({hoveredStock.qoq_roe_diff >= 0 ? `+${hoveredStock.qoq_roe_diff}` : hoveredStock.qoq_roe_diff}%p{' '}
                         {hoveredStock.qoq_roe_diff >= 0 ? '↗' : '↘'})
                       </span>
+                    </span>
+
+                    <span className="text-emerald-300 font-extrabold text-xs sm:text-sm">
+                      배당: <strong className="text-yellow-300">{Number(hoveredStock.div_yield || 0) > 0 ? `${Number(hoveredStock.div_yield).toFixed(2)}%` : '-'}</strong>
+                      {Number(hoveredStock.dps || 0) > 0 && (
+                        <span className="text-[11px] text-gray-300 ml-1">({Number(hoveredStock.dps).toLocaleString()}원)</span>
+                      )}
                     </span>
 
                     <span className="text-purple-300 font-extrabold text-xs sm:text-sm">
@@ -3451,6 +3502,16 @@ export default function TetrisScreenerView({
                     </span>
                   </th>
                   <th
+                    onClick={() => handleTableSort('DIV_YIELD')}
+                    title="클릭하여 배당수익률 높은 순 / 낮은 순 정렬 (하단: 주당배당금 · 배당성향)"
+                    className="p-2.5 text-right text-emerald-300 cursor-pointer hover:bg-gray-800/80 transition-colors"
+                  >
+                    💰 배당수익률 (DPS·성향){' '}
+                    <span className={tableSortKey === 'DIV_YIELD' ? 'text-amber-400 font-extrabold' : 'text-gray-600'}>
+                      {tableSortKey === 'DIV_YIELD' ? (tableSortDir === 'asc' ? '▲' : '▼') : '⇅'}
+                    </span>
+                  </th>
+                  <th
                     onClick={() => handleTableSort('ROE')}
                     title="클릭하여 현재 ROE 오름차순/내림차순 정렬"
                     className="p-2.5 text-right text-indigo-300 cursor-pointer hover:bg-gray-800/80 transition-colors"
@@ -3668,6 +3729,24 @@ export default function TetrisScreenerView({
                             {item.mcap_tier_label || (Number(item.market_cap_eok || 0) >= 10000 ? '대형주' : Number(item.market_cap_eok || 0) >= 2000 ? '중형주' : '소형주')}
                           </span>
                           <span>{Number(item.market_cap_eok || 0).toLocaleString()}억</span>
+                        </div>
+                      </td>
+
+                      <td className="p-2.5 text-right">
+                        <div className={`font-extrabold text-sm ${
+                          Number(item.div_yield || 0) >= 4
+                            ? 'text-amber-300'
+                            : Number(item.div_yield || 0) >= 2
+                              ? 'text-emerald-300'
+                              : Number(item.div_yield || 0) > 0
+                                ? 'text-gray-200'
+                                : 'text-gray-500'
+                        }`}>
+                          {Number(item.div_yield || 0) > 0 ? `${Number(item.div_yield).toFixed(2)}%` : '-'}
+                        </div>
+                        <div className="text-[10px] text-gray-400">
+                          {Number(item.dps || 0) > 0 ? `${Number(item.dps).toLocaleString()}원` : '-'}
+                          {Number(item.payout_ratio || 0) > 0 ? ` · 성향 ${Number(item.payout_ratio).toFixed(1)}%` : ''}
                         </div>
                       </td>
 

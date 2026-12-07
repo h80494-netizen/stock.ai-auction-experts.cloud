@@ -104,7 +104,10 @@ def get_naver_fundamentals(code: str):
         'pbr': 'N/A', 'pbr_next': 'N/A',
         'roe': 'N/A', 'roe_next': 'N/A',
         'roa': 'N/A', 'eps_trend': [],
-        'net_income_trend': [], 'payout_ratio': 'N/A',
+        'net_income_trend': [],
+        'dps': 0.0,
+        'div_yield': 0.0,
+        'payout_ratio': 0.0,
         'shares': 0,
         'market_cap': 0,
         'current_price': 0,
@@ -160,6 +163,8 @@ def get_naver_fundamentals(code: str):
                     elif c_key == 'bps': fund_data['bps'] = v
                     elif c_key == 'cnsPer': fund_data['per_next'] = v
                     elif c_key == 'cnsEps': fund_data['eps_next'] = v
+                    elif c_key == 'dividend' and v >= 0: fund_data['dps'] = v
+                    elif c_key == 'dividendYieldRatio' and v >= 0: fund_data['div_yield'] = v
                 except ValueError:
                     pass
 
@@ -295,6 +300,12 @@ def get_naver_fundamentals(code: str):
                         periods[key]['pbr'] = v
                     elif title in ('ROE', 'ROE(%)'):
                         periods[key]['roe'] = v
+                    elif '주당배당금' in title:
+                        periods[key]['dps'] = v
+                    elif '시가배당률' in title or '배당수익률' in title:
+                        periods[key]['div_yield'] = v
+                    elif '배당성향' in title:
+                        periods[key]['payout_ratio'] = v
 
             shares = float(fund_data.get('shares') or 0)
             cur_price = float(fund_data.get('current_price') or 0)
@@ -469,6 +480,28 @@ def get_naver_fundamentals(code: str):
                 if per_val != 0:
                     p_obj['per'] = round(per_val, 2)
 
+                # 9) 주당배당금(dps), 배당수익률(div_yield %), 배당성향(payout_ratio %) 산출
+                dps_val = float(p_obj.get('dps') or 0.0)
+                if dps_val <= 0 and is_q and float(fund_data.get('dps') or 0.0) > 0:
+                    dps_val = float(fund_data.get('dps') or 0.0)
+                if dps_val > 0:
+                    p_obj['dps'] = round(dps_val, 0)
+                dy_val = float(p_obj.get('div_yield') or 0.0)
+                if dy_val <= 0 and dps_val > 0 and ref_price > 0:
+                    dy_val = (dps_val / ref_price) * 100.0
+                elif dy_val <= 0 and is_q and float(fund_data.get('div_yield') or 0.0) > 0:
+                    dy_val = float(fund_data.get('div_yield') or 0.0)
+                if dy_val > 0:
+                    p_obj['div_yield'] = round(dy_val, 2)
+                pr_val = float(p_obj.get('payout_ratio') or 0.0)
+                eff_eps_for_pr = ttm_eps if is_q else eps_val
+                if pr_val <= 0 and dps_val > 0 and eff_eps_for_pr > 0:
+                    pr_calc = (dps_val / eff_eps_for_pr) * 100.0
+                    if 0 < pr_calc <= 300:
+                        pr_val = pr_calc
+                if pr_val > 0:
+                    p_obj['payout_ratio'] = round(pr_val, 1)
+
                 has_any = any(
                     p_obj.get(fld) not in (None, 0, 0.0)
                     for fld in ('operating_profit', 'net_profit', 'revenue', 'eps')
@@ -521,6 +554,11 @@ def get_naver_fundamentals(code: str):
                     'per': round(per_v, 2),
                     'pbr': round(pbr_v, 2),
                     'roe': round(roe_v, 2),
+                    'dps': round(float(fund_data.get('dps') or 0.0), 0),
+                    'div_yield': round(float(fund_data.get('div_yield') or 0.0), 2),
+                    'payout_ratio': round((float(fund_data.get('dps') or 0.0) / eps_ttm_v) * 100.0, 1)
+                    if (float(fund_data.get('dps') or 0.0) > 0 and eps_ttm_v > 0 and (float(fund_data.get('dps') or 0.0) / eps_ttm_v) * 100.0 <= 300)
+                    else 0.0,
                 })
             fund_data['financials_quarterly'].sort(key=lambda x: str(x.get('raw_ym') or x.get('period') or ''))
             fund_data['financials_quarterly'] = fund_data['financials_quarterly'][-6:]
@@ -542,6 +580,32 @@ def get_naver_fundamentals(code: str):
 
         if fund_data['roe'] == 'N/A' and isinstance(fund_data['eps'], (int, float)) and isinstance(fund_data['bps'], (int, float)) and fund_data['bps'] > 0:
             fund_data['roe'] = round((fund_data['eps'] / fund_data['bps']) * 100, 2)
+
+        # 주당배당금(dps), 배당수익률(div_yield %), 배당성향(payout_ratio %) 상단 요약 보완
+        confirmed_annual_dps = [
+            r for r in fund_data['financials_annual']
+            if not r.get('is_estimate') and float(r.get('dps') or 0) > 0
+        ]
+        if float(fund_data.get('dps') or 0) <= 0 and confirmed_annual_dps:
+            fund_data['dps'] = round(float(confirmed_annual_dps[-1]['dps']), 0)
+        cur_p_for_div = float(fund_data.get('current_price') or 0)
+        if float(fund_data.get('div_yield') or 0) <= 0 and float(fund_data.get('dps') or 0) > 0 and cur_p_for_div > 0:
+            fund_data['div_yield'] = round((float(fund_data['dps']) / cur_p_for_div) * 100.0, 2)
+        elif float(fund_data.get('dps') or 0) <= 0 and float(fund_data.get('div_yield') or 0) > 0 and cur_p_for_div > 0:
+            fund_data['dps'] = round(cur_p_for_div * float(fund_data['div_yield']) / 100.0, 0)
+
+        # 배당성향(%): 최근 확정 연간 배당성향 우선, 없으면 (주당배당금 / EPS) * 100 산출
+        if confirmed_annual_dps and float(confirmed_annual_dps[-1].get('payout_ratio') or 0) > 0:
+            fund_data['payout_ratio'] = round(float(confirmed_annual_dps[-1]['payout_ratio']), 1)
+        else:
+            top_dps = float(fund_data.get('dps') or 0)
+            top_eps = float(fund_data['eps']) if isinstance(fund_data.get('eps'), (int, float)) else 0.0
+            if top_dps > 0 and top_eps > 0:
+                pr_top = (top_dps / top_eps) * 100.0
+                if 0 < pr_top <= 300:
+                    fund_data['payout_ratio'] = round(pr_top, 1)
+            elif not isinstance(fund_data.get('payout_ratio'), (int, float)):
+                fund_data['payout_ratio'] = 0.0
 
         # Populate trends
         for ann in fund_data['financials_annual']:
