@@ -16,7 +16,7 @@ VENV_PY="$BACKEND_DIR/venv/bin/python3"
 VENV_UVICORN="$BACKEND_DIR/venv/bin/uvicorn"
 OPS_DIR="$PROJECT_ROOT/ops"
 LKG_BACKEND="$OPS_DIR/last_known_good/backend"
-SMOKE_PORT=8001
+SMOKE_PORT="${SMOKE_PORT:-8011}"
 BUILD_FRONTEND="${1:-no}"
 
 mkdir -p "$LKG_BACKEND"
