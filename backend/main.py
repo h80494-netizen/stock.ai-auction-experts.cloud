@@ -49,6 +49,8 @@ from database import (
     get_menu_access_policy,
     save_menu_access_policy,
     get_user_menu_permissions,
+    issue_admin_session_token,
+    verify_admin_credential,
 )
 
 
@@ -3898,7 +3900,10 @@ class LoginRequestModel(BaseModel):
 def check_user_login(req: LoginRequestModel):
     res = verify_user_password(req.password.strip(), req.login_id.strip() if req.login_id else "")
     if not res["authenticated"]:
-        raise HTTPException(status_code=401, detail="아이디(ID) 또는 비밀번호가 일치하지 않거나 승인되지 않은 계정입니다.")
+        detail_msg = res.get("detail") or "아이디(ID) 또는 비밀번호가 일치하지 않거나 승인되지 않은 계정입니다."
+        raise HTTPException(status_code=401, detail=detail_msg)
+    if res.get("is_admin"):
+        res["admin_token"] = issue_admin_session_token()
     return res
 
 
@@ -3931,19 +3936,20 @@ def api_change_password(req: ChangePasswordModel):
 
 
 class AdminAuthModel(BaseModel):
-    admin_password: str
+    admin_password: str = ""
+    admin_token: str = ""
 
 
 class AdminMasterPwUpdateModel(BaseModel):
-    admin_password: str
+    admin_password: str = ""
+    admin_token: str = ""
     new_admin_password: str
 
 
 @app.post("/api/auth/admin/change-master-password")
 def api_admin_change_master_password(req: AdminMasterPwUpdateModel):
-    admin_master = get_admin_master_password()
-    if req.admin_password.strip() != admin_master:
-        raise HTTPException(status_code=403, detail="현재 관리자 마스터 암호가 일치하지 않습니다.")
+    if not verify_admin_credential(req.admin_password, req.admin_token):
+        raise HTTPException(status_code=403, detail="현재 관리자 마스터 암호 또는 관리자 세션이 유효하지 않습니다.")
     if not req.new_admin_password or len(req.new_admin_password.strip()) < 4:
         raise HTTPException(status_code=400, detail="새 관리자 마스터 암호는 4자리 이상이어야 합니다.")
     set_admin_master_password(req.new_admin_password.strip())
@@ -3954,7 +3960,8 @@ def api_admin_change_master_password(req: AdminMasterPwUpdateModel):
 
 
 class AdminSmtpConfigSaveModel(BaseModel):
-    admin_password: str
+    admin_password: str = ""
+    admin_token: str = ""
     smtp_host: str = "smtp.gmail.com"
     smtp_port: int = 587
     smtp_user: str = ""
@@ -3964,8 +3971,7 @@ class AdminSmtpConfigSaveModel(BaseModel):
 
 @app.post("/api/auth/admin/smtp-config")
 def api_admin_get_smtp_config(req: AdminAuthModel):
-    admin_master = get_admin_master_password()
-    if req.admin_password.strip() != admin_master:
+    if not verify_admin_credential(req.admin_password, req.admin_token):
         raise HTTPException(status_code=403, detail="관리자 접근 권한이 없습니다.")
     cfg = get_smtp_config()
     return {
@@ -3983,8 +3989,7 @@ def api_admin_get_smtp_config(req: AdminAuthModel):
 
 @app.post("/api/auth/admin/save-smtp-config")
 def api_admin_save_smtp_config(req: AdminSmtpConfigSaveModel):
-    admin_master = get_admin_master_password()
-    if req.admin_password.strip() != admin_master:
+    if not verify_admin_credential(req.admin_password, req.admin_token):
         raise HTTPException(status_code=403, detail="관리자 접근 권한이 없습니다.")
     saved = save_smtp_config(
         req.smtp_host,
@@ -4002,40 +4007,87 @@ def api_admin_save_smtp_config(req: AdminSmtpConfigSaveModel):
 
 @app.post("/api/auth/admin/requests")
 def get_user_requests_admin(req: AdminAuthModel):
-    admin_master = get_admin_master_password()
-    if req.admin_password != admin_master:
+    if not verify_admin_credential(req.admin_password, req.admin_token):
         raise HTTPException(status_code=403, detail="관리자 접근 권한이 없습니다.")
     requests = get_all_user_requests()
     return {"status": "success", "data": requests}
 
 
 class AdminApproveModel(BaseModel):
-    admin_password: str
+    admin_password: str = ""
+    admin_token: str = ""
     request_id: int
     status: str # 'approved' or 'rejected' or 'pending'
+    grant_special: bool = False
 
 
 @app.post("/api/auth/admin/approve")
 def approve_user_request_admin(req: AdminApproveModel):
-    admin_master = get_admin_master_password()
-    if req.admin_password != admin_master:
+    if not verify_admin_credential(req.admin_password, req.admin_token):
         raise HTTPException(status_code=403, detail="관리자 접근 권한이 없습니다.")
     if req.status not in ["approved", "rejected", "pending"]:
         raise HTTPException(status_code=400, detail="올바르지 않은 상태값입니다.")
     update_user_request_status(req.request_id, req.status)
-    return {"status": "success", "message": f"요청이 성공적으로 {req.status} 변경되었습니다."}
+    uid = f"user_{req.request_id}"
+    policy = get_menu_access_policy()
+    if req.status == "approved" and req.grant_special:
+        allowed_set = set(policy.get("allowed_user_ids") or [])
+        allowed_set.add(uid)
+        menu_map = dict(policy.get("menu_allowed_users") or {})
+        for m_id in policy.get("restricted_menus") or []:
+            s = set(menu_map.get(m_id) or [])
+            s.add(uid)
+            menu_map[m_id] = list(s)
+        blocked_set = set(policy.get("general_blocked_user_ids") or [])
+        blocked_set.discard(uid)
+        save_menu_access_policy({
+            "allowed_user_ids": list(allowed_set),
+            "menu_allowed_users": menu_map,
+            "general_blocked_user_ids": list(blocked_set),
+        })
+    elif req.status == "approved":
+        # 일반 승인 시 차단 해제만 정리 (특별화면 5개는 별도 지정 전까지 미지정 유지)
+        blocked_set = set(policy.get("general_blocked_user_ids") or [])
+        if uid in blocked_set:
+            blocked_set.discard(uid)
+            save_menu_access_policy({"general_blocked_user_ids": list(blocked_set)})
+    elif req.status in ("rejected", "pending"):
+        # 승인 취소/거절 시 특별화면 지정 목록에서도 자동 회수
+        allowed_set = set(policy.get("allowed_user_ids") or [])
+        changed = uid in allowed_set
+        allowed_set.discard(uid)
+        menu_map = dict(policy.get("menu_allowed_users") or {})
+        for m_id in policy.get("restricted_menus") or []:
+            s = set(menu_map.get(m_id) or [])
+            if uid in s:
+                s.discard(uid)
+                changed = True
+            menu_map[m_id] = list(s)
+        if changed:
+            save_menu_access_policy({
+                "allowed_user_ids": list(allowed_set),
+                "menu_allowed_users": menu_map,
+            })
+    return {
+        "status": "success",
+        "message": (
+            "✅ 일반화면 승인 + ⭐ 5대 특별화면 지정이 완료되었습니다."
+            if (req.status == "approved" and req.grant_special)
+            else f"✅ 회원 상태가 [{req.status}]로 변경되었습니다."
+        ),
+    }
 
 
 class AdminPasswordResetModel(BaseModel):
-    admin_password: str
+    admin_password: str = ""
+    admin_token: str = ""
     request_id: int
     new_password: str
 
 
 @app.post("/api/auth/admin/reset-password")
 def api_admin_reset_password(req: AdminPasswordResetModel):
-    admin_master = get_admin_master_password()
-    if req.admin_password != admin_master:
+    if not verify_admin_credential(req.admin_password, req.admin_token):
         raise HTTPException(status_code=403, detail="관리자 접근 권한이 없습니다.")
     if not req.new_password or len(req.new_password.strip()) < 4:
         raise HTTPException(status_code=400, detail="새 비밀번호는 최소 4자리 이상이어야 합니다.")
@@ -4096,8 +4148,7 @@ def api_save_user_trading_account(req: UserTradingAccountUpdateModel, request: R
 
 @app.post("/api/auth/admin/trading-overview")
 def api_admin_trading_overview(req: AdminAuthModel):
-    admin_master = get_admin_master_password()
-    if req.admin_password != admin_master:
+    if not verify_admin_credential(req.admin_password, req.admin_token):
         raise HTTPException(status_code=403, detail="관리자 접근 권한이 없습니다.")
     overview_list = get_all_users_trading_overview()
     try:
@@ -4119,23 +4170,29 @@ def api_admin_trading_overview(req: AdminAuthModel):
 
 class AdminMenuAccessPolicySaveModel(BaseModel):
     admin_password: str = ""
+    admin_token: str = ""
     mode: Optional[str] = None  # ADMIN_ONLY | SELECTED_USERS | ALL_APPROVED
     allowed_user_ids: Optional[List[str]] = None
     menu_allowed_users: Optional[Dict[str, List[str]]] = None
+    general_mode: Optional[str] = None  # APPROVED_APPLICANTS | ADMIN_ONLY
+    general_enabled_menus: Optional[List[str]] = None
+    general_blocked_user_ids: Optional[List[str]] = None
     notice_message: Optional[str] = None
+    general_notice_message: Optional[str] = None
 
 
 @app.get("/api/auth/menu-permissions")
 def api_get_menu_permissions(request: Request, user_id: Optional[str] = None, is_admin: bool = False):
     uid = _resolve_uid(user_id, request)
-    data = get_user_menu_permissions(uid, is_admin=is_admin)
+    # 보안: 임의로 is_admin=true 쿼리를 넘겨도 uid=='admin'이 아니면 관리자 권한 불허
+    effective_admin = bool(is_admin and uid == "admin") or (uid == "admin")
+    data = get_user_menu_permissions(uid, is_admin=effective_admin)
     return {"success": True, "data": data}
 
 
 @app.post("/api/auth/admin/menu-policy")
 def api_admin_get_menu_policy(req: AdminAuthModel):
-    admin_master = get_admin_master_password()
-    if req.admin_password.strip() and req.admin_password.strip() != admin_master:
+    if not verify_admin_credential(req.admin_password, req.admin_token):
         raise HTTPException(status_code=403, detail="관리자 접근 권한이 없습니다.")
     policy = get_menu_access_policy()
     requests_list = get_all_user_requests()
@@ -4144,14 +4201,13 @@ def api_admin_get_menu_policy(req: AdminAuthModel):
 
 @app.post("/api/auth/admin/save-menu-policy")
 def api_admin_save_menu_policy(req: AdminMenuAccessPolicySaveModel):
-    admin_master = get_admin_master_password()
-    if req.admin_password.strip() and req.admin_password.strip() != admin_master:
+    if not verify_admin_credential(req.admin_password, req.admin_token):
         raise HTTPException(status_code=403, detail="관리자 접근 권한이 없습니다.")
     payload = req.dict(exclude_unset=True)
     saved = save_menu_access_policy(payload)
     return {
         "status": "success",
-        "message": "✅ 4대 핵심 트레이딩 메뉴(선물오버나잇자동매매 · 매수주문 · ETF투자전략 · 시뮬레이션히스토리) 회원 이용권한 설정이 즉시 적용되었습니다.",
+        "message": "✅ 특별화면 5개(지정 회원 전용) 및 일반화면(승인 신청자 전용) 권한 정책이 즉시 적용되었습니다.",
         "data": saved,
     }
 

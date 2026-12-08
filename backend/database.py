@@ -2592,6 +2592,45 @@ def verify_user_password(password: str, login_id: str = ""):
             "name": row["name"] or row["login_id"],
         }
 
+    # 비밀번호·아이디가 일치하지만 승인 대기(pending) 또는 거절(rejected) 상태인 경우 구체적 사유 반환
+    conn2 = get_db_connection()
+    c2 = conn2.cursor()
+    if clean_id:
+        c2.execute('''
+            SELECT status FROM user_access_requests
+            WHERE (lower(login_id) = lower(?) OR lower(email) = lower(?) OR name = ?)
+              AND requested_password = ?
+            ORDER BY id DESC LIMIT 1
+        ''', (clean_id, clean_id, clean_id, clean_pw))
+    else:
+        c2.execute('''
+            SELECT status FROM user_access_requests
+            WHERE requested_password = ?
+            ORDER BY id DESC LIMIT 1
+        ''', (clean_pw,))
+    st_row = c2.fetchone()
+    conn2.close()
+    if st_row:
+        st = str(st_row["status"] or "")
+        if st == "pending":
+            return {
+                "authenticated": False,
+                "is_admin": False,
+                "user_id": None,
+                "name": None,
+                "reason": "pending",
+                "detail": "⏳ 회원가입 신청이 접수되어 관리자 승인 대기 중입니다. 관리자 승인 완료 후 일반화면을 이용하실 수 있습니다.",
+            }
+        if st == "rejected":
+            return {
+                "authenticated": False,
+                "is_admin": False,
+                "user_id": None,
+                "name": None,
+                "reason": "rejected",
+                "detail": "🚫 이용 신청이 승인되지 않았거나 이용이 제한된 계정입니다. 관리자에게 문의해 주세요.",
+            }
+
     return {"authenticated": False, "is_admin": False, "user_id": None, "name": None}
 
 
@@ -2937,36 +2976,87 @@ def admin_update_user_password(request_id: int, new_password: str):
 
 
 RESTRICTED_MENU_ITEMS = [
-    ("integrated_pnl", "📋 통합손익관리표"),
-    ("futures_sim", "🚀 선물오버나잇자동매매"),
-    ("order", "🚨 매수주문 (Orders)"),
-    ("etf_strategy", "⚡ ETF 투자전략"),
+    ("integrated_pnl", "📋 통합관리 (통합손익관리표)"),
+    ("futures_sim", "🚀 선물오버나잇"),
+    ("order", "🚨 매수주문"),
+    ("etf_strategy", "⚡ ETF 로테이션"),
     ("etf_history", "📜 시뮬레이션 히스토리"),
 ]
+
+GENERAL_MENU_ITEMS = [
+    ("etf", "🗺️ ETF/ETN 맵"),
+    ("sector_rs", "📈 섹터 상대강도"),
+    ("tetris", "🧱 종목 필터링 (Tetris)"),
+    ("target", "🎯 AI 목표가/수익률"),
+    ("dartlab", "📊 재무분석 (DartLab)"),
+    ("reports", "📑 증권사 리포트 요약"),
+    ("price", "📈 시세/차트"),
+    ("search", "🔍 종목조회"),
+    ("globalnews", "🌐 글로벌 뉴스 랭킹"),
+    ("heatmap", "🟩 AI 힛맵"),
+    ("trending", "🔥 핫 주식"),
+    ("sector", "🏭 업종 분석"),
+    ("competitor", "⚔️ 경쟁업체 분석"),
+    ("global", "🌍 글로벌 지수"),
+    ("derivatives", "📊 파생/수급 랩"),
+    ("scanner", "🕷️ DB크롤링 스캐너"),
+]
+
+
+def issue_admin_session_token() -> str:
+    """관리자 로그인 시 발급하는 서버 검증용 보안 토큰 (DB 영속 저장, 서버 재기동 후에도 유지)."""
+    import secrets
+    token = secrets.token_hex(24)
+    set_system_setting("admin_session_token", token)
+    return token
+
+
+def verify_admin_credential(admin_password: str = "", admin_token: str = "") -> bool:
+    """관리자 마스터 암호 또는 유효한 관리자 세션 토큰 중 하나가 일치하면 True."""
+    clean_pw = (admin_password or "").strip()
+    clean_tok = (admin_token or "").strip()
+    if clean_pw and clean_pw == get_admin_master_password():
+        return True
+    saved_tok = get_system_setting("admin_session_token", "").strip()
+    if clean_tok and saved_tok and clean_tok == saved_tok:
+        return True
+    return False
 
 
 def get_menu_access_policy() -> dict:
     """
-    신규 가입회원 및 일반 회원의 핵심 트레이딩 메뉴(선물오버나잇자동매매, 매수주문, ETF투자전략, 시뮬레이션히스토리)
-    이용 권한 정책을 조회합니다.
-    - mode:
-      * 'ADMIN_ONLY': 관리자 1인만 이용 (일반 회원 전체 차단)
-      * 'SELECTED_USERS': 관리자 + 관리자가 지정(허용)한 회원만 이용 (신규 가입회원은 자동 제한)
-      * 'ALL_APPROVED': 승인된 정회원 전체 허용
+    2단계 화면 권한 정책을 조회합니다.
+    1) ⭐ 특별화면 5개 (통합관리, 선물오버나잇, 매수주문, ETF 로테이션, 시뮬레이션 히스토리):
+       - mode:
+         * 'SELECTED_USERS': 관리자 + 특별 지정 회원만 열람 가능 (기본)
+         * 'ADMIN_ONLY': 관리자 1인만 열람 가능
+         * 'ALL_APPROVED': 승인된 정회원 전체 개방
+    2) 📊 일반화면 16개 (나머지 전체 분석/조회 메뉴):
+       - general_mode:
+         * 'APPROVED_APPLICANTS': 가입 신청 후 관리자가 승인한 일반 회원만 열람 가능 (기본)
+         * 'ADMIN_ONLY': 일반화면도 관리자만 긴급 잠금
+       - general_enabled_menus: 일반 승인 회원에게 개방할 일반화면 메뉴 ID 목록
+       - general_blocked_user_ids: 승인 회원 중 일반화면 접근을 개별 일시 정지한 user_id 목록
     """
     import json
     raw = get_system_setting("menu_access_policy_json", "")
+    all_special_ids = [m[0] for m in RESTRICTED_MENU_ITEMS]
+    all_general_ids = [m[0] for m in GENERAL_MENU_ITEMS]
+    default_notice = (
+        "현재 [통합관리 · 선물오버나잇 · 매수주문 · ETF 로테이션 · 시뮬레이션 히스토리] 5개 특별화면은 "
+        "관리자가 별도 지정한 특별 회원 전용 메뉴입니다. 일반 승인 회원분들은 일반화면 분석 메뉴를 이용하실 수 있습니다."
+    )
     default_policy = {
         "mode": "SELECTED_USERS",
-        "restricted_menus": [m[0] for m in RESTRICTED_MENU_ITEMS],
+        "restricted_menus": all_special_ids,
         "allowed_user_ids": [],
-        "menu_allowed_users": {
-            "futures_sim": [],
-            "order": [],
-            "etf_strategy": [],
-            "etf_history": [],
-        },
-        "notice_message": "현재 [선물오버나잇자동매매 · 매수주문 · ETF투자전략 · 시뮬레이션히스토리] 메뉴는 시스템 운영 정책에 따라 [관리자 및 지정 허용 회원 전용 모드]로 이용이 제한되어 있습니다. 일반/신규 회원분들은 재무분석(DartLab), 증권사 리포트, 시세/차트, 종목조회, AI 목표가, 종목 필터링(Tetris) 등 일반 분석 메뉴를 자유롭게 이용하실 수 있습니다.",
+        "menu_allowed_users": {m_id: [] for m_id in all_special_ids},
+        "general_mode": "APPROVED_APPLICANTS",
+        "general_menus": all_general_ids,
+        "general_enabled_menus": list(all_general_ids),
+        "general_blocked_user_ids": [],
+        "notice_message": default_notice,
+        "general_notice_message": "일반화면은 회원가입 신청 후 관리자 승인을 받은 회원만 이용할 수 있습니다.",
         "updated_at": "",
     }
     if raw:
@@ -2981,6 +3071,11 @@ def get_menu_access_policy() -> dict:
         mode = "SELECTED_USERS"
     default_policy["mode"] = mode
 
+    g_mode = str(default_policy.get("general_mode") or "APPROVED_APPLICANTS").upper()
+    if g_mode not in ("APPROVED_APPLICANTS", "ADMIN_ONLY"):
+        g_mode = "APPROVED_APPLICANTS"
+    default_policy["general_mode"] = g_mode
+
     allowed_ids = default_policy.get("allowed_user_ids")
     if not isinstance(allowed_ids, list):
         allowed_ids = []
@@ -2990,13 +3085,35 @@ def get_menu_access_policy() -> dict:
     if not isinstance(menu_map, dict):
         menu_map = {}
     cleaned_menu_map = {}
-    for m_id, _ in RESTRICTED_MENU_ITEMS:
+    for m_id in all_special_ids:
         m_list = menu_map.get(m_id)
         if not isinstance(m_list, list):
             m_list = list(default_policy["allowed_user_ids"])
         cleaned_menu_map[m_id] = list(dict.fromkeys([str(x).strip() for x in m_list if str(x).strip()]))
     default_policy["menu_allowed_users"] = cleaned_menu_map
-    default_policy["restricted_menus"] = [m[0] for m in RESTRICTED_MENU_ITEMS]
+    default_policy["restricted_menus"] = all_special_ids
+
+    g_enabled = default_policy.get("general_enabled_menus")
+    if not isinstance(g_enabled, list):
+        g_enabled = list(all_general_ids)
+    valid_g_set = set(all_general_ids)
+    default_policy["general_enabled_menus"] = list(
+        dict.fromkeys([str(x).strip() for x in g_enabled if str(x).strip() in valid_g_set])
+    )
+    default_policy["general_menus"] = all_general_ids
+
+    g_blocked = default_policy.get("general_blocked_user_ids")
+    if not isinstance(g_blocked, list):
+        g_blocked = []
+    default_policy["general_blocked_user_ids"] = list(
+        dict.fromkeys([str(x).strip() for x in g_blocked if str(x).strip()])
+    )
+
+    # 구버전 4대 메뉴 안내 문구를 5개 특별화면 문구로 자동 업그레이드
+    cur_notice = str(default_policy.get("notice_message") or "")
+    if "통합관리" not in cur_notice and "통합손익" not in cur_notice and "선물오버나잇자동매매 · 매수주문" in cur_notice:
+        default_policy["notice_message"] = default_notice
+
     return default_policy
 
 
@@ -3004,6 +3121,7 @@ def save_menu_access_policy(payload: dict) -> dict:
     import json
     import datetime
     current = get_menu_access_policy()
+    all_general_set = {m[0] for m in GENERAL_MENU_ITEMS}
     if isinstance(payload, dict):
         if "mode" in payload and payload["mode"]:
             m = str(payload["mode"]).upper().strip()
@@ -3012,7 +3130,7 @@ def save_menu_access_policy(payload: dict) -> dict:
         if "allowed_user_ids" in payload and isinstance(payload["allowed_user_ids"], list):
             clean_ids = list(dict.fromkeys([str(x).strip() for x in payload["allowed_user_ids"] if str(x).strip()]))
             current["allowed_user_ids"] = clean_ids
-            # 통합 회원 선택 시 4대 제한 메뉴에도 동기화 (개별 메뉴 지정이 함께 오지 않은 경우)
+            # 5대 특별화면 일괄 지정 시 개별 맵도 동기화
             if "menu_allowed_users" not in payload:
                 for m_id, _ in RESTRICTED_MENU_ITEMS:
                     current["menu_allowed_users"][m_id] = list(clean_ids)
@@ -3022,8 +3140,22 @@ def save_menu_access_policy(payload: dict) -> dict:
                     current["menu_allowed_users"][m_id] = list(
                         dict.fromkeys([str(x).strip() for x in payload["menu_allowed_users"][m_id] if str(x).strip()])
                     )
+        if "general_mode" in payload and payload["general_mode"]:
+            gm = str(payload["general_mode"]).upper().strip()
+            if gm in ("APPROVED_APPLICANTS", "ADMIN_ONLY"):
+                current["general_mode"] = gm
+        if "general_enabled_menus" in payload and isinstance(payload["general_enabled_menus"], list):
+            current["general_enabled_menus"] = list(
+                dict.fromkeys([str(x).strip() for x in payload["general_enabled_menus"] if str(x).strip() in all_general_set])
+            )
+        if "general_blocked_user_ids" in payload and isinstance(payload["general_blocked_user_ids"], list):
+            current["general_blocked_user_ids"] = list(
+                dict.fromkeys([str(x).strip() for x in payload["general_blocked_user_ids"] if str(x).strip()])
+            )
         if "notice_message" in payload and payload["notice_message"] is not None:
             current["notice_message"] = str(payload["notice_message"]).strip()
+        if "general_notice_message" in payload and payload["general_notice_message"] is not None:
+            current["general_notice_message"] = str(payload["general_notice_message"]).strip()
 
     now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     current["updated_at"] = now_str
@@ -3036,30 +3168,76 @@ def get_user_menu_permissions(user_id: str = "guest", is_admin: bool = False) ->
     uid = _norm_uid(user_id)
     admin_flag = bool(is_admin) or (uid == "admin")
     mode = policy["mode"]
+    g_mode = policy.get("general_mode", "APPROVED_APPLICANTS")
     allowed_global = set(policy.get("allowed_user_ids") or [])
     menu_map = policy.get("menu_allowed_users") or {}
+    g_enabled = set(policy.get("general_enabled_menus") or [m[0] for m in GENERAL_MENU_ITEMS])
+    g_blocked = set(policy.get("general_blocked_user_ids") or [])
+
+    # 실제 DB 회원 승인 상태 실시간 확인 (관리자가 승인 취소/정지 시 즉시 반영)
+    account_approved = admin_flag
+    account_status = "approved" if admin_flag else "guest"
+    if not admin_flag and uid.startswith("user_"):
+        try:
+            req_id = int(uid.split("_", 1)[1])
+            conn = get_db_connection()
+            c = conn.cursor()
+            c.execute("SELECT status FROM user_access_requests WHERE id = ?", (req_id,))
+            r = c.fetchone()
+            conn.close()
+            if r:
+                account_status = str(r["status"] or "pending")
+                account_approved = (account_status == "approved")
+        except Exception:
+            account_approved = False
+
+    general_allowed_for_user = admin_flag or (
+        account_approved and g_mode == "APPROVED_APPLICANTS" and (uid not in g_blocked)
+    )
 
     permissions = {}
+    # 1) ⭐ 특별화면 5개 권한 계산
     for m_id, _ in RESTRICTED_MENU_ITEMS:
         if admin_flag:
             permissions[m_id] = True
+        elif not account_approved:
+            permissions[m_id] = False
         elif mode == "ALL_APPROVED":
             permissions[m_id] = True
         elif mode == "ADMIN_ONLY":
             permissions[m_id] = False
-        else:  # SELECTED_USERS
+        else:  # SELECTED_USERS (기본: 지정 회원만)
             m_allowed = set(menu_map.get(m_id) or [])
             permissions[m_id] = (uid in allowed_global) or (uid in m_allowed)
+
+    # 2) 📊 일반화면 16개 권한 계산 (승인된 일반 신청자 전용)
+    for g_id, _ in GENERAL_MENU_ITEMS:
+        if admin_flag:
+            permissions[g_id] = True
+        else:
+            permissions[g_id] = bool(general_allowed_for_user and (g_id in g_enabled))
+
+    has_any_special = any(bool(permissions.get(m[0])) for m in RESTRICTED_MENU_ITEMS)
+    has_any_general = any(bool(permissions.get(m[0])) for m in GENERAL_MENU_ITEMS)
 
     return {
         "user_id": uid,
         "is_admin": admin_flag,
+        "account_approved": account_approved,
+        "account_status": account_status,
         "mode": mode,
+        "general_mode": g_mode,
         "restricted_menus": [m[0] for m in RESTRICTED_MENU_ITEMS],
+        "general_menus": [m[0] for m in GENERAL_MENU_ITEMS],
+        "general_enabled_menus": list(policy.get("general_enabled_menus") or []),
+        "general_blocked_user_ids": list(policy.get("general_blocked_user_ids") or []),
+        "has_any_special": has_any_special,
+        "has_any_general": has_any_general,
         "permissions": permissions,
         "allowed_user_ids": policy.get("allowed_user_ids") or [],
         "menu_allowed_users": menu_map,
         "notice_message": policy.get("notice_message") or "",
+        "general_notice_message": policy.get("general_notice_message") or "",
         "updated_at": policy.get("updated_at") or "",
     }
 

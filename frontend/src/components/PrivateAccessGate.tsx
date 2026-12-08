@@ -144,8 +144,12 @@ export default function PrivateAccessGate({ onAuthenticate }: PrivateAccessGateP
               sessionStorage.setItem('stock_terminal_user_id', resolvedUserId);
               if (data.is_admin) {
                 sessionStorage.setItem('stock_terminal_is_admin', 'true');
+                if (data.admin_token) {
+                  sessionStorage.setItem('stock_terminal_admin_token', String(data.admin_token));
+                }
               } else {
                 sessionStorage.removeItem('stock_terminal_is_admin');
+                sessionStorage.removeItem('stock_terminal_admin_token');
                 localStorage.removeItem('saved_holdings_data');
                 localStorage.removeItem('saved_ledger_history');
                 localStorage.removeItem('saved_detailed_trading_ledger');
@@ -303,7 +307,7 @@ export default function PrivateAccessGate({ onAuthenticate }: PrivateAccessGateP
       if (res.ok) {
         setSignupMsg({
           type: 'success',
-          text: data.message || '✅ 이메일 인증 및 회원가입이 완료되었습니다! 이제 로그인하실 수 있습니다.',
+          text: data.message || '✅ 일반화면 이용 신청이 접수되었습니다! 관리자 승인 완료 후 로그인하실 수 있습니다.',
         });
         setLoginId(cleanId);
         setSignupForm({

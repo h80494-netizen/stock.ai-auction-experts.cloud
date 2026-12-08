@@ -69,7 +69,12 @@ interface MenuAccessPolicy {
   restricted_menus: string[];
   allowed_user_ids: string[];
   menu_allowed_users: Record<string, string[]>;
+  general_mode?: 'APPROVED_APPLICANTS' | 'ADMIN_ONLY';
+  general_menus?: string[];
+  general_enabled_menus?: string[];
+  general_blocked_user_ids?: string[];
   notice_message: string;
+  general_notice_message?: string;
   updated_at?: string;
 }
 
@@ -81,12 +86,33 @@ interface AdminApprovalModalProps {
 }
 
 const RESTRICTED_MENU_META = [
-  { id: 'integrated_pnl', label: '📋 통합손익관리표', shortLabel: '통합손익관리표' },
-  { id: 'futures_sim', label: '🚀 선물오버나잇자동매매', shortLabel: '선물오버나잇' },
-  { id: 'order', label: '🚨 매수주문 (Orders)', shortLabel: '매수주문' },
-  { id: 'etf_strategy', label: '⚡ ETF 투자전략', shortLabel: 'ETF투자전략' },
-  { id: 'etf_history', label: '📜 시뮬레이션 히스토리', shortLabel: '시뮬레이션히스토리' },
+  { id: 'integrated_pnl', label: '📋 통합관리 (통합손익관리표)', shortLabel: '통합관리', mini: '통합' },
+  { id: 'futures_sim', label: '🚀 선물오버나잇', shortLabel: '선물오버나잇', mini: '선물' },
+  { id: 'order', label: '🚨 매수주문', shortLabel: '매수주문', mini: '매수' },
+  { id: 'etf_strategy', label: '⚡ ETF 로테이션', shortLabel: 'ETF로테이션', mini: 'ETF' },
+  { id: 'etf_history', label: '📜 시뮬레이션 히스토리', shortLabel: '시뮬히스토리', mini: '히스' },
 ];
+
+const GENERAL_MENU_META = [
+  { id: 'etf', label: '🗺️ ETF/ETN 맵' },
+  { id: 'sector_rs', label: '📈 섹터 상대강도' },
+  { id: 'tetris', label: '🧱 종목 필터링(Tetris)' },
+  { id: 'target', label: '🎯 AI 목표가/수익률' },
+  { id: 'dartlab', label: '📊 재무분석(DartLab)' },
+  { id: 'reports', label: '📑 증권사 리포트' },
+  { id: 'price', label: '📈 시세/차트' },
+  { id: 'search', label: '🔍 종목조회' },
+  { id: 'globalnews', label: '🌐 글로벌 뉴스' },
+  { id: 'heatmap', label: '🟩 AI 힛맵' },
+  { id: 'trending', label: '🔥 핫 주식' },
+  { id: 'sector', label: '🏭 업종 분석' },
+  { id: 'competitor', label: '⚔️ 경쟁업체 분석' },
+  { id: 'global', label: '🌍 글로벌 지수' },
+  { id: 'derivatives', label: '📊 파생/수급 랩' },
+  { id: 'scanner', label: '🕷️ DB크롤링 스캐너' },
+];
+
+const CORE_GENERAL_MENU_IDS = ['etf', 'sector_rs', 'tetris', 'target', 'dartlab', 'reports', 'price', 'search'];
 
 export default function AdminApprovalModal({
   isOpen,
@@ -102,22 +128,43 @@ export default function AdminApprovalModal({
   const [isLoading, setIsLoading] = useState(false);
   const [showPasswordMap, setShowPasswordMap] = useState<Record<number, boolean>>({});
 
-  // 4대 핵심 트레이딩 메뉴 이용권한 제어 (3단계 모드) 상태
+  // ⭐ 5대 특별화면 + 📊 일반화면(16개) 2단계 이용권한 제어 상태
   const [menuPolicy, setMenuPolicy] = useState<MenuAccessPolicy>({
     mode: 'SELECTED_USERS',
-    restricted_menus: ['futures_sim', 'order', 'etf_strategy', 'etf_history'],
+    restricted_menus: ['integrated_pnl', 'futures_sim', 'order', 'etf_strategy', 'etf_history'],
     allowed_user_ids: [],
     menu_allowed_users: {
+      integrated_pnl: [],
       futures_sim: [],
       order: [],
       etf_strategy: [],
       etf_history: [],
     },
+    general_mode: 'APPROVED_APPLICANTS',
+    general_menus: GENERAL_MENU_META.map((m) => m.id),
+    general_enabled_menus: GENERAL_MENU_META.map((m) => m.id),
+    general_blocked_user_ids: [],
     notice_message:
-      '현재 [선물오버나잇자동매매 · 매수주문 · ETF투자전략 · 시뮬레이션히스토리] 기능은 시스템 운영 정책에 따라 [관리자 및 지정 회원 전용 모드]로 이용이 제한되어 있습니다. 일반 회원분들은 재무분석·리포트·시세·종목필터링 메뉴를 이용하실 수 있습니다.',
+      '현재 [통합관리 · 선물오버나잇 · 매수주문 · ETF 로테이션 · 시뮬레이션 히스토리] 5개 특별화면은 관리자가 별도 지정한 특별 회원 전용 메뉴입니다. 일반 승인 회원분들은 일반화면 분석 메뉴를 이용하실 수 있습니다.',
+    general_notice_message:
+      '일반화면은 회원가입 신청 후 관리자 승인을 받은 회원만 이용할 수 있습니다.',
   });
-  const [selectedMenuScope, setSelectedMenuScope] = useState<'ALL_4_MENUS' | string>('ALL_4_MENUS');
+  const [selectedMenuScope, setSelectedMenuScope] = useState<'ALL_5_MENUS' | string>('ALL_5_MENUS');
   const [savingPolicy, setSavingPolicy] = useState(false);
+
+  const getAdminCreds = (pwdOverride?: string) => {
+    const tok =
+      typeof window !== 'undefined'
+        ? sessionStorage.getItem('stock_terminal_admin_token') || ''
+        : '';
+    const pw = (pwdOverride !== undefined ? pwdOverride : adminPassword).trim();
+    return { admin_password: pw, admin_token: tok };
+  };
+
+  const hasAdminCreds = (pwdOverride?: string) => {
+    const c = getAdminCreds(pwdOverride);
+    return Boolean(c.admin_password || c.admin_token);
+  };
 
   // 비밀번호 수정 인라인 상태
   const [editingId, setEditingId] = useState<number | null>(null);
@@ -135,22 +182,23 @@ export default function AdminApprovalModal({
     is_configured: false,
   });
 
-  // 모달 열릴 때 즉시 메뉴 정책 및 회원 목록 자동 조회
+  // 모달 열릴 때 관리자 세션 토큰(또는 입력된 마스터 암호)으로 전체 DB·정책 즉시 로드
   useEffect(() => {
     if (isOpen) {
-      fetchMenuPolicyOnly();
-      if (adminPassword) {
-        fetchAllAdminData(adminPassword);
+      if (hasAdminCreds()) {
+        fetchAllAdminData();
       }
     }
   }, [isOpen]);
 
   const fetchMenuPolicyOnly = async (pwd?: string) => {
+    const creds = getAdminCreds(pwd);
+    if (!creds.admin_password && !creds.admin_token) return;
     try {
       const res = await fetch('/api/auth/admin/menu-policy', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ admin_password: pwd || adminPassword || '' }),
+        body: JSON.stringify(creds),
       });
       if (res.ok) {
         const data = await res.json();
@@ -167,34 +215,33 @@ export default function AdminApprovalModal({
   };
 
   const fetchAllAdminData = async (pwd?: string) => {
-    const targetPassword = pwd !== undefined ? pwd : adminPassword;
+    const creds = getAdminCreds(pwd);
     setIsLoading(true);
     setMsg(null);
 
     try {
-      // 메뉴 정책은 암호 없이도 관리자 세션에서 바로 로드
-      await fetchMenuPolicyOnly(targetPassword);
-
-      if (!targetPassword) {
+      if (!creds.admin_password && !creds.admin_token) {
         setIsLoading(false);
         return;
       }
+
+      await fetchMenuPolicyOnly(pwd);
 
       const [reqRes, ovRes, smtpRes] = await Promise.all([
         fetch('/api/auth/admin/requests', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ admin_password: targetPassword }),
+          body: JSON.stringify(creds),
         }),
         fetch('/api/auth/admin/trading-overview', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ admin_password: targetPassword }),
+          body: JSON.stringify(creds),
         }),
         fetch('/api/auth/admin/smtp-config', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ admin_password: targetPassword }),
+          body: JSON.stringify(creds),
         }),
       ]);
 
@@ -237,6 +284,11 @@ export default function AdminApprovalModal({
 
   // 정책 즉시 저장 헬퍼
   const persistMenuPolicy = async (nextPolicy: MenuAccessPolicy, showToast: boolean = true) => {
+    const creds = getAdminCreds();
+    if (!creds.admin_password && !creds.admin_token) {
+      setMsg({ type: 'error', text: '우측 상단 [마스터 암호]를 입력하거나 관리자 계정으로 다시 로그인해 주세요.' });
+      return;
+    }
     setMenuPolicy(nextPolicy);
     setSavingPolicy(true);
     try {
@@ -244,11 +296,15 @@ export default function AdminApprovalModal({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          admin_password: adminPassword.trim(),
+          ...creds,
           mode: nextPolicy.mode,
           allowed_user_ids: nextPolicy.allowed_user_ids,
           menu_allowed_users: nextPolicy.menu_allowed_users,
+          general_mode: nextPolicy.general_mode || 'APPROVED_APPLICANTS',
+          general_enabled_menus: nextPolicy.general_enabled_menus || GENERAL_MENU_META.map((m) => m.id),
+          general_blocked_user_ids: nextPolicy.general_blocked_user_ids || [],
           notice_message: nextPolicy.notice_message,
+          general_notice_message: nextPolicy.general_notice_message || '',
         }),
       });
       const data = await res.json();
@@ -257,7 +313,7 @@ export default function AdminApprovalModal({
         if (showToast) {
           setMsg({
             type: 'success',
-            text: data.message || '✅ 4대 트레이딩 메뉴 이용권한 설정이 저장되었습니다.',
+            text: data.message || '✅ 특별화면 5개 및 일반화면 이용권한 정책이 저장되었습니다.',
           });
         }
         if (onPolicyUpdated) onPolicyUpdated();
@@ -275,13 +331,13 @@ export default function AdminApprovalModal({
     let defaultNotice = menuPolicy.notice_message;
     if (newMode === 'ADMIN_ONLY') {
       defaultNotice =
-        '현재 [선물오버나잇자동매매 · 매수주문 · ETF투자전략 · 시뮬레이션히스토리] 기능은 시스템 운영 정책에 따라 [관리자 1인 전용 모드]로 이용이 제한되어 있습니다. 일반 회원분들은 재무분석·리포트·시세·종목필터링 메뉴를 이용하실 수 있습니다.';
+        '현재 [통합관리 · 선물오버나잇 · 매수주문 · ETF 로테이션 · 시뮬레이션 히스토리] 5개 특별화면은 [관리자 1인 전용 모드]로 이용이 제한되어 있습니다.';
     } else if (newMode === 'SELECTED_USERS') {
       defaultNotice =
-        '현재 [선물오버나잇자동매매 · 매수주문 · ETF투자전략 · 시뮬레이션히스토리] 기능은 시스템 운영 정책에 따라 [관리자 및 지정 허용 회원 전용 모드]로 운영 중입니다. 신규 가입 및 미지정 회원분들은 일반 분석 메뉴를 이용하실 수 있습니다.';
+        '현재 [통합관리 · 선물오버나잇 · 매수주문 · ETF 로테이션 · 시뮬레이션 히스토리] 5개 특별화면은 관리자가 별도 지정한 특별 회원 전용 메뉴입니다. 일반 승인 회원분들은 일반화면 분석 메뉴를 이용하실 수 있습니다.';
     } else {
       defaultNotice =
-        '현재 모든 승인된 정회원에게 [선물오버나잇자동매매 · 매수주문 · ETF투자전략 · 시뮬레이션히스토리] 메뉴가 전체 개방되어 있습니다.';
+        '현재 승인된 모든 정회원에게 5개 특별화면(통합관리 · 선물오버나잇 · 매수주문 · ETF 로테이션 · 시뮬레이션 히스토리)이 개방되어 있습니다.';
     }
     const nextPolicy: MenuAccessPolicy = {
       ...menuPolicy,
@@ -291,14 +347,49 @@ export default function AdminApprovalModal({
     persistMenuPolicy(nextPolicy);
   };
 
-  // 회원 칩 클릭 시 즉시 권한 ON / OFF 토글
-  const handleToggleUserPermission = (uid: string) => {
-    const curGlobal = new Set(menuPolicy.allowed_user_ids || []);
-    const nextMenuMap = { ...(menuPolicy.menu_allowed_users || {}) };
+  const handleGeneralModeChange = (newGeneralMode: 'APPROVED_APPLICANTS' | 'ADMIN_ONLY') => {
+    const nextPolicy: MenuAccessPolicy = {
+      ...menuPolicy,
+      general_mode: newGeneralMode,
+      general_notice_message:
+        newGeneralMode === 'ADMIN_ONLY'
+          ? '현재 일반화면이 관리자 긴급 잠금 모드입니다. 잠시 후 다시 이용해 주세요.'
+          : '일반화면은 회원가입 신청 후 관리자 승인을 받은 회원만 이용할 수 있습니다.',
+    };
+    persistMenuPolicy(nextPolicy);
+  };
 
-    if (selectedMenuScope === 'ALL_4_MENUS') {
-      const isCurrentlyOn = curGlobal.has(uid);
-      if (isCurrentlyOn) {
+  const handleToggleGeneralMenu = (menuId: string) => {
+    const cur = new Set(menuPolicy.general_enabled_menus || GENERAL_MENU_META.map((m) => m.id));
+    if (cur.has(menuId)) {
+      cur.delete(menuId);
+    } else {
+      cur.add(menuId);
+    }
+    persistMenuPolicy({ ...menuPolicy, general_enabled_menus: Array.from(cur) }, false);
+  };
+
+  const handleToggleGeneralUserBlock = (uid: string) => {
+    const blocked = new Set(menuPolicy.general_blocked_user_ids || []);
+    if (blocked.has(uid)) {
+      blocked.delete(uid);
+    } else {
+      blocked.add(uid);
+    }
+    persistMenuPolicy({ ...menuPolicy, general_blocked_user_ids: Array.from(blocked) }, false);
+  };
+
+  // 회원 칩 클릭 시 즉시 5대 특별화면 권한 ON / OFF 토글 (scopeOverride 지정 시 특정 메뉴 1개만 토글)
+  const handleToggleUserPermission = (uid: string, scopeOverride?: string) => {
+    const scope = scopeOverride || selectedMenuScope;
+    const curGlobal = new Set(menuPolicy.allowed_user_ids || []);
+    const nextMenuMap: Record<string, string[]> = { ...(menuPolicy.menu_allowed_users || {}) };
+
+    if (scope === 'ALL_5_MENUS') {
+      const hasAll5 = RESTRICTED_MENU_META.every(
+        (m) => curGlobal.has(uid) || (nextMenuMap[m.id] || []).includes(uid)
+      );
+      if (hasAll5) {
         curGlobal.delete(uid);
         RESTRICTED_MENU_META.forEach((m) => {
           const s = new Set(nextMenuMap[m.id] || []);
@@ -314,20 +405,36 @@ export default function AdminApprovalModal({
         });
       }
     } else {
-      // 특정 메뉴 1개에 대해서만 토글
-      const targetSet = new Set(nextMenuMap[selectedMenuScope] || []);
-      if (targetSet.has(uid)) {
-        targetSet.delete(uid);
+      // 특정 특별화면 1개에 대해서만 토글
+      const targetSet = new Set(nextMenuMap[scope] || []);
+      if (curGlobal.has(uid)) {
+        // 기존에 5개 일괄(allowed_user_ids)에 들어있었다면 개별 맵으로 펼친 뒤 해당 1개만 해제
         curGlobal.delete(uid);
+        RESTRICTED_MENU_META.forEach((m) => {
+          const s = new Set(nextMenuMap[m.id] || []);
+          if (m.id === scope) {
+            s.delete(uid);
+          } else {
+            s.add(uid);
+          }
+          nextMenuMap[m.id] = Array.from(s);
+        });
+      } else if (targetSet.has(uid)) {
+        targetSet.delete(uid);
+        nextMenuMap[scope] = Array.from(targetSet);
       } else {
         targetSet.add(uid);
+        nextMenuMap[scope] = Array.from(targetSet);
+        // 5개 모두 허용되었으면 allowed_user_ids에도 동기화
+        if (RESTRICTED_MENU_META.every((m) => (nextMenuMap[m.id] || []).includes(uid))) {
+          curGlobal.add(uid);
+        }
       }
-      nextMenuMap[selectedMenuScope] = Array.from(targetSet);
     }
 
     const nextPolicy: MenuAccessPolicy = {
       ...menuPolicy,
-      mode: menuPolicy.mode === 'SELECTED_USERS' ? 'SELECTED_USERS' : 'SELECTED_USERS',
+      mode: 'SELECTED_USERS',
       allowed_user_ids: Array.from(curGlobal),
       menu_allowed_users: nextMenuMap,
     };
@@ -367,18 +474,18 @@ export default function AdminApprovalModal({
   }, [approvedUsers]);
 
   const activeScopeAllowedSet = useMemo(() => {
-    if (selectedMenuScope === 'ALL_4_MENUS') {
+    if (selectedMenuScope === 'ALL_5_MENUS') {
       return new Set(menuPolicy.allowed_user_ids || []);
     }
-    return new Set(
-      (menuPolicy.menu_allowed_users && menuPolicy.menu_allowed_users[selectedMenuScope]) ||
-        menuPolicy.allowed_user_ids ||
-        []
-    );
+    return new Set([
+      ...(menuPolicy.allowed_user_ids || []),
+      ...((menuPolicy.menu_allowed_users && menuPolicy.menu_allowed_users[selectedMenuScope]) || []),
+    ]);
   }, [menuPolicy, selectedMenuScope]);
 
   const handleChangeAdminMasterPassword = async () => {
-    if (!adminPassword.trim()) {
+    const creds = getAdminCreds();
+    if (!creds.admin_password && !creds.admin_token) {
       setMsg({ type: 'error', text: '상단의 현재 관리자 마스터 암호를 입력해 주세요.' });
       return;
     }
@@ -396,7 +503,7 @@ export default function AdminApprovalModal({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          admin_password: adminPassword.trim(),
+          ...creds,
           new_admin_password: newAdminMasterPw.trim(),
         }),
       });
@@ -417,7 +524,8 @@ export default function AdminApprovalModal({
   };
 
   const handleSaveSmtpConfig = async () => {
-    if (!adminPassword.trim()) {
+    const creds = getAdminCreds();
+    if (!creds.admin_password && !creds.admin_token) {
       setMsg({ type: 'error', text: '상단의 관리자 마스터 암호를 먼저 입력해 주세요.' });
       return;
     }
@@ -426,7 +534,7 @@ export default function AdminApprovalModal({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          admin_password: adminPassword.trim(),
+          ...creds,
           smtp_host: smtpForm.smtp_host,
           smtp_port: Number(smtpForm.smtp_port) || 587,
           smtp_user: smtpForm.smtp_user,
@@ -447,8 +555,13 @@ export default function AdminApprovalModal({
     }
   };
 
-  const handleStatusChange = async (requestId: number, newStatus: 'approved' | 'rejected' | 'pending') => {
-    if (!adminPassword) {
+  const handleStatusChange = async (
+    requestId: number,
+    newStatus: 'approved' | 'rejected' | 'pending',
+    grantSpecial: boolean = false
+  ) => {
+    const creds = getAdminCreds();
+    if (!creds.admin_password && !creds.admin_token) {
       setMsg({ type: 'error', text: '우측 상단 [관리자 마스터 암호]를 먼저 입력해 주세요.' });
       return;
     }
@@ -458,15 +571,19 @@ export default function AdminApprovalModal({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          admin_password: adminPassword,
+          ...creds,
           request_id: requestId,
           status: newStatus,
+          grant_special: grantSpecial,
         }),
       });
+      const data = await res.json();
       if (res.ok) {
-        fetchAllAdminData(adminPassword);
+        setMsg({ type: 'success', text: data.message || '✅ 회원 승인 상태가 변경되었습니다.' });
+        fetchAllAdminData();
+        if (onPolicyUpdated) onPolicyUpdated();
       } else {
-        setMsg({ type: 'error', text: '상태 변경에 실패했습니다.' });
+        setMsg({ type: 'error', text: data.detail || '상태 변경에 실패했습니다.' });
       }
     } catch (err) {
       console.error(err);
@@ -475,7 +592,8 @@ export default function AdminApprovalModal({
   };
 
   const handleResetPassword = async (requestId: number) => {
-    if (!adminPassword) {
+    const creds = getAdminCreds();
+    if (!creds.admin_password && !creds.admin_token) {
       setMsg({ type: 'error', text: '관리자 암호가 필요합니다.' });
       return;
     }
@@ -489,7 +607,7 @@ export default function AdminApprovalModal({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          admin_password: adminPassword,
+          ...creds,
           request_id: requestId,
           new_password: newPasswordInput.trim(),
         }),
@@ -499,7 +617,7 @@ export default function AdminApprovalModal({
         setMsg({ type: 'success', text: '비밀번호가 성공적으로 수정되었습니다.' });
         setEditingId(null);
         setNewPasswordInput('');
-        fetchAllAdminData(adminPassword);
+        fetchAllAdminData();
       } else {
         setMsg({ type: 'error', text: data.detail || data.message || '비밀번호 변경 실패' });
       }
@@ -641,48 +759,48 @@ export default function AdminApprovalModal({
             </div>
           </div>
 
-          {/* 카드 5: 핵심 트레이딩 메뉴 제한 상태 */}
+          {/* 카드 5: ⭐ 5대 특별화면 제한 상태 */}
           <div className="bg-[#161324] border border-purple-500/50 rounded-xl p-4 flex items-center gap-3.5 shadow-lg">
             <div className="w-10 h-10 rounded-full bg-purple-500/20 border border-purple-400/40 flex items-center justify-center text-purple-300 text-lg shrink-0">
-              📢
+              ⭐
             </div>
             <div>
-              <div className="text-[11px] text-slate-400 font-semibold">4대 트레이딩 메뉴 제한</div>
+              <div className="text-[11px] text-slate-400 font-semibold">5대 특별화면 제어</div>
               <div className="text-base font-black text-amber-400 mt-0.5">
                 {menuPolicy.mode === 'ADMIN_ONLY'
                   ? '관리자 전용 (ON)'
                   : menuPolicy.mode === 'SELECTED_USERS'
                   ? '지정 회원만 허용 (ON)'
-                  : '전체 정회원 개방'}
+                  : '승인 회원 전체 개방'}
               </div>
               <div className="text-[10px] text-slate-400 mt-0.5">
-                선물·매수·ETF전략·히스토리
+                통합·선물·매수·ETF로테·히스토리
               </div>
             </div>
           </div>
         </div>
 
-        {/* ⚖️ 핵심 패널: 4대 핵심 트레이딩 메뉴 이용권한 제어 (3단계 모드) — 첨부 스크린샷과 100% 동일한 구조 */}
-        <div className="bg-[#0f1623] border border-red-500/40 rounded-2xl p-5 space-y-4 shadow-xl">
+        {/* ⭐ 핵심 패널 1: 5대 특별화면 (통합관리 · 선물오버나잇 · 매수주문 · ETF 로테이션 · 시뮬레이션 히스토리) 지정 회원 전용 컨트롤 */}
+        <div className="bg-[#0f1623] border border-amber-500/50 rounded-2xl p-5 space-y-4 shadow-xl">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2.5">
-              <span className="text-base">⚖️</span>
-              <h4 className="text-sm sm:text-base font-extrabold text-white">
-                선물오버나잇자동매매 · 매수주문 · ETF투자전략 · 시뮬레이션히스토리 이용권한 제어 (3단계 모드)
+              <span className="text-base">⭐</span>
+              <h4 className="text-sm sm:text-base font-extrabold text-amber-200">
+                [특별화면 5개] 통합관리 · 선물오버나잇 · 매수주문 · ETF 로테이션 · 시뮬레이션 히스토리 (지정 회원 전용)
               </h4>
               {menuPolicy.mode === 'ADMIN_ONLY' && (
                 <span className="px-3 py-0.5 rounded-full bg-red-950/90 border border-red-500/60 text-red-300 text-xs font-extrabold">
-                  🔒 관리자 1인 전용 제한 ON (일반회원 전체 차단중)
+                  🔒 관리자 1인 전용 (비지정 회원 메뉴 숨김)
                 </span>
               )}
               {menuPolicy.mode === 'SELECTED_USERS' && (
                 <span className="px-3 py-0.5 rounded-full bg-amber-950/90 border border-amber-500/60 text-amber-300 text-xs font-extrabold">
-                  🛡️ 관리자 + 지정 회원만 허용 ON (신규 가입회원 자동 제한)
+                  ⭐ 관리자 + 특별 지정 회원만 노출/허용 ON
                 </span>
               )}
               {menuPolicy.mode === 'ALL_APPROVED' && (
                 <span className="px-3 py-0.5 rounded-full bg-emerald-950/90 border border-emerald-500/60 text-emerald-300 text-xs font-extrabold">
-                  🔓 전체 승인 정회원 이용 허용 중
+                  🔓 승인 정회원 전체 개방 중
                 </span>
               )}
             </div>
@@ -692,29 +810,15 @@ export default function AdminApprovalModal({
               <button
                 type="button"
                 disabled={savingPolicy}
-                onClick={() => handleModeChange('ALL_APPROVED')}
-                className={`px-3.5 py-2 rounded-lg text-xs font-extrabold border transition flex items-center gap-1.5 cursor-pointer ${
-                  menuPolicy.mode === 'ALL_APPROVED'
-                    ? 'bg-emerald-600 border-emerald-300 text-white shadow-lg shadow-emerald-900/50'
-                    : 'bg-[#102421] border-emerald-700/60 text-emerald-300 hover:bg-emerald-900/50'
-                }`}
-              >
-                <span>🔓</span>
-                <span>전체 승인회원 허용</span>
-              </button>
-
-              <button
-                type="button"
-                disabled={savingPolicy}
                 onClick={() => handleModeChange('SELECTED_USERS')}
                 className={`px-3.5 py-2 rounded-lg text-xs font-extrabold border transition flex items-center gap-1.5 cursor-pointer ${
                   menuPolicy.mode === 'SELECTED_USERS'
-                    ? 'bg-sky-600 border-sky-300 text-white shadow-lg shadow-sky-900/50'
-                    : 'bg-[#112233] border-sky-700/60 text-sky-300 hover:bg-sky-900/50'
+                    ? 'bg-amber-500 border-amber-200 text-slate-950 shadow-lg shadow-amber-900/50'
+                    : 'bg-[#221c0d] border-amber-700/60 text-amber-300 hover:bg-amber-900/40'
                 }`}
               >
-                <span>👤</span>
-                <span>지정 회원만 허용</span>
+                <span>⭐</span>
+                <span>지정 회원만 허용 (기본)</span>
               </button>
 
               <button
@@ -730,6 +834,20 @@ export default function AdminApprovalModal({
                 <span>🔒</span>
                 <span>관리자 1인만 허용</span>
               </button>
+
+              <button
+                type="button"
+                disabled={savingPolicy}
+                onClick={() => handleModeChange('ALL_APPROVED')}
+                className={`px-3.5 py-2 rounded-lg text-xs font-extrabold border transition flex items-center gap-1.5 cursor-pointer ${
+                  menuPolicy.mode === 'ALL_APPROVED'
+                    ? 'bg-emerald-600 border-emerald-300 text-white shadow-lg shadow-emerald-900/50'
+                    : 'bg-[#102421] border-emerald-700/60 text-emerald-300 hover:bg-emerald-900/50'
+                }`}
+              >
+                <span>🔓</span>
+                <span>승인회원 전체 개방</span>
+              </button>
             </div>
           </div>
 
@@ -739,8 +857,8 @@ export default function AdminApprovalModal({
               type="text"
               value={menuPolicy.notice_message}
               onChange={(e) => setMenuPolicy({ ...menuPolicy, notice_message: e.target.value })}
-              placeholder="제한된 회원이 해당 메뉴를 클릭했을 때 표시할 안내 문구"
-              className="flex-1 bg-[#090d16] border border-slate-700/90 rounded-lg px-3.5 py-2 text-xs text-slate-200 outline-none focus:border-sky-500"
+              placeholder="특별화면 제한 안내 문구"
+              className="flex-1 bg-[#090d16] border border-slate-700/90 rounded-lg px-3.5 py-2 text-xs text-slate-200 outline-none focus:border-amber-500"
             />
             <button
               type="button"
@@ -748,35 +866,35 @@ export default function AdminApprovalModal({
               disabled={savingPolicy}
               className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-extrabold cursor-pointer transition shrink-0"
             >
-              {savingPolicy ? '저장 중...' : '💾 안내문구/정책 저장'}
+              {savingPolicy ? '저장 중...' : '💾 정책·안내문구 저장'}
             </button>
           </div>
 
-          {/* 지정 회원 선택 영역 (4대 메뉴 일괄 지정 또는 메뉴별 개별 지정) */}
+          {/* 지정 회원 선택 영역 (5대 특별화면 일괄 지정 또는 메뉴별 개별 지정) */}
           <div className="space-y-2.5 pt-1">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2 text-xs">
-                <span className="text-sky-400 font-extrabold">
-                  ⚙️ 4대 핵심 메뉴 열람 지정 회원 선택 ({activeScopeAllowedSet.size}명 지정됨 / 전체 정상회원{' '}
+                <span className="text-amber-300 font-extrabold">
+                  ⭐ 5대 특별화면 열람 지정 회원 선택 ({activeScopeAllowedSet.size}명 지정 / 승인된 일반회원{' '}
                   {selectableMembers.length}명)
                 </span>
                 <span className="text-slate-400 text-[11px]">
-                  ※ 회원 이름을 클릭하면 즉시 [선물오버나잇 · 매수주문 · ETF투자전략 · 시뮬레이션히스토리] 이용 권한이 ON/OFF 됩니다.
+                  ※ 미지정 일반 승인 회원의 화면에서는 5개 특별화면 탭 자체가 완전히 숨겨집니다.
                 </span>
               </div>
 
-              {/* 4대 메뉴 통합 지정 vs 개별 메뉴별 지정 탭 */}
+              {/* 5대 특별화면 일괄 지정 vs 개별 메뉴별 지정 탭 */}
               <div className="flex flex-wrap items-center gap-1 bg-[#090d16] border border-slate-800 rounded-lg p-1 text-[11px]">
                 <button
                   type="button"
-                  onClick={() => setSelectedMenuScope('ALL_4_MENUS')}
+                  onClick={() => setSelectedMenuScope('ALL_5_MENUS')}
                   className={`px-2.5 py-1 rounded font-extrabold cursor-pointer transition ${
-                    selectedMenuScope === 'ALL_4_MENUS'
-                      ? 'bg-indigo-600 text-white'
+                    selectedMenuScope === 'ALL_5_MENUS'
+                      ? 'bg-amber-500 text-slate-950'
                       : 'text-slate-400 hover:text-white'
                   }`}
                 >
-                  4대 메뉴 일괄 지정
+                  5대 특별화면 일괄 지정
                 </button>
                 {RESTRICTED_MENU_META.map((m) => (
                   <button
@@ -789,7 +907,7 @@ export default function AdminApprovalModal({
                         : 'text-slate-400 hover:text-white'
                     }`}
                   >
-                    {m.shortLabel} ({(menuPolicy.menu_allowed_users?.[m.id] || []).length})
+                    {m.shortLabel} ({new Set([...(menuPolicy.allowed_user_ids || []), ...((menuPolicy.menu_allowed_users?.[m.id]) || [])]).size})
                   </button>
                 ))}
               </div>
@@ -800,7 +918,7 @@ export default function AdminApprovalModal({
               {/* 주인장(관리자)는 항상 허용 표시 */}
               <div
                 className="px-3 py-1.5 rounded-lg bg-emerald-950/90 border border-emerald-400/70 text-emerald-200 text-xs font-extrabold flex items-center gap-1.5 shadow"
-                title="관리자(주인장) 계정은 모든 메뉴에 항상 접근 가능합니다."
+                title="관리자(주인장) 계정은 모든 특별화면·일반화면에 항상 접근 가능합니다."
               >
                 <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 inline-block" />
                 <span className="text-[11px] text-emerald-300">관리자</span>
@@ -809,7 +927,7 @@ export default function AdminApprovalModal({
 
               {selectableMembers.length === 0 ? (
                 <span className="text-xs text-slate-400 py-1.5">
-                  현재 등록된 일반 정회원이 없습니다. 신규 회원이 가입 신청 후 승인되면 이곳에 회원 버튼이 자동으로 표시됩니다.
+                  현재 승인된 일반 회원이 없습니다. 아래 신청 목록에서 회원을 [일반 승인]하면 이곳에서 특별화면 5개 지정이 가능합니다.
                 </span>
               ) : (
                 selectableMembers.map((member) => {
@@ -821,17 +939,17 @@ export default function AdminApprovalModal({
                       onClick={() => handleToggleUserPermission(member.uid)}
                       className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-all flex items-center gap-1.5 cursor-pointer ${
                         isAllowed
-                          ? 'bg-sky-950/90 border-sky-400 text-white shadow-md shadow-sky-950/60 ring-1 ring-sky-400/50'
+                          ? 'bg-amber-950/90 border-amber-400 text-amber-100 shadow-md shadow-amber-950/60 ring-1 ring-amber-400/50'
                           : 'bg-[#171f2e] border-slate-700/80 text-slate-300 hover:border-slate-500 hover:text-white'
                       }`}
                     >
                       <span
                         className={`w-2.5 h-2.5 rounded-full inline-block ${
-                          isAllowed ? 'bg-emerald-400 shadow-sm shadow-emerald-400' : 'bg-slate-400'
+                          isAllowed ? 'bg-amber-400 shadow-sm shadow-amber-400' : 'bg-slate-500'
                         }`}
                       />
                       <span className="text-[11px] text-slate-400">
-                        {isAllowed ? '허용됨' : '미지정'}
+                        {isAllowed ? '⭐ 특별허용' : '일반만'}
                       </span>
                       <span className="font-extrabold">{member.name}</span>
                     </button>
@@ -839,6 +957,104 @@ export default function AdminApprovalModal({
                 })
               )}
             </div>
+          </div>
+        </div>
+
+        {/* 📊 핵심 패널 2: [일반화면 16개] 일반 유저 신청자 전용 컨트롤 */}
+        <div className="bg-[#0e1726] border border-sky-500/40 rounded-2xl p-4 sm:p-5 space-y-3 shadow-xl">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-base">📊</span>
+              <h4 className="text-sm sm:text-base font-extrabold text-sky-200">
+                [일반화면 16개] 일반 유저 신청자(관리자 승인자) 전용 컨트롤
+              </h4>
+              <span
+                className={`px-2.5 py-0.5 rounded-full text-[11px] font-extrabold border ${
+                  (menuPolicy.general_mode || 'APPROVED_APPLICANTS') === 'APPROVED_APPLICANTS'
+                    ? 'bg-sky-950/90 border-sky-500/60 text-sky-300'
+                    : 'bg-rose-950/90 border-rose-500/60 text-rose-300'
+                }`}
+              >
+                {(menuPolicy.general_mode || 'APPROVED_APPLICANTS') === 'APPROVED_APPLICANTS'
+                  ? `✅ 승인 신청자 전용 개방 (${(menuPolicy.general_enabled_menus || GENERAL_MENU_META.map((m) => m.id)).length}/${GENERAL_MENU_META.length}개 메뉴)`
+                  : '🔒 일반화면 긴급 잠금 (관리자 전용)'}
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={savingPolicy}
+                onClick={() => handleGeneralModeChange('APPROVED_APPLICANTS')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-extrabold border cursor-pointer transition ${
+                  (menuPolicy.general_mode || 'APPROVED_APPLICANTS') === 'APPROVED_APPLICANTS'
+                    ? 'bg-sky-600 border-sky-300 text-white shadow'
+                    : 'bg-[#102033] border-sky-800 text-sky-300 hover:bg-sky-900/50'
+                }`}
+              >
+                ✅ 승인 신청자만 허용 (기본)
+              </button>
+              <button
+                type="button"
+                disabled={savingPolicy}
+                onClick={() => handleGeneralModeChange('ADMIN_ONLY')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-extrabold border cursor-pointer transition ${
+                  menuPolicy.general_mode === 'ADMIN_ONLY'
+                    ? 'bg-rose-600 border-rose-300 text-white shadow'
+                    : 'bg-[#2a1219] border-rose-800 text-rose-300 hover:bg-rose-900/50'
+                }`}
+              >
+                🔒 일반화면 긴급 잠금
+              </button>
+              <button
+                type="button"
+                disabled={savingPolicy}
+                onClick={() =>
+                  persistMenuPolicy(
+                    { ...menuPolicy, general_enabled_menus: GENERAL_MENU_META.map((m) => m.id) },
+                    false
+                  )
+                }
+                className="px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 cursor-pointer"
+              >
+                16개 전체 개방
+              </button>
+              <button
+                type="button"
+                disabled={savingPolicy}
+                onClick={() =>
+                  persistMenuPolicy(
+                    { ...menuPolicy, general_enabled_menus: CORE_GENERAL_MENU_IDS },
+                    false
+                  )
+                }
+                className="px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-slate-800 hover:bg-slate-700 border border-slate-600 text-sky-200 cursor-pointer"
+              >
+                핵심 분석 8개만
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {GENERAL_MENU_META.map((gm) => {
+              const enabledList = menuPolicy.general_enabled_menus || GENERAL_MENU_META.map((m) => m.id);
+              const isOn = enabledList.includes(gm.id);
+              return (
+                <button
+                  key={gm.id}
+                  type="button"
+                  onClick={() => handleToggleGeneralMenu(gm.id)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer transition flex items-center gap-1 ${
+                    isOn
+                      ? 'bg-sky-950/90 border-sky-400/70 text-sky-100'
+                      : 'bg-slate-900/70 border-slate-700 text-slate-500 line-through'
+                  }`}
+                >
+                  <span>{isOn ? '✓' : '✕'}</span>
+                  <span>{gm.label}</span>
+                </button>
+              );
+            })}
           </div>
         </div>
 
@@ -913,11 +1129,12 @@ export default function AdminApprovalModal({
                     <th className="p-2.5">로그인 ID</th>
                     <th className="p-2.5">성함</th>
                     <th className="p-2.5">연락처 / 이메일</th>
-                    <th className="p-2.5">4대 핵심메뉴 이용권한</th>
+                    <th className="p-2.5">📊 일반화면 권한</th>
+                    <th className="p-2.5">⭐ 특별화면 5개 지정</th>
                     <th className="p-2.5">비밀번호</th>
                     <th className="p-2.5">신청일시</th>
                     <th className="p-2.5">가입상태</th>
-                    <th className="p-2.5 text-center">승인 관리</th>
+                    <th className="p-2.5 text-center">신청 승인 관리</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/70 font-mono text-gray-300">
@@ -927,14 +1144,24 @@ export default function AdminApprovalModal({
                     const uid = `user_${req.id}`;
                     const isAdminRow =
                       req.id === 1 || (req.email || '').toLowerCase() === 'h80494@gmail.com';
-                    const isAllowedUser =
-                      isAdminRow ||
-                      menuPolicy.mode === 'ALL_APPROVED' ||
-                      (menuPolicy.mode === 'SELECTED_USERS' &&
-                        (menuPolicy.allowed_user_ids || []).includes(uid));
+                    const isGeneralBlocked = (menuPolicy.general_blocked_user_ids || []).includes(uid);
+                    const allowedSpecialIds = RESTRICTED_MENU_META.filter(
+                      (m) =>
+                        isAdminRow ||
+                        menuPolicy.mode === 'ALL_APPROVED' ||
+                        (menuPolicy.mode === 'SELECTED_USERS' &&
+                          ((menuPolicy.allowed_user_ids || []).includes(uid) ||
+                            ((menuPolicy.menu_allowed_users?.[m.id]) || []).includes(uid)))
+                    ).map((m) => m.id);
+                    const hasAllSpecial = allowedSpecialIds.length === RESTRICTED_MENU_META.length;
 
                     return (
-                      <tr key={req.id} className="hover:bg-slate-900/70 transition-colors">
+                      <tr
+                        key={req.id}
+                        className={`hover:bg-slate-900/70 transition-colors ${
+                          req.status === 'pending' ? 'bg-amber-950/15' : ''
+                        }`}
+                      >
                         <td className="p-2.5 text-slate-400">{isAdminRow ? 'admin' : uid}</td>
                         <td className="p-2.5 font-bold text-purple-300">{req.login_id || req.name}</td>
                         <td className="p-2.5 font-bold text-white">{req.name}</td>
@@ -943,24 +1170,80 @@ export default function AdminApprovalModal({
                           <div className="text-[10px] text-slate-400">{req.email || '-'}</div>
                         </td>
 
-                        {/* 4대 메뉴 권한 토글 */}
+                        {/* 📊 일반화면 권한 (승인 신청자 전용) */}
                         <td className="p-2.5 font-sans">
                           {isAdminRow ? (
-                            <span className="px-2.5 py-1 rounded-full bg-emerald-950 border border-emerald-500/60 text-emerald-300 text-[11px] font-extrabold">
-                              👑 관리자 (전체 허용)
+                            <span className="px-2 py-0.5 rounded-full bg-emerald-950 border border-emerald-500/60 text-emerald-300 text-[11px] font-extrabold">
+                              👑 관리자
+                            </span>
+                          ) : req.status !== 'approved' ? (
+                            <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-500 text-[11px] font-bold">
+                              🔒 미승인 (차단)
                             </span>
                           ) : (
                             <button
                               type="button"
-                              onClick={() => handleToggleUserPermission(uid)}
-                              className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold border cursor-pointer transition ${
-                                isAllowedUser
-                                  ? 'bg-sky-950 border-sky-400 text-sky-200'
-                                  : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-white'
+                              onClick={() => handleToggleGeneralUserBlock(uid)}
+                              title="클릭하여 이 회원의 일반화면 이용권한을 허용/일시정지 토글합니다"
+                              className={`px-2 py-1 rounded-lg text-[11px] font-extrabold border cursor-pointer transition ${
+                                isGeneralBlocked
+                                  ? 'bg-rose-950/80 border-rose-500/70 text-rose-300'
+                                  : 'bg-sky-950/90 border-sky-400/70 text-sky-200 hover:bg-sky-900'
                               }`}
                             >
-                              {isAllowedUser ? '✅ 4대 메뉴 허용됨 (클릭시 제한)' : '🔒 제한됨 (클릭시 허용)'}
+                              {isGeneralBlocked ? '⛔ 일시정지 (복구)' : '✅ 일반화면 허용'}
                             </button>
+                          )}
+                        </td>
+
+                        {/* ⭐ 특별화면 5개 권한 일괄 + 개별 5버튼 토글 */}
+                        <td className="p-2.5 font-sans">
+                          {isAdminRow ? (
+                            <span className="px-2.5 py-1 rounded-full bg-emerald-950 border border-emerald-500/60 text-emerald-300 text-[11px] font-extrabold">
+                              👑 전체 허용 (5/5)
+                            </span>
+                          ) : req.status !== 'approved' ? (
+                            <span className="text-[11px] text-slate-500">승인 후 지정 가능</span>
+                          ) : (
+                            <div className="space-y-1">
+                              <button
+                                type="button"
+                                onClick={() => handleToggleUserPermission(uid, 'ALL_5_MENUS')}
+                                className={`px-2 py-0.5 rounded text-[11px] font-extrabold border cursor-pointer transition ${
+                                  hasAllSpecial
+                                    ? 'bg-amber-500/20 border-amber-400 text-amber-200'
+                                    : allowedSpecialIds.length > 0
+                                    ? 'bg-sky-950 border-sky-400 text-sky-200'
+                                    : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-white'
+                                }`}
+                              >
+                                {hasAllSpecial
+                                  ? '⭐ 특별 5개 전체 ON'
+                                  : allowedSpecialIds.length > 0
+                                  ? `🧩 일부 지정 (${allowedSpecialIds.length}/5)`
+                                  : '➖ 미지정 (5개 일괄 ON)'}
+                              </button>
+                              <div className="flex items-center gap-1 flex-wrap">
+                                {RESTRICTED_MENU_META.map((m) => {
+                                  const on = allowedSpecialIds.includes(m.id);
+                                  return (
+                                    <button
+                                      key={m.id}
+                                      type="button"
+                                      title={`${m.label} 권한 토글`}
+                                      onClick={() => handleToggleUserPermission(uid, m.id)}
+                                      className={`px-1.5 py-0.2 rounded text-[10px] font-bold border cursor-pointer transition ${
+                                        on
+                                          ? 'bg-amber-600/80 border-amber-300 text-white'
+                                          : 'bg-slate-900 border-slate-700 text-slate-500 hover:text-slate-200'
+                                      }`}
+                                    >
+                                      {m.mini}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
                           )}
                         </td>
 
@@ -1041,15 +1324,25 @@ export default function AdminApprovalModal({
                         </td>
 
                         <td className="p-2.5 text-center space-x-1 whitespace-nowrap">
-                          {req.status !== 'approved' && (
-                            <button
-                              onClick={() => handleStatusChange(req.id, 'approved')}
-                              className="bg-emerald-600 hover:bg-emerald-500 text-white px-2 py-1 rounded text-[11px] font-bold transition-all shadow cursor-pointer"
-                            >
-                              승인
-                            </button>
+                          {!isAdminRow && req.status !== 'approved' && (
+                            <>
+                              <button
+                                onClick={() => handleStatusChange(req.id, 'approved', false)}
+                                title="일반화면(16개)만 볼 수 있는 일반 승인 회원으로 승인합니다"
+                                className="bg-sky-600 hover:bg-sky-500 text-white px-2 py-1 rounded text-[11px] font-bold transition-all shadow cursor-pointer"
+                              >
+                                일반승인
+                              </button>
+                              <button
+                                onClick={() => handleStatusChange(req.id, 'approved', true)}
+                                title="일반화면 승인 + 5개 특별화면 지정까지 한 번에 부여합니다"
+                                className="bg-amber-500 hover:bg-amber-400 text-slate-950 px-2 py-1 rounded text-[11px] font-extrabold transition-all shadow cursor-pointer"
+                              >
+                                ⭐특별승인
+                              </button>
+                            </>
                           )}
-                          {req.status !== 'rejected' && (
+                          {!isAdminRow && req.status !== 'rejected' && (
                             <button
                               onClick={() => handleStatusChange(req.id, 'rejected')}
                               className="bg-red-700 hover:bg-red-600 text-white px-2 py-1 rounded text-[11px] font-bold transition-all shadow cursor-pointer"
@@ -1057,7 +1350,7 @@ export default function AdminApprovalModal({
                               거절
                             </button>
                           )}
-                          {req.status !== 'pending' && (
+                          {!isAdminRow && req.status !== 'pending' && (
                             <button
                               onClick={() => handleStatusChange(req.id, 'pending')}
                               className="bg-gray-700 hover:bg-gray-600 text-gray-200 px-2 py-1 rounded text-[11px] font-bold transition-all shadow cursor-pointer"
