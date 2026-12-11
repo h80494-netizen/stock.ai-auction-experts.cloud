@@ -193,12 +193,16 @@ export default function ETFSimulationHistoryView({ etfWeights, setEtfWeights }: 
     }
     return '10';
   });
-  const [trendHoldEnabled, setTrendHoldEnabled] = useState<boolean>(() => {
+  const [mainHoldMode, setMainHoldMode] = useState<'NONE' | 'MA5_GT_MA20' | 'MA5_GT_MA20_SLOPE_POS'>(() => {
     if (typeof window !== 'undefined') {
+      const savedMode = localStorage.getItem('etf_main_hold_mode');
+      if (savedMode === 'NONE' || savedMode === 'MA5_GT_MA20' || savedMode === 'MA5_GT_MA20_SLOPE_POS') {
+        return savedMode;
+      }
       const saved = localStorage.getItem('etf_trend_hold_enabled');
-      if (saved !== null) return saved === 'true';
+      if (saved === 'false') return 'NONE';
     }
-    return true;
+    return 'MA5_GT_MA20_SLOPE_POS';
   });
 
   useEffect(() => {
@@ -209,15 +213,18 @@ export default function ETFSimulationHistoryView({ etfWeights, setEtfWeights }: 
 
   useEffect(() => {
     if (typeof window !== 'undefined') {
-      localStorage.setItem('etf_trend_hold_enabled', String(trendHoldEnabled));
+      localStorage.setItem('etf_main_hold_mode', mainHoldMode);
+      localStorage.setItem('etf_trend_hold_enabled', String(mainHoldMode !== 'NONE'));
     }
-  }, [trendHoldEnabled]);
+  }, [mainHoldMode]);
 
-  // 26 Models Simulator States (21 추세추종 + 5 역추세·횡보·방어)
+  // 20 Models Simulator States (5 순수비중 + 5 [5MA>20MA] + 5 [5MA>20MA & 기울기+] + 5 최적화 역추세·횡보·방어)
   const [models, setModels] = useState<any[]>([]);
   const [runningSimulator, setRunningSimulator] = useState(false);
   const [selectedModelIdx, setSelectedModelIdx] = useState<number>(-1);
-  const [modelCategoryFilter, setModelCategoryFilter] = useState<'ALL' | 'TREND' | 'NON_TREND' | 'ROBUST_ONLY'>('ALL');
+  const [modelCategoryFilter, setModelCategoryFilter] = useState<
+    'ALL' | 'PURE' | 'MA5_GT_MA20' | 'MA5_GT_MA20_SLOPE_POS' | 'DEFENSIVE_OPT' | 'ROBUST_ONLY'
+  >('ALL');
 
   // 전진분석(Walk-Forward) 과최적화 검증 기간 설정 (디폴트: 6개월전~3개월전 [3M] vs 3개월전~현재 [3M])
   const [wfPreset, setWfPreset] = useState<'6M_3M_NOW' | '12M_6M_NOW' | '4M_2M_NOW' | 'CUSTOM'>('6M_3M_NOW');
@@ -228,22 +235,28 @@ export default function ETFSimulationHistoryView({ etfWeights, setEtfWeights }: 
   });
 
   useEffect(() => {
-    if (selectedModelIdx !== -1 && models[selectedModelIdx] && setEtfWeights) {
-      const w = models[selectedModelIdx].weights;
-      setEtfWeights({
-        w1: Math.abs(w.w1) > 1 ? w.w1 / 100 : w.w1,
-        w5: Math.abs(w.w5) > 1 ? w.w5 / 100 : w.w5,
-        w20: Math.abs(w.w20) > 1 ? w.w20 / 100 : w.w20,
-      });
+    if (selectedModelIdx !== -1 && models[selectedModelIdx]) {
+      const m = models[selectedModelIdx];
+      const w = m.weights;
+      if (setEtfWeights && w) {
+        setEtfWeights({
+          w1: Math.abs(w.w1) > 1 ? w.w1 / 100 : w.w1,
+          w5: Math.abs(w.w5) > 1 ? w.w5 / 100 : w.w5,
+          w20: Math.abs(w.w20) > 1 ? w.w20 / 100 : w.w20,
+        });
+      }
+      if (m.hold_mode === 'NONE' || m.hold_mode === 'MA5_GT_MA20' || m.hold_mode === 'MA5_GT_MA20_SLOPE_POS') {
+        setMainHoldMode(m.hold_mode);
+      }
     }
   }, [selectedModelIdx, models, setEtfWeights]);
 
-  const handleRunSimulator = async (currentCriteria = criteria, currentCashTh = cashThreshold, currentTrendHold = trendHoldEnabled) => {
+  const handleRunSimulator = async (currentCriteria = criteria, currentCashTh = cashThreshold) => {
     setRunningSimulator(true);
     setModels([]);
     setSelectedModelIdx(-1);
     try {
-      const res = await fetch(`/api/etf/simulation-models?criteria=${currentCriteria}&top_n=1&cash_threshold=${currentCashTh}&trend_hold_enabled=${currentTrendHold}`);
+      const res = await fetch(`/api/etf/simulation-models?criteria=${currentCriteria}&top_n=1&cash_threshold=${currentCashTh}`);
       if (res.ok) {
         const json = await res.json();
         setModels(Array.isArray(json) ? json : []);
@@ -258,12 +271,13 @@ export default function ETFSimulationHistoryView({ etfWeights, setEtfWeights }: 
   useEffect(() => {
     const fetchData = async () => {
       setLoading(true);
-      setSimData(null);
       try {
-        const w1 = etfWeights?.w1 ?? 0.5;
+        const w1 = etfWeights?.w1 ?? 0.2;
         const w5 = etfWeights?.w5 ?? 0.3;
-        const w20 = etfWeights?.w20 ?? 0.2;
-        const res = await fetch(`/api/etf/simulation?criteria=${criteria}&top_n=1&w1=${w1}&w5=${w5}&w20=${w20}&cash_threshold=${cashThreshold}&trend_hold_enabled=${trendHoldEnabled}&t=${Date.now()}`);
+        const w20 = etfWeights?.w20 ?? 0.5;
+        const res = await fetch(
+          `/api/etf/simulation?criteria=${criteria}&top_n=1&w1=${w1}&w5=${w5}&w20=${w20}&cash_threshold=${cashThreshold}&trend_hold_enabled=${mainHoldMode !== 'NONE'}&hold_mode=${mainHoldMode}&t=${Date.now()}`
+        );
         if (!res.ok) throw new Error('API Error');
         const json = await res.json();
         setSimData(json);
@@ -274,8 +288,11 @@ export default function ETFSimulationHistoryView({ etfWeights, setEtfWeights }: 
       }
     };
     fetchData();
-    handleRunSimulator(criteria, cashThreshold, trendHoldEnabled);
-  }, [criteria, etfWeights, cashThreshold, trendHoldEnabled]);
+  }, [criteria, etfWeights, cashThreshold, mainHoldMode]);
+
+  useEffect(() => {
+    handleRunSimulator(criteria, cashThreshold);
+  }, [criteria, cashThreshold]);
 
   // 시뮬레이션 데이터의 최신 날짜 기준으로 Walk-Forward 분할 날짜 계산
   const wfDateBounds = useMemo(() => {
@@ -425,7 +442,7 @@ export default function ETFSimulationHistoryView({ etfWeights, setEtfWeights }: 
     });
   }, [models, wfDateBounds]);
 
-  // 일관성 최우수 모델 & 역추세·횡보 최우수 모델 추출
+  // 일관성 최우수 모델 & 4대 그룹(순수/5MA>20MA/5MA>20MA+기울기/최적역추세방어) 비교 통계
   const wfSummaryStats = useMemo(() => {
     if (walkForwardAnalysis.length === 0) return null;
     const robustModels = walkForwardAnalysis.filter((m) => m.verdict === 'ROBUST');
@@ -437,28 +454,33 @@ export default function ETFSimulationHistoryView({ etfWeights, setEtfWeights }: 
       return b.combinedRet - a.combinedRet;
     })[0];
 
-    const nonTrendModels = walkForwardAnalysis.filter((m) => m.strategy_type && m.strategy_type !== 'TREND');
-    const bestNonTrend = [...nonTrendModels].sort((a, b) => {
+    const defOptModels = walkForwardAnalysis.filter((m) => m.strategy_type === 'DEFENSIVE_OPT');
+    const bestDefOpt = [...defOptModels].sort((a, b) => {
       if (b.consistencyScore !== a.consistencyScore) return b.consistencyScore - a.consistencyScore;
       return b.combinedRet - a.combinedRet;
     })[0];
 
-    const trendModels = walkForwardAnalysis.filter((m) => !m.strategy_type || m.strategy_type === 'TREND');
-    const avgTrendP1 = trendModels.length > 0 ? trendModels.reduce((s, m) => s + m.p1.ret, 0) / trendModels.length : 0;
-    const avgTrendP2 = trendModels.length > 0 ? trendModels.reduce((s, m) => s + m.p2.ret, 0) / trendModels.length : 0;
-    const avgNonTrendP1 = nonTrendModels.length > 0 ? nonTrendModels.reduce((s, m) => s + m.p1.ret, 0) / nonTrendModels.length : 0;
-    const avgNonTrendP2 = nonTrendModels.length > 0 ? nonTrendModels.reduce((s, m) => s + m.p2.ret, 0) / nonTrendModels.length : 0;
+    const calcGroupAvg = (arr: any[]) => ({
+      count: arr.length,
+      p1: arr.length > 0 ? arr.reduce((s, m) => s + m.p1.ret, 0) / arr.length : 0,
+      p2: arr.length > 0 ? arr.reduce((s, m) => s + m.p2.ret, 0) / arr.length : 0,
+      sharpe: arr.length > 0 ? arr.reduce((s, m) => s + (Number(m.sharpe) || 0), 0) / arr.length : 0,
+    });
+
+    const pureModels = walkForwardAnalysis.filter((m) => m.strategy_type === 'PURE');
+    const maOnlyModels = walkForwardAnalysis.filter((m) => m.strategy_type === 'MA5_GT_MA20');
+    const maSlopeModels = walkForwardAnalysis.filter((m) => m.strategy_type === 'MA5_GT_MA20_SLOPE_POS');
 
     return {
       robustCount: robustModels.length,
       moderateCount: moderateModels.length,
       overfitCount: overfitModels.length,
       bestRobust,
-      bestNonTrend,
-      avgTrendP1,
-      avgTrendP2,
-      avgNonTrendP1,
-      avgNonTrendP2,
+      bestDefOpt,
+      groupPure: calcGroupAvg(pureModels),
+      groupMaOnly: calcGroupAvg(maOnlyModels),
+      groupMaSlope: calcGroupAvg(maSlopeModels),
+      groupDefOpt: calcGroupAvg(defOptModels),
     };
   }, [walkForwardAnalysis]);
 
@@ -740,8 +762,10 @@ export default function ETFSimulationHistoryView({ etfWeights, setEtfWeights }: 
 
   const displayedModels = useMemo(() => {
     return filteredModels.filter((m) => {
-      if (modelCategoryFilter === 'TREND') return !m.strategy_type || m.strategy_type === 'TREND';
-      if (modelCategoryFilter === 'NON_TREND') return m.strategy_type && m.strategy_type !== 'TREND';
+      if (modelCategoryFilter === 'PURE') return m.strategy_type === 'PURE';
+      if (modelCategoryFilter === 'MA5_GT_MA20') return m.strategy_type === 'MA5_GT_MA20';
+      if (modelCategoryFilter === 'MA5_GT_MA20_SLOPE_POS') return m.strategy_type === 'MA5_GT_MA20_SLOPE_POS';
+      if (modelCategoryFilter === 'DEFENSIVE_OPT') return m.strategy_type === 'DEFENSIVE_OPT';
       if (modelCategoryFilter === 'ROBUST_ONLY') return m.wf?.verdict === 'ROBUST';
       return true;
     });
@@ -781,18 +805,27 @@ export default function ETFSimulationHistoryView({ etfWeights, setEtfWeights }: 
       return selectedModelIdx === idx ? '#f472b6' : '#374151';
     }
     const m = models[idx];
-    if (m?.strategy_type && m.strategy_type !== 'TREND') {
-      const nonTrendColors: Record<string, string> = {
-        MEAN_REV: '#38bdf8',
-        RANGE: '#a855f7',
-        LOW_VOL: '#10b981',
-        HYBRID: '#f59e0b',
-      };
-      return nonTrendColors[m.strategy_type] || '#22d3ee';
+    const paletteByType: Record<string, string[]> = {
+      PURE: ['#93c5fd', '#60a5fa', '#3b82f6', '#2563eb', '#818cf8'],
+      MA5_GT_MA20: ['#67e8f9', '#22d3ee', '#06b6d4', '#38bdf8', '#2dd4bf'],
+      MA5_GT_MA20_SLOPE_POS: ['#34d399', '#10b981', '#facc15', '#a3e635', '#059669'],
+      DEFENSIVE_OPT: ['#c084fc', '#f472b6', '#fb923c', '#e879f9', '#fbbf24'],
+    };
+    const st = m?.strategy_type || 'PURE';
+    const pal = paletteByType[st];
+    if (pal) {
+      return pal[idx % pal.length];
     }
-    const hue = (idx * (360 / 26)) % 360;
+    const hue = (idx * (360 / 20)) % 360;
     return `hsl(${hue}, 70%, 60%)`;
   };
+
+  const holdModeLabel =
+    mainHoldMode === 'NONE'
+      ? '순수 비중 그대로'
+      : mainHoldMode === 'MA5_GT_MA20'
+      ? '5일MA > 20일MA 정배열 유지'
+      : '5일MA > 20일MA & 5일MA 기울기(+) 유지';
 
   const periodOptions = ['YTD(26.01~)', '3개월', '6개월', '1년', '전체'];
 
@@ -805,7 +838,7 @@ export default function ETFSimulationHistoryView({ etfWeights, setEtfWeights }: 
         <div>
           <h2 className="text-2xl font-bold text-white">🗓️ 시뮬레이션 히스토리 & 과최적화(Walk-Forward) 일관성 검증</h2>
           <p className="text-sm text-gray-400 mt-1">
-            추세추종(21개) + 역추세·횡보·저변동 방어(5개) 총 26개 모델의 구간별(6M~3M전 vs 3M전~현재) 성과 일관성 비교
+            기본 2:3:5 + 기존 21개 중 샤프 최우수 4개 비중 × 3조건(순수 5 · 5MA&gt;20MA 5 · 5MA&gt;20MA+기울기 5) + 최적화 역추세·방어(5) = 총 20개 모델 비교
           </p>
         </div>
         
@@ -817,20 +850,45 @@ export default function ETFSimulationHistoryView({ etfWeights, setEtfWeights }: 
             </span>
           </div>
 
-          {/* 5MA·20MA 정배열 기울기(+) 포지션 유지 & 급등 스위칭 억제 토글 */}
-          <button
-            type="button"
-            onClick={() => setTrendHoldEnabled((prev) => !prev)}
-            title="5일선이 20일선 위에 있고 두 이평선 기울기가 모두 플러스(+)인 상승추세 시 포지션 유지 가점을 부여하고 단기 급등·고변동성 스위칭을 억제합니다."
-            className={`px-3 py-1.5 rounded-lg text-xs font-extrabold border transition-all shadow cursor-pointer flex items-center gap-1.5 ${
-              trendHoldEnabled
-                ? 'bg-emerald-900/80 border-emerald-400/70 text-emerald-200 hover:bg-emerald-800/80'
-                : 'bg-gray-900 border-gray-700 text-gray-400 hover:text-white'
-            }`}
-          >
-            <span>{trendHoldEnabled ? '🛡️' : '⚪'}</span>
-            <span>5MA·20MA 정배열 추세유지 {trendHoldEnabled ? 'ON' : 'OFF'}</span>
-          </button>
+          {/* 메인 차트 홀딩 조건 3단계 선택기 */}
+          <div className="bg-gray-900 p-1 rounded-lg flex border border-emerald-500/40 gap-1">
+            <button
+              type="button"
+              onClick={() => setMainHoldMode('NONE')}
+              title="메인 차트를 이평선 홀딩 조건 없이 순수 비중만으로 계산합니다."
+              className={`px-2.5 py-1 rounded text-[11px] font-bold transition-colors cursor-pointer ${
+                mainHoldMode === 'NONE'
+                  ? 'bg-blue-600 text-white shadow'
+                  : 'text-gray-400 hover:text-white hover:bg-gray-800'
+              }`}
+            >
+              📊 순수비중
+            </button>
+            <button
+              type="button"
+              onClick={() => setMainHoldMode('MA5_GT_MA20')}
+              title="보유 ETF의 5일MA > 20일MA 정배열 유지 시 강제 홀딩합니다."
+              className={`px-2.5 py-1 rounded text-[11px] font-bold transition-colors cursor-pointer ${
+                mainHoldMode === 'MA5_GT_MA20'
+                  ? 'bg-cyan-600 text-white shadow'
+                  : 'text-gray-400 hover:text-white hover:bg-gray-800'
+              }`}
+            >
+              📈 5MA&gt;20MA
+            </button>
+            <button
+              type="button"
+              onClick={() => setMainHoldMode('MA5_GT_MA20_SLOPE_POS')}
+              title="보유 ETF가 5일MA > 20일MA이고 당일 5일MA 기울기(+) 유지 시 강제 홀딩합니다."
+              className={`px-2.5 py-1 rounded text-[11px] font-bold transition-colors cursor-pointer ${
+                mainHoldMode === 'MA5_GT_MA20_SLOPE_POS'
+                  ? 'bg-emerald-600 text-white shadow'
+                  : 'text-gray-400 hover:text-white hover:bg-gray-800'
+              }`}
+            >
+              🛡️ 5MA&gt;20MA+기울기+
+            </button>
+          </div>
 
           {/* CASH 보유 기준 연수익률(%) 입력창 (디폴트 연 10% 이하 시 CASH 보유) */}
           <div className="bg-gray-900 px-3 py-1.5 rounded-lg flex items-center gap-1.5 border border-amber-500/50 shadow">
@@ -882,10 +940,10 @@ export default function ETFSimulationHistoryView({ etfWeights, setEtfWeights }: 
           </div>
 
           <button
-            onClick={() => handleRunSimulator(criteria)}
+            onClick={() => handleRunSimulator(criteria, cashThreshold)}
             className="bg-teal-600 hover:bg-teal-500 text-white px-3 py-1.5 rounded-lg shadow border border-teal-500 text-xs font-bold flex items-center justify-center gap-2 cursor-pointer"
           >
-            <span>🧪 26개 전체 모델 비교 실행</span>
+            <span>🧪 20개 전체 모델 비교 실행</span>
             {runningSimulator && <span className="animate-spin rounded-full h-3.5 w-3.5 border-2 border-white border-t-transparent"></span>}
           </button>
         </div>
@@ -1011,31 +1069,31 @@ export default function ETFSimulationHistoryView({ etfWeights, setEtfWeights }: 
             <div className="bg-sky-950/30 border border-sky-500/50 rounded-lg p-3 flex flex-col justify-between">
               <div>
                 <div className="text-xs font-bold text-sky-300 flex items-center justify-between">
-                  <span>🔄 역추세·횡보장 최강 일관성 모델</span>
+                  <span>🔄 최적화 역추세·방어 1위 모델</span>
                   <span className="px-1.5 py-0.5 rounded bg-sky-800/80 text-white font-mono text-[11px]">
-                    일관성 {wfSummaryStats.bestNonTrend?.consistencyScore}점
+                    일관성 {wfSummaryStats.bestDefOpt?.consistencyScore}점
                   </span>
                 </div>
                 <div className="text-base font-extrabold text-white mt-1">
-                  {wfSummaryStats.bestNonTrend?.model || '-'}
+                  {wfSummaryStats.bestDefOpt?.model || '-'}
                 </div>
                 <div className="text-xs font-mono text-gray-300 mt-1">
-                  전반기: <strong className="text-sky-300">{wfSummaryStats.bestNonTrend ? `${wfSummaryStats.bestNonTrend.p1.ret >= 0 ? '+' : ''}${wfSummaryStats.bestNonTrend.p1.ret.toFixed(2)}%` : '-'}</strong>
-                  {' '}➔ 후반기: <strong className="text-yellow-300">{wfSummaryStats.bestNonTrend ? `${wfSummaryStats.bestNonTrend.p2.ret >= 0 ? '+' : ''}${wfSummaryStats.bestNonTrend.p2.ret.toFixed(2)}%` : '-'}</strong>
+                  전반기: <strong className="text-sky-300">{wfSummaryStats.bestDefOpt ? `${wfSummaryStats.bestDefOpt.p1.ret >= 0 ? '+' : ''}${wfSummaryStats.bestDefOpt.p1.ret.toFixed(2)}%` : '-'}</strong>
+                  {' '}➔ 후반기: <strong className="text-yellow-300">{wfSummaryStats.bestDefOpt ? `${wfSummaryStats.bestDefOpt.p2.ret >= 0 ? '+' : ''}${wfSummaryStats.bestDefOpt.p2.ret.toFixed(2)}%` : '-'}</strong>
                 </div>
               </div>
               <button
                 onClick={() => {
-                  if (wfSummaryStats.bestNonTrend) setSelectedModelIdx(wfSummaryStats.bestNonTrend.modelIdx);
+                  if (wfSummaryStats.bestDefOpt) setSelectedModelIdx(wfSummaryStats.bestDefOpt.modelIdx);
                 }}
                 className="mt-2.5 w-full bg-sky-600 hover:bg-sky-500 text-white font-extrabold py-1.5 px-3 rounded text-xs shadow cursor-pointer"
               >
-                🔄 역추세·횡보 최강 모델 선택·적용
+                🔄 역추세·방어 최강 모델 선택·적용
               </button>
             </div>
 
             <div className="bg-gray-900/90 border border-gray-700 rounded-lg p-3">
-              <div className="text-xs font-bold text-gray-300">📊 26개 모델 과최적화 진단 요약</div>
+              <div className="text-xs font-bold text-gray-300">📊 20개 모델 과최적화 진단 요약</div>
               <div className="grid grid-cols-3 gap-2 mt-2 text-center">
                 <div className="bg-emerald-950/50 border border-emerald-700/60 rounded p-1.5">
                   <div className="text-[11px] text-emerald-300 font-bold">✅ 일관성 우수</div>
@@ -1056,22 +1114,38 @@ export default function ETFSimulationHistoryView({ etfWeights, setEtfWeights }: 
             </div>
 
             <div className="bg-gray-900/90 border border-gray-700 rounded-lg p-3">
-              <div className="text-xs font-bold text-purple-300">⚖️ 추세추종(21개) vs 역추세·횡보(5개) 평균 비교</div>
-              <div className="mt-2 space-y-1.5 text-xs font-mono">
-                <div className="flex justify-between items-center bg-gray-800/80 px-2.5 py-1.5 rounded">
-                  <span className="text-gray-300 font-sans font-bold">추세추종 평균:</span>
+              <div className="text-xs font-bold text-purple-300">⚖️ 4개 조건 그룹(각 5개) 평균 성과 비교</div>
+              <div className="mt-1.5 space-y-1 text-[11px] font-mono">
+                <div className="flex justify-between items-center bg-blue-950/40 border border-blue-800/50 px-2 py-1 rounded">
+                  <span className="text-blue-300 font-sans font-bold">① 순수비중(5):</span>
                   <span>
-                    전반기 <strong className={wfSummaryStats.avgTrendP1 >= 0 ? 'text-teal-300' : 'text-rose-400'}>{wfSummaryStats.avgTrendP1 >= 0 ? '+' : ''}{wfSummaryStats.avgTrendP1.toFixed(2)}%</strong>
-                    {' / '}
-                    후반기 <strong className={wfSummaryStats.avgTrendP2 >= 0 ? 'text-teal-300' : 'text-rose-400'}>{wfSummaryStats.avgTrendP2 >= 0 ? '+' : ''}{wfSummaryStats.avgTrendP2.toFixed(2)}%</strong>
+                    P1 <strong className={wfSummaryStats.groupPure.p1 >= 0 ? 'text-teal-300' : 'text-rose-400'}>{wfSummaryStats.groupPure.p1 >= 0 ? '+' : ''}{wfSummaryStats.groupPure.p1.toFixed(1)}%</strong>
+                    {' / '}P2 <strong className={wfSummaryStats.groupPure.p2 >= 0 ? 'text-teal-300' : 'text-rose-400'}>{wfSummaryStats.groupPure.p2 >= 0 ? '+' : ''}{wfSummaryStats.groupPure.p2.toFixed(1)}%</strong>
+                    {' · '}S:<strong className="text-white">{wfSummaryStats.groupPure.sharpe.toFixed(2)}</strong>
                   </span>
                 </div>
-                <div className="flex justify-between items-center bg-indigo-950/60 border border-indigo-700/50 px-2.5 py-1.5 rounded">
-                  <span className="text-sky-300 font-sans font-bold">역추세·횡보 평균:</span>
+                <div className="flex justify-between items-center bg-cyan-950/40 border border-cyan-800/50 px-2 py-1 rounded">
+                  <span className="text-cyan-300 font-sans font-bold">② 5MA&gt;20MA(5):</span>
                   <span>
-                    전반기 <strong className={wfSummaryStats.avgNonTrendP1 >= 0 ? 'text-sky-300' : 'text-rose-400'}>{wfSummaryStats.avgNonTrendP1 >= 0 ? '+' : ''}{wfSummaryStats.avgNonTrendP1.toFixed(2)}%</strong>
-                    {' / '}
-                    후반기 <strong className={wfSummaryStats.avgNonTrendP2 >= 0 ? 'text-sky-300' : 'text-rose-400'}>{wfSummaryStats.avgNonTrendP2 >= 0 ? '+' : ''}{wfSummaryStats.avgNonTrendP2.toFixed(2)}%</strong>
+                    P1 <strong className={wfSummaryStats.groupMaOnly.p1 >= 0 ? 'text-teal-300' : 'text-rose-400'}>{wfSummaryStats.groupMaOnly.p1 >= 0 ? '+' : ''}{wfSummaryStats.groupMaOnly.p1.toFixed(1)}%</strong>
+                    {' / '}P2 <strong className={wfSummaryStats.groupMaOnly.p2 >= 0 ? 'text-teal-300' : 'text-rose-400'}>{wfSummaryStats.groupMaOnly.p2 >= 0 ? '+' : ''}{wfSummaryStats.groupMaOnly.p2.toFixed(1)}%</strong>
+                    {' · '}S:<strong className="text-white">{wfSummaryStats.groupMaOnly.sharpe.toFixed(2)}</strong>
+                  </span>
+                </div>
+                <div className="flex justify-between items-center bg-emerald-950/40 border border-emerald-700/60 px-2 py-1 rounded">
+                  <span className="text-emerald-300 font-sans font-bold">③ +기울기(+)(5):</span>
+                  <span>
+                    P1 <strong className={wfSummaryStats.groupMaSlope.p1 >= 0 ? 'text-teal-300' : 'text-rose-400'}>{wfSummaryStats.groupMaSlope.p1 >= 0 ? '+' : ''}{wfSummaryStats.groupMaSlope.p1.toFixed(1)}%</strong>
+                    {' / '}P2 <strong className={wfSummaryStats.groupMaSlope.p2 >= 0 ? 'text-teal-300' : 'text-rose-400'}>{wfSummaryStats.groupMaSlope.p2 >= 0 ? '+' : ''}{wfSummaryStats.groupMaSlope.p2.toFixed(1)}%</strong>
+                    {' · '}S:<strong className="text-emerald-200">{wfSummaryStats.groupMaSlope.sharpe.toFixed(2)}</strong>
+                  </span>
+                </div>
+                <div className="flex justify-between items-center bg-purple-950/40 border border-purple-700/50 px-2 py-1 rounded">
+                  <span className="text-purple-300 font-sans font-bold">④ 역추세최적(5):</span>
+                  <span>
+                    P1 <strong className={wfSummaryStats.groupDefOpt.p1 >= 0 ? 'text-teal-300' : 'text-rose-400'}>{wfSummaryStats.groupDefOpt.p1 >= 0 ? '+' : ''}{wfSummaryStats.groupDefOpt.p1.toFixed(1)}%</strong>
+                    {' / '}P2 <strong className={wfSummaryStats.groupDefOpt.p2 >= 0 ? 'text-teal-300' : 'text-rose-400'}>{wfSummaryStats.groupDefOpt.p2 >= 0 ? '+' : ''}{wfSummaryStats.groupDefOpt.p2.toFixed(1)}%</strong>
+                    {' · '}S:<strong className="text-purple-200">{wfSummaryStats.groupDefOpt.sharpe.toFixed(2)}</strong>
                   </span>
                 </div>
               </div>
@@ -1084,7 +1158,7 @@ export default function ETFSimulationHistoryView({ etfWeights, setEtfWeights }: 
           <div className="bg-gray-950/80 border border-gray-800 rounded-lg p-3">
             <div className="flex flex-wrap justify-between items-center gap-2 mb-2">
               <span className="text-sm font-bold text-indigo-200">
-                📊 26개 전체 모델 전반기({wfDateBounds.p1Start}~{wfDateBounds.p1End}) vs 후반기({wfDateBounds.p1End}~{wfDateBounds.p2End}) 수익률(%) 직관 비교
+                📊 20개 전체 모델 전반기({wfDateBounds.p1Start}~{wfDateBounds.p1End}) vs 후반기({wfDateBounds.p1End}~{wfDateBounds.p2End}) 수익률(%) 직관 비교
               </span>
               <span className="text-xs text-gray-400">
                 * 두 막대(전반기 파란색 · 후반기 에메랄드색)가 모두 양(+)이고 높이가 비슷할수록 과최적화가 없는 강건한 모델입니다.
@@ -1112,25 +1186,25 @@ export default function ETFSimulationHistoryView({ etfWeights, setEtfWeights }: 
         )}
       </div>
 
-      {/* 💡 [역추세·횡보장 5대 신규 전략 모델 아이디어 및 원클릭 탑재 패널] */}
-      <div className="bg-gray-800/95 p-4 rounded-xl shadow-lg border border-sky-500/50 space-y-3">
+      {/* 💡 [비중 최적화 역추세·횡보·방어 5대 정예 모델 패널] */}
+      <div className="bg-gray-800/95 p-4 rounded-xl shadow-lg border border-purple-500/50 space-y-3">
         <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
           <div>
-            <h3 className="text-lg font-extrabold text-sky-300 flex items-center gap-2">
-              <span>💡 추세추종 한계 극복을 위한 5대 역추세(Mean-Reversion) · 횡보장(Range-Bound) 신규 모델</span>
-              <span className="text-xs bg-sky-900/80 border border-sky-400/50 text-sky-200 px-2 py-0.5 rounded">
-                Model 22 ~ Model 26 시뮬레이터 탑재 완료
+            <h3 className="text-lg font-extrabold text-purple-300 flex items-center gap-2 flex-wrap">
+              <span>💡 실데이터 샤프 최적화 역추세·횡보·저변동 방어 5대 정예 모델</span>
+              <span className="text-xs bg-purple-900/80 border border-purple-400/50 text-purple-200 px-2 py-0.5 rounded">
+                Model 16 ~ Model 20 (비중 최적화 완료)
               </span>
             </h3>
             <p className="text-xs text-gray-300 mt-1">
-              기존 Model 1~21은 모두 양(+)의 가중치를 사용하는 순수 추세추종형이라 상승 추세에서는 강하지만 박스권·변동성 장세에서 고점 추격(Whipsaw)이 동시 발생할 수 있습니다. 아래 5개 비추세·역추세 모델을 클릭하면 즉시 시뮬레이션 성과와 일관성을 비교하고 실전 전략으로 선택할 수 있습니다.
+              기존 역추세·횡보·방어 5개 모델의 가중치를 실데이터 위험조정수익률(샤프지수) 기준으로 재최적화하고 5MA&gt;20MA·기울기(+) 보호 규칙을 결합했습니다. 클릭 시 즉시 메인 전략에 반영됩니다.
             </p>
           </div>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-5 gap-2.5">
           {filteredModels
-            .filter((m) => m.strategy_type && m.strategy_type !== 'TREND')
+            .filter((m) => m.strategy_type === 'DEFENSIVE_OPT')
             .map((m) => {
               const isSel = selectedModelIdx === m.modelIdx;
               return (
@@ -1139,14 +1213,14 @@ export default function ETFSimulationHistoryView({ etfWeights, setEtfWeights }: 
                   onClick={() => setSelectedModelIdx(isSel ? -1 : m.modelIdx)}
                   className={`p-3 rounded-lg border transition-all cursor-pointer flex flex-col justify-between ${
                     isSel
-                      ? 'bg-sky-900/50 border-sky-400 shadow-lg ring-2 ring-sky-400/40'
-                      : 'bg-gray-900/90 border-gray-700 hover:border-sky-500/60'
+                      ? 'bg-purple-900/50 border-purple-400 shadow-lg ring-2 ring-purple-400/40'
+                      : 'bg-gray-900/90 border-gray-700 hover:border-purple-500/60'
                   }`}
                 >
                   <div>
                     <div className="flex items-center justify-between gap-1">
-                      <span className="text-[11px] px-1.5 py-0.5 rounded bg-sky-950 border border-sky-600 text-sky-300 font-bold">
-                        {m.strategy_label || '역추세/횡보'}
+                      <span className="text-[11px] px-1.5 py-0.5 rounded bg-purple-950 border border-purple-600 text-purple-300 font-bold">
+                        {m.strategy_label || '역추세·방어'}
                       </span>
                       <span className="text-[11px] font-mono text-gray-400">
                         {m.weights.w1}/{m.weights.w5}/{m.weights.w20}%
@@ -1169,8 +1243,10 @@ export default function ETFSimulationHistoryView({ etfWeights, setEtfWeights }: 
                       </span>
                     </div>
                     <div className="flex justify-between">
-                      <span className="text-gray-400">일관성 판정:</span>
-                      <span className="text-sky-300 font-bold">{m.wf?.consistencyScore ?? '-'}점</span>
+                      <span className="text-gray-400">샤프 / MDD:</span>
+                      <span className="text-purple-300 font-bold">
+                        {m.sharpe?.toFixed(2)} / {m.mdd?.toFixed(1)}%
+                      </span>
                     </div>
                   </div>
                 </div>
@@ -1198,10 +1274,18 @@ export default function ETFSimulationHistoryView({ etfWeights, setEtfWeights }: 
 
       {/* 1. 메인 시뮬레이션 히스토리 그래프 (항상 렌더링) */}
       <div className="bg-gray-800 p-4 rounded-lg shadow-lg border border-yellow-500/40 space-y-3">
-        <div className="flex justify-between items-center">
+        <div className="flex flex-wrap justify-between items-center gap-2">
           <h3 className="text-xl font-bold text-yellow-400">
             📊 현재 설정 메인 전략 누적 수익률 추이 ({period} · 최상위 1종목 100% 집중)
           </h3>
+          <div className="flex items-center gap-2 text-xs font-mono">
+            <span className="px-2.5 py-1 rounded bg-gray-900 border border-emerald-500/50 text-emerald-300 font-bold">
+              조건: {holdModeLabel}
+            </span>
+            <span className="px-2.5 py-1 rounded bg-gray-900 border border-gray-700 text-gray-200 font-bold">
+              비중(1/5/20일): {Math.round((etfWeights?.w1 ?? 0.2) * (Math.abs(etfWeights?.w1 ?? 0.2) <= 1 ? 100 : 1))}% / {Math.round((etfWeights?.w5 ?? 0.3) * (Math.abs(etfWeights?.w5 ?? 0.3) <= 1 ? 100 : 1))}% / {Math.round((etfWeights?.w20 ?? 0.5) * (Math.abs(etfWeights?.w20 ?? 0.5) <= 1 ? 100 : 1))}%
+            </span>
+          </div>
         </div>
         <div className="h-[380px] w-full min-w-0 bg-gray-900/60 rounded-lg p-2 min-h-[350px]">
           {mainChartData.length > 0 ? (
@@ -1235,11 +1319,11 @@ export default function ETFSimulationHistoryView({ etfWeights, setEtfWeights }: 
         </div>
       </div>
 
-      {/* 26개 모델 다중 차트 & 과최적화 일관성 통합 비교 표 */}
+      {/* 20개 모델 다중 차트 & 과최적화 일관성 통합 비교 표 */}
       <div className="bg-gray-800 p-4 rounded-lg shadow-lg border border-teal-500/50 space-y-4">
         <div className="flex flex-col xl:flex-row justify-between items-start xl:items-center gap-3">
           <h3 className="text-xl font-bold text-teal-300">
-            📈 26개 모델 (추세 21 + 역추세·횡보 5) {period} 누적 수익률 & 전·후반기 일관성 비교
+            📈 20개 모델 (순수 5 · 5MA&gt;20MA 5 · 5MA&gt;20MA+기울기 5 · 최적역추세방어 5) {period} 성과 비교
           </h3>
           
           {!runningSimulator && filteredModels.length > 0 && (
@@ -1320,8 +1404,8 @@ export default function ETFSimulationHistoryView({ etfWeights, setEtfWeights }: 
                     dataKey={`model_${idx}`}
                     name={m.model}
                     stroke={getLineColor(idx)}
-                    strokeWidth={selectedModelIdx === idx ? 5 : (m.strategy_type && m.strategy_type !== 'TREND' ? 2.5 : 1.4)}
-                    strokeDasharray={m.strategy_type && m.strategy_type !== 'TREND' && selectedModelIdx !== idx ? '5 3' : undefined}
+                    strokeWidth={selectedModelIdx === idx ? 5 : (m.is_base_weight ? 2.6 : (m.strategy_type === 'DEFENSIVE_OPT' ? 2.2 : 1.5))}
+                    strokeDasharray={m.strategy_type === 'DEFENSIVE_OPT' && selectedModelIdx !== idx ? '5 3' : undefined}
                     dot={false}
                     opacity={selectedModelIdx === -1 || selectedModelIdx === idx ? 1 : 0.2}
                     isAnimationActive={false}
@@ -1332,7 +1416,7 @@ export default function ETFSimulationHistoryView({ etfWeights, setEtfWeights }: 
           ) : (
             <div className="h-full w-full flex flex-col items-center justify-center text-gray-500">
               <span className="text-3xl mb-3">🧪</span>
-              <p className="mb-2">우측 상단의 '26개 전체 모델 비교 실행' 버튼을 클릭하여 시뮬레이션을 실행하세요.</p>
+              <p className="mb-2">우측 상단의 '20개 전체 모델 비교 실행' 버튼을 클릭하여 시뮬레이션을 실행하세요.</p>
               <button onClick={() => handleRunSimulator()} className="mt-2 bg-teal-600 hover:bg-teal-500 text-white px-4 py-2 rounded shadow font-bold">
                 시뮬레이션 시작하기
               </button>
@@ -1340,7 +1424,7 @@ export default function ETFSimulationHistoryView({ etfWeights, setEtfWeights }: 
           )}
         </div>
         
-        {/* 모델 카테고리 필터 탭 */}
+        {/* 모델 카테고리 필터 탭 (4그룹 + 일관성 우수) */}
         <div className="flex flex-wrap justify-between items-center gap-2 pt-2">
           <div className="flex flex-wrap gap-1.5">
             <button
@@ -1349,35 +1433,51 @@ export default function ETFSimulationHistoryView({ etfWeights, setEtfWeights }: 
                 modelCategoryFilter === 'ALL' ? 'bg-teal-600 text-white' : 'bg-gray-900 text-gray-400 hover:text-white border border-gray-700'
               }`}
             >
-              전체 모델 ({filteredModels.length}개)
+              전체 ({filteredModels.length}개)
             </button>
             <button
-              onClick={() => setModelCategoryFilter('TREND')}
+              onClick={() => setModelCategoryFilter('PURE')}
               className={`px-3 py-1.5 rounded text-xs font-bold cursor-pointer ${
-                modelCategoryFilter === 'TREND' ? 'bg-blue-600 text-white' : 'bg-gray-900 text-gray-400 hover:text-white border border-gray-700'
+                modelCategoryFilter === 'PURE' ? 'bg-blue-600 text-white' : 'bg-gray-900 text-gray-400 hover:text-white border border-gray-700'
               }`}
             >
-              🔥 추세추종형 (Model 1~21)
+              📊 ① 순수 비중 그대로 (M1~5)
             </button>
             <button
-              onClick={() => setModelCategoryFilter('NON_TREND')}
+              onClick={() => setModelCategoryFilter('MA5_GT_MA20')}
               className={`px-3 py-1.5 rounded text-xs font-bold cursor-pointer ${
-                modelCategoryFilter === 'NON_TREND' ? 'bg-sky-600 text-white' : 'bg-gray-900 text-gray-400 hover:text-white border border-gray-700'
+                modelCategoryFilter === 'MA5_GT_MA20' ? 'bg-cyan-600 text-white' : 'bg-gray-900 text-gray-400 hover:text-white border border-gray-700'
               }`}
             >
-              🔄 역추세·횡보·방어형 (Model 22~26)
+              📈 ② 5일MA &gt; 20일MA (M6~10)
+            </button>
+            <button
+              onClick={() => setModelCategoryFilter('MA5_GT_MA20_SLOPE_POS')}
+              className={`px-3 py-1.5 rounded text-xs font-bold cursor-pointer ${
+                modelCategoryFilter === 'MA5_GT_MA20_SLOPE_POS' ? 'bg-emerald-600 text-white' : 'bg-gray-900 text-gray-400 hover:text-white border border-gray-700'
+              }`}
+            >
+              🛡️ ③ 5MA&gt;20MA &amp; 기울기+ (M11~15)
+            </button>
+            <button
+              onClick={() => setModelCategoryFilter('DEFENSIVE_OPT')}
+              className={`px-3 py-1.5 rounded text-xs font-bold cursor-pointer ${
+                modelCategoryFilter === 'DEFENSIVE_OPT' ? 'bg-purple-600 text-white' : 'bg-gray-900 text-gray-400 hover:text-white border border-gray-700'
+              }`}
+            >
+              🔄 ④ 최적화 역추세·방어 (M16~20)
             </button>
             <button
               onClick={() => setModelCategoryFilter('ROBUST_ONLY')}
               className={`px-3 py-1.5 rounded text-xs font-bold cursor-pointer ${
-                modelCategoryFilter === 'ROBUST_ONLY' ? 'bg-emerald-600 text-white' : 'bg-gray-900 text-gray-400 hover:text-white border border-gray-700'
+                modelCategoryFilter === 'ROBUST_ONLY' ? 'bg-amber-600 text-white' : 'bg-gray-900 text-gray-400 hover:text-white border border-gray-700'
               }`}
             >
-              ✅ 과최적화 없는 일관성 우수 모델만 ({wfSummaryStats?.robustCount || 0}개)
+              ✅ 일관성 우수만 ({wfSummaryStats?.robustCount || 0}개)
             </button>
           </div>
           <p className="text-xs text-gray-400">
-            행(Row)을 클릭하면 해당 모델의 가중치가 메인 전략에 즉시 적용됩니다.
+            행(Row)을 클릭하면 해당 모델의 <strong>비중과 홀딩 조건</strong>이 메인 차트·히스토리에 즉시 반영됩니다.
           </p>
         </div>
         
@@ -1385,7 +1485,7 @@ export default function ETFSimulationHistoryView({ etfWeights, setEtfWeights }: 
           <table className="w-full text-left border-collapse whitespace-nowrap text-xs sm:text-sm">
             <thead>
               <tr className="bg-gray-900 text-gray-300 border-b border-gray-700">
-                <th className="p-2.5">모델명 / 유형</th>
+                <th className="p-2.5">모델명 / 홀딩 조건</th>
                 <th className="p-2.5">가중치 (1/5/20일)</th>
                 <th className="p-2.5 text-right bg-indigo-950/50 text-indigo-300 font-bold">
                   전반기 (6M~3M전)
@@ -1406,27 +1506,41 @@ export default function ETFSimulationHistoryView({ etfWeights, setEtfWeights }: 
               {displayedModels.map((m) => {
                 const idx = m.modelIdx;
                 const isSelected = selectedModelIdx === idx;
-                const isNonTrend = m.strategy_type && m.strategy_type !== 'TREND';
+                const st = m.strategy_type || 'PURE';
                 const wf = m.wf;
+                const groupBadgeStyle =
+                  st === 'PURE'
+                    ? 'bg-blue-950/90 border-blue-500/60 text-blue-300'
+                    : st === 'MA5_GT_MA20'
+                    ? 'bg-cyan-950/90 border-cyan-500/60 text-cyan-300'
+                    : st === 'MA5_GT_MA20_SLOPE_POS'
+                    ? 'bg-emerald-950/90 border-emerald-500/60 text-emerald-300'
+                    : 'bg-purple-950/90 border-purple-500/60 text-purple-300';
+                const rowBg = isSelected
+                  ? 'bg-teal-900/40 border-l-4 border-l-teal-400'
+                  : st === 'MA5_GT_MA20_SLOPE_POS'
+                  ? 'bg-emerald-950/15 hover:bg-emerald-900/25'
+                  : st === 'DEFENSIVE_OPT'
+                  ? 'bg-purple-950/15 hover:bg-purple-900/25'
+                  : st === 'MA5_GT_MA20'
+                  ? 'bg-cyan-950/10 hover:bg-cyan-900/25'
+                  : 'hover:bg-gray-700/60';
                 return (
                   <tr 
                     key={idx} 
                     onClick={() => setSelectedModelIdx(isSelected ? -1 : idx)}
-                    className={`cursor-pointer transition-colors border-b border-gray-800 ${
-                      isSelected
-                        ? 'bg-teal-900/40 border-l-4 border-l-teal-400'
-                        : isNonTrend
-                        ? 'bg-sky-950/15 hover:bg-sky-900/30'
-                        : 'hover:bg-gray-700/60'
-                    }`}
+                    className={`cursor-pointer transition-colors border-b border-gray-800 ${rowBg}`}
                   >
                     <td className="p-2.5 font-bold text-gray-200">
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-1.5 flex-wrap">
                         <span className="inline-block w-3 h-3 rounded-full shrink-0" style={{backgroundColor: getLineColor(idx)}}></span>
                         <span>{m.model}</span>
-                        {isNonTrend && (
-                          <span className="px-1.5 py-0.5 rounded bg-sky-900/80 border border-sky-500/50 text-[10px] text-sky-200 font-extrabold">
-                            {m.strategy_label}
+                        <span className={`px-1.5 py-0.5 rounded border text-[10px] font-extrabold ${groupBadgeStyle}`}>
+                          {m.strategy_label}
+                        </span>
+                        {m.is_base_weight && (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-900/80 border border-amber-400/70 text-[10px] text-amber-200 font-extrabold">
+                            ★ 2:3:5 기본
                           </span>
                         )}
                       </div>

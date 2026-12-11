@@ -497,6 +497,24 @@ def _calc_ma_1d_slope_pct_matrix(ma_df: pd.DataFrame) -> np.ndarray:
     return pct.to_numpy(dtype=float)
 
 
+def _normalize_hold_mode(hold_mode=None, trend_hold_enabled: bool = True) -> str:
+    """
+    홀딩 조건 모드를 표준 문자열로 정규화합니다.
+    - 'NONE': 순수 비중 그대로 (이평선 강제 홀딩 없음)
+    - 'MA5_GT_MA20': 5일MA > 20일MA 정배열 유지 시 강제 홀딩
+    - 'MA5_GT_MA20_SLOPE_POS': 5일MA > 20일MA 이고 5일MA 당일 기울기 >= 0 유지 시 강제 홀딩
+    """
+    if hold_mode is not None and str(hold_mode).strip():
+        m = str(hold_mode).strip().upper()
+        if m in ("NONE", "PURE", "OFF", "RAW"):
+            return "NONE"
+        if m in ("MA5_GT_MA20", "MA_ONLY", "GOLDEN"):
+            return "MA5_GT_MA20"
+        if m in ("MA5_GT_MA20_SLOPE_POS", "MA_SLOPE", "STRICT", "ON"):
+            return "MA5_GT_MA20_SLOPE_POS"
+    return "MA5_GT_MA20_SLOPE_POS" if bool(trend_hold_enabled) else "NONE"
+
+
 def _compute_trend_hold_adjustment(
     criteria: str,
     close_val: float,
@@ -509,13 +527,16 @@ def _compute_trend_hold_adjustment(
     std_21d: float,
     is_held: bool,
     trend_hold_enabled: bool = True,
+    hold_mode: str = None,
 ):
     """
-    핵심 홀딩 원칙 (Hard Trend-Hold):
-    - 현재 보유 중인 ETF가 [5일MA > 20일MA] 이고 [5일MA 기울기 >= 0 (마이너스가 되지 않음)]이면
-      다른 ETF의 단기 점수와 무관하게 무조건 현재 보유 ETF를 계속 홀딩(keep_trend=True)합니다.
-    - 반대로 [5일MA <= 20일MA] 또는 [5일MA 기울기 < 0]이 발생한 경우에만 스위칭을 허용합니다.
+    3단계 홀딩 원칙 지원:
+    1) NONE: 순수 가중치 점수만 사용 (보정 없음, 강제 홀딩 없음)
+    2) MA5_GT_MA20: 현재 보유 ETF가 [5일MA > 20일MA]이면 강제 홀딩(keep_trend=True)
+    3) MA5_GT_MA20_SLOPE_POS: 현재 보유 ETF가 [5일MA > 20일MA] 이고 [5일MA 당일 기울기 >= 0]이면 강제 홀딩
     """
+    mode = _normalize_hold_mode(hold_mode, trend_hold_enabled)
+
     is_ma5_above_ma20 = bool(
         not math.isnan(ma5_val)
         and not math.isnan(ma20_val)
@@ -525,26 +546,33 @@ def _compute_trend_hold_adjustment(
         not math.isnan(slope_ma5_pct)
         and (slope_ma5_pct >= 0.0)
     )
-    trend_aligned = bool(is_ma5_above_ma20 and is_ma5_non_negative)
 
-    if not trend_hold_enabled:
+    if mode == "NONE":
+        trend_aligned_info = bool(is_ma5_above_ma20 and is_ma5_non_negative)
         return {
-            "trend_aligned": trend_aligned,
+            "trend_aligned": trend_aligned_info,
             "trend_hold_bonus": 0.0,
             "surge_switch_penalty": 0.0,
             "net_adjustment": 0.0,
             "keep_trend": False,
-            "trend_status_label": "📈 정배열·5MA 상승" if trend_aligned else "⏸️ 추세 혼조/약화",
+            "hold_mode": mode,
+            "trend_status_label": "📊 순수 비중 (홀딩 조건 미적용)",
         }
+
+    # 모드별 추세 정배열 및 강제 홀딩(Hard Hold) 판정
+    if mode == "MA5_GT_MA20":
+        trend_aligned = is_ma5_above_ma20
+        keep_trend = bool(is_held and is_ma5_above_ma20)
+    else:  # MA5_GT_MA20_SLOPE_POS
+        trend_aligned = bool(is_ma5_above_ma20 and is_ma5_non_negative)
+        keep_trend = bool(is_held and is_ma5_above_ma20 and is_ma5_non_negative)
 
     # 샤프지수(보통 -3~+4)와 모멘텀(보통 -10~+15) 스케일 정합성 보정
     scale = 1.0 if criteria == "sharpe" else 2.2
     trend_hold_bonus = 0.0
     surge_switch_penalty = 0.0
-    # ★ 강제 홀딩(Hard Hold) 판정: 보유 중 + 5일MA > 20일MA + 5일MA 기울기 >= 0 (마이너스 아님)
-    keep_trend = bool(is_held and is_ma5_above_ma20 and is_ma5_non_negative)
 
-    # 1) 5MA > 20MA & 5MA 기울기 >= 0 정배열 상승추세 가점
+    # 1) 정배열 추세 가점 및 보유 유지 가점
     if trend_aligned:
         trend_hold_bonus += 0.35 * scale
         if keep_trend:
@@ -562,20 +590,32 @@ def _compute_trend_hold_adjustment(
 
     net_adj = round(trend_hold_bonus - surge_switch_penalty, 4)
 
-    if is_held and keep_trend:
-        status_label = "🛡️ 강제 홀딩 유지 (5MA>20MA · 5MA기울기 ≥ 0)"
-    elif is_held and is_ma5_above_ma20 and not is_ma5_non_negative:
-        status_label = "🔄 스위치 허용 (5MA기울기 음전환)"
-    elif is_held and not is_ma5_above_ma20:
-        status_label = "🔄 스위치 허용 (5MA≤20MA 역배열)"
-    elif is_surge_penalized:
-        status_label = "⚠️ 단기급등 스위칭 억제"
-    elif trend_aligned:
-        status_label = "📈 정배열 상승추세 (5MA>20MA · 5MA기울기 ≥ 0)"
-    elif is_ma5_above_ma20:
-        status_label = "↗️ 정배열 숨고르기 (5MA기울기 음수)"
+    if mode == "MA5_GT_MA20":
+        if is_held and keep_trend:
+            status_label = "🛡️ 정배열 강제 홀딩 (5MA>20MA)"
+        elif is_held and not is_ma5_above_ma20:
+            status_label = "🔄 스위치 허용 (5MA≤20MA 역배열)"
+        elif is_surge_penalized:
+            status_label = "⚠️ 단기급등 스위칭 억제"
+        elif trend_aligned:
+            status_label = "📈 정배열 추세 (5MA>20MA)"
+        else:
+            status_label = "⏸️ 역배열/추세 약화"
     else:
-        status_label = "⏸️ 역배열/추세 약화"
+        if is_held and keep_trend:
+            status_label = "🛡️ 강제 홀딩 유지 (5MA>20MA · 5MA기울기 ≥ 0)"
+        elif is_held and is_ma5_above_ma20 and not is_ma5_non_negative:
+            status_label = "🔄 스위치 허용 (5MA기울기 음전환)"
+        elif is_held and not is_ma5_above_ma20:
+            status_label = "🔄 스위치 허용 (5MA≤20MA 역배열)"
+        elif is_surge_penalized:
+            status_label = "⚠️ 단기급등 스위칭 억제"
+        elif trend_aligned:
+            status_label = "📈 정배열 상승추세 (5MA>20MA · 5MA기울기 ≥ 0)"
+        elif is_ma5_above_ma20:
+            status_label = "↗️ 정배열 숨고르기 (5MA기울기 음수)"
+        else:
+            status_label = "⏸️ 역배열/추세 약화"
 
     return {
         "trend_aligned": trend_aligned,
@@ -583,6 +623,7 @@ def _compute_trend_hold_adjustment(
         "surge_switch_penalty": round(surge_switch_penalty, 4),
         "net_adjustment": net_adj,
         "keep_trend": keep_trend,
+        "hold_mode": mode,
         "trend_status_label": status_label,
     }
 
@@ -597,6 +638,7 @@ def get_etf_strategy_results(
     cash_threshold=10.0,
     trend_hold_enabled=True,
     held_tickers=None,
+    hold_mode=None,
 ):
     try:
         top_n = max(1, min(3, int(top_n)))
@@ -608,7 +650,8 @@ def get_etf_strategy_results(
     except (ValueError, TypeError):
         cash_threshold = 10.0
 
-    trend_hold_enabled = bool(trend_hold_enabled)
+    resolved_hold_mode = _normalize_hold_mode(hold_mode, trend_hold_enabled)
+    trend_hold_enabled = (resolved_hold_mode != "NONE")
 
     if abs(w1) > 1.0 or abs(w5) > 1.0 or abs(w20) > 1.0:
         w1 = w1 / 100.0
@@ -642,6 +685,7 @@ def get_etf_strategy_results(
                 w20=w20,
                 cash_threshold=cash_threshold,
                 trend_hold_enabled=True,
+                hold_mode=resolved_hold_mode,
             )
             sel_lists = sim_ref.get("selected_etf_list") if isinstance(sim_ref, dict) else None
             if sel_lists and len(sel_lists) >= 2:
@@ -723,6 +767,7 @@ def get_etf_strategy_results(
             std_21d=std_use,
             is_held=is_held_prev,
             trend_hold_enabled=trend_hold_enabled,
+            hold_mode=resolved_hold_mode,
         )
 
         final_score = sanitize_val(base_score + trend_adj["net_adjustment"])
@@ -753,6 +798,7 @@ def get_etf_strategy_results(
             "trend_net_adjustment": trend_adj["net_adjustment"],
             "trend_status_label": trend_adj["trend_status_label"],
             "trend_hold_enabled": trend_hold_enabled,
+            "hold_mode": resolved_hold_mode,
             "last_updated": dates[-1] if dates else "",
             "quote_updated_at": _LAST_LIVE_SYNC_KST or cache_key
         })
@@ -871,6 +917,7 @@ def get_etf_simulation(
     precalc=None,
     cash_threshold=10.0,
     trend_hold_enabled=True,
+    hold_mode=None,
 ):
     try:
         top_n = max(1, min(3, int(top_n)))
@@ -882,7 +929,8 @@ def get_etf_simulation(
     except (ValueError, TypeError):
         cash_threshold = 10.0
 
-    trend_hold_enabled = bool(trend_hold_enabled)
+    resolved_hold_mode = _normalize_hold_mode(hold_mode, trend_hold_enabled)
+    trend_hold_enabled = (resolved_hold_mode != "NONE")
 
     if abs(w1) > 1.0 or abs(w5) > 1.0 or abs(w20) > 1.0:
         w1 = w1 / 100.0
@@ -901,7 +949,7 @@ def get_etf_simulation(
         round(float(w5), 4),
         round(float(w20), 4),
         round(float(cash_threshold), 2),
-        bool(trend_hold_enabled),
+        str(resolved_hold_mode),
     )
     if pivot is None and precalc is None and sim_cache_sig in _SIM_RESULT_CACHE:
         return _SIM_RESULT_CACHE[sim_cache_sig]
@@ -962,7 +1010,8 @@ def get_etf_simulation(
     trend_hold_flags = [False] * n_dates
     current_targets = []
     use_sharpe = (criteria == "sharpe" and rstd_arr is not None)
-    warmup_idx = 24 if trend_hold_enabled else 21
+    # 3가지 홀딩 모드(NONE / MA5_GT_MA20 / MA5_GT_MA20_SLOPE_POS)가 완전히 동일한 시작일에서 공정 비교되도록 통일
+    warmup_idx = 24
 
     for i in range(n_dates):
         if i < warmup_idx:
@@ -998,7 +1047,7 @@ def get_etf_simulation(
             is_held = tkr in current_targets
             keep_trend = False
             final_score = base_score
-            if trend_hold_enabled and ma5_row is not None and ma20_row is not None and s5_row is not None and s20_row is not None:
+            if resolved_hold_mode != "NONE" and ma5_row is not None and ma20_row is not None and s5_row is not None and s20_row is not None:
                 adj = _compute_trend_hold_adjustment(
                     criteria=criteria,
                     close_val=float(close_row[c_idx]),
@@ -1011,6 +1060,7 @@ def get_etf_simulation(
                     std_21d=float(std_dev),
                     is_held=is_held,
                     trend_hold_enabled=True,
+                    hold_mode=resolved_hold_mode,
                 )
                 final_score = base_score + adj["net_adjustment"]
                 keep_trend = bool(adj["keep_trend"])
@@ -1078,6 +1128,7 @@ def get_etf_simulation(
         "selected_etf_list": selected_etf_lists,
         "trend_hold_flags": trend_hold_flags,
         "trend_hold_enabled": trend_hold_enabled,
+        "hold_mode": resolved_hold_mode,
         "etfs": etf_normalized,
         "etf_prices": etf_raw_prices,
     }
@@ -1098,11 +1149,9 @@ def run_bulk_simulation(criteria="momentum", top_n=1, cash_threshold=10.0, trend
     except (ValueError, TypeError):
         cash_threshold = 10.0
 
-    trend_hold_enabled = bool(trend_hold_enabled)
-
     check_and_update_etf_data(force_live=False)
     cache_key = _get_cache_key()
-    bulk_cache_sig = (cache_key, str(criteria), int(top_n), round(float(cash_threshold), 2), bool(trend_hold_enabled))
+    bulk_cache_sig = ("v20_4groups", cache_key, str(criteria), int(top_n), round(float(cash_threshold), 2))
     if bulk_cache_sig in _BULK_MODELS_CACHE:
         return _BULK_MODELS_CACHE[bulk_cache_sig]
 
@@ -1123,7 +1172,7 @@ def run_bulk_simulation(criteria="momentum", top_n=1, cash_threshold=10.0, trend
         else:
             etf_norm[ticker] = [100.0] * len(dates)
 
-    # Pre-calculate NumPy arrays once for all 26 models (including 5MA/20MA & 5d linear slopes)
+    # Pre-calculate NumPy arrays once for all 20 models (including 5MA/20MA & 1d MA slopes)
     ma5_df = pivot.rolling(5).mean()
     ma20_df = pivot.rolling(20).mean()
     precalc = {
@@ -1141,77 +1190,141 @@ def run_bulk_simulation(criteria="momentum", top_n=1, cash_threshold=10.0, trend
     }
 
     models = []
-    # 1~21번: 추세추종(Momentum / Trend-Following) 모델군 + 22~26번: 역추세(Mean-Reversion)·횡보장(Range-Bound)·저변동 방어 모델군
-    model_specs = []
-    for i in range(21):
-        w1_pct = 50 - i
-        w5_pct = 40 - i
-        w20_pct = 100 - w1_pct - w5_pct
-        model_specs.append({
-            "model_id": i + 1,
-            "model": f"Model {i+1}",
-            "strategy_type": "TREND",
-            "strategy_label": "추세추종",
-            "strategy_desc": f"단기({w1_pct}%)·중기({w5_pct}%)·장기({w20_pct}%) 정배열 추세추종",
-            "w1_pct": w1_pct,
-            "w5_pct": w5_pct,
-            "w20_pct": w20_pct,
-        })
+    # ★ 총 20개 모델 구조:
+    # - 핵심 5개 비중 = 기본 2:3:5(20/30/50%) + 기존 21개 모델 중 위험조정수익률(샤프지수) 최우수 상위 4개 비중
+    # - 그룹 1 (Model 1~5): 순수 비중 그대로 (hold_mode='NONE')
+    # - 그룹 2 (Model 6~10): 5일MA > 20일MA 정배열 유지 (hold_mode='MA5_GT_MA20')
+    # - 그룹 3 (Model 11~15): 5일MA > 20일MA & 5일MA 기울기(+) 유지 (hold_mode='MA5_GT_MA20_SLOPE_POS')
+    # - 그룹 4 (Model 16~20): 비중 최적화 역추세·횡보·방어형 5개 (hold_mode='MA5_GT_MA20_SLOPE_POS')
+    core_weight_sets = [
+        {"w1_pct": 20, "w5_pct": 30, "w20_pct": 50, "tag": "기본 2:3:5", "desc": "기준 기본 비중(당일 20% · 5일 30% · 20일 50%)", "is_base": True},
+        {"w1_pct": 44, "w5_pct": 34, "w20_pct": 22, "tag": "샤프1위(M7)", "desc": "기존 21개 모델 중 위험조정수익률(샤프) 최상위 비중(44/34/22%)", "is_base": False},
+        {"w1_pct": 45, "w5_pct": 35, "w20_pct": 20, "tag": "평균샤프1위(M6)", "desc": "기존 21개 모델 중 3조건 통합 평균샤프 1위 비중(45/35/20%)", "is_base": False},
+        {"w1_pct": 43, "w5_pct": 33, "w20_pct": 24, "tag": "단기우수(M8)", "desc": "기존 21개 모델 중 순수·추세 양쪽 최상위 비중(43/33/24%)", "is_base": False},
+        {"w1_pct": 38, "w5_pct": 28, "w20_pct": 34, "tag": "중기균형(M13)", "desc": "기존 21개 모델 중 중장기 균형 샤프 최우수 비중(38/28/34%)", "is_base": False},
+    ]
 
-    # 역추세(Mean-Reversion) 및 횡보장(Range-Bound / Low-Vol) 특화 5대 모델 추가
-    non_trend_specs = [
+    rule_groups = [
         {
-            "model_id": 22,
-            "model": "Model 22 [역추세: 눌림목반등]",
-            "strategy_type": "MEAN_REV",
-            "strategy_label": "역추세(눌림목)",
-            "strategy_desc": "20일 상승추세(+60%) 내 1일(-40%)·5일(-20%) 단기 과매도 눌림목 저점매수",
-            "w1_pct": -40,
-            "w5_pct": -20,
+            "group_order": 1,
+            "strategy_type": "PURE",
+            "hold_mode": "NONE",
+            "short_prefix": "순수비중",
+            "strategy_label": "순수 비중 그대로",
+            "rule_desc": "이평선 홀딩 조건 없이 1·5·20일 비중 점수만으로 매일 최상위 교체",
+        },
+        {
+            "group_order": 2,
+            "strategy_type": "MA5_GT_MA20",
+            "hold_mode": "MA5_GT_MA20",
+            "short_prefix": "5MA>20MA",
+            "strategy_label": "5일MA > 20일MA",
+            "rule_desc": "보유 ETF가 5일MA > 20일MA 정배열 유지 시 강제 홀딩 (이탈 시 교체)",
+        },
+        {
+            "group_order": 3,
+            "strategy_type": "MA5_GT_MA20_SLOPE_POS",
+            "hold_mode": "MA5_GT_MA20_SLOPE_POS",
+            "short_prefix": "5MA>20MA·기울기+",
+            "strategy_label": "5MA>20MA & 기울기+",
+            "rule_desc": "보유 ETF가 5일MA > 20일MA 이고 5일MA 당일 기울기(+) 유지 시 강제 홀딩",
+        },
+    ]
+
+    model_specs = []
+    next_id = 1
+    for grp in rule_groups:
+        for wset in core_weight_sets:
+            model_specs.append({
+                "model_id": next_id,
+                "model": f"Model {next_id} [{grp['short_prefix']} · {wset['tag']}]",
+                "group_order": grp["group_order"],
+                "strategy_type": grp["strategy_type"],
+                "hold_mode": grp["hold_mode"],
+                "strategy_label": grp["strategy_label"],
+                "strategy_desc": f"{grp['rule_desc']} · {wset['desc']}",
+                "weight_tag": wset["tag"],
+                "is_base_weight": wset["is_base"],
+                "w1_pct": wset["w1_pct"],
+                "w5_pct": wset["w5_pct"],
+                "w20_pct": wset["w20_pct"],
+            })
+            next_id += 1
+
+    # 그룹 4 (Model 16~20): 기존 역추세·횡보·방어 5대 모델을 실데이터 샤프 최적화 비중으로 정예화
+    defensive_opt_specs = [
+        {
+            "model_id": 16,
+            "model": "Model 16 [최적역추세: 눌림목반등]",
+            "group_order": 4,
+            "strategy_type": "DEFENSIVE_OPT",
+            "hold_mode": "MA5_GT_MA20_SLOPE_POS",
+            "strategy_label": "역추세·최적(눌림목)",
+            "strategy_desc": "20일 추세(+50%) 속 1일(-35%)·5일(-10%) 눌림목 저점매수 + 정배열·기울기(+) 홀딩 (저MDD 최적화)",
+            "weight_tag": "눌림목최적",
+            "is_base_weight": False,
+            "w1_pct": -35,
+            "w5_pct": -10,
+            "w20_pct": 50,
+        },
+        {
+            "model_id": 17,
+            "model": "Model 17 [최적역추세: 과매도반전]",
+            "group_order": 4,
+            "strategy_type": "DEFENSIVE_OPT",
+            "hold_mode": "MA5_GT_MA20_SLOPE_POS",
+            "strategy_label": "역추세·최적(과매도)",
+            "strategy_desc": "20일 추세(+40%) 기반 1일(-30%)·5일(-10%) 단기 과매도 되돌림 포착 + 정배열·기울기(+) 홀딩",
+            "weight_tag": "과매도최적",
+            "is_base_weight": False,
+            "w1_pct": -30,
+            "w5_pct": -10,
+            "w20_pct": 40,
+        },
+        {
+            "model_id": 18,
+            "model": "Model 18 [최적횡보장: 박스권회귀]",
+            "group_order": 4,
+            "strategy_type": "DEFENSIVE_OPT",
+            "hold_mode": "MA5_GT_MA20_SLOPE_POS",
+            "strategy_label": "횡보·최적(박스권)",
+            "strategy_desc": "20일 중립(0%) 박스권에서 5일 반등(+30%) 후 1일 조정(-50%) 진입 (순수·홀딩 모두 고샤프·초저MDD)",
+            "weight_tag": "박스권최적",
+            "is_base_weight": False,
+            "w1_pct": -50,
+            "w5_pct": 30,
+            "w20_pct": 0,
+        },
+        {
+            "model_id": 19,
+            "model": "Model 19 [최적방어: 저변동성]",
+            "group_order": 4,
+            "strategy_type": "DEFENSIVE_OPT",
+            "hold_mode": "MA5_GT_MA20_SLOPE_POS",
+            "strategy_label": "방어·최적(저변동)",
+            "strategy_desc": "1일 단기급등 배제(-20%) 및 5일(+15%)·20일(+60%) 안정적 우상향 자산 집중 + 정배열·기울기(+) 홀딩",
+            "weight_tag": "저변동최적",
+            "is_base_weight": False,
+            "w1_pct": -20,
+            "w5_pct": 15,
             "w20_pct": 60,
         },
         {
-            "model_id": 23,
-            "model": "Model 23 [역추세: 과매도반전]",
-            "strategy_type": "MEAN_REV",
-            "strategy_label": "역추세(과매도)",
-            "strategy_desc": "단기 1일(-60%)·5일(-40%) 급락 과매도 발생 시 기술적 되돌림(Z-Score 역추세) 포착",
-            "w1_pct": -60,
-            "w5_pct": -40,
-            "w20_pct": 0,
-        },
-        {
-            "model_id": 24,
-            "model": "Model 24 [횡보장: 박스권회귀]",
-            "strategy_type": "RANGE",
-            "strategy_label": "횡보(박스권)",
-            "strategy_desc": "20일 추세 중립(0%) 박스권 장세에서 5일 바닥확인(+50%) 후 1일 조정(-50%) 매수",
-            "w1_pct": -50,
-            "w5_pct": 50,
-            "w20_pct": 0,
-        },
-        {
-            "model_id": 25,
-            "model": "Model 25 [횡보·방어: 저변동성]",
-            "strategy_type": "LOW_VOL",
-            "strategy_label": "횡보(저변동방어)",
-            "strategy_desc": "1일 단기급등 배제(-20%) 및 5일(+40%)·20일(+80%) 완만한 저변동 우상향 자산 선호",
-            "w1_pct": -20,
-            "w5_pct": 40,
-            "w20_pct": 80,
-        },
-        {
-            "model_id": 26,
-            "model": "Model 26 [하이브리드: 추세+역추세]",
-            "strategy_type": "HYBRID",
-            "strategy_label": "바벨(추세+역추세)",
-            "strategy_desc": "20일 핵심 주도주(+85%)를 유지하되 당일 단기조정(-35%) 시점에 진입해 고점 추격 방지",
+            "model_id": 20,
+            "model": "Model 20 [최적하이브리드: 추세+역추세]",
+            "group_order": 4,
+            "strategy_type": "DEFENSIVE_OPT",
+            "hold_mode": "MA5_GT_MA20_SLOPE_POS",
+            "strategy_label": "하이브리드·최적",
+            "strategy_desc": "20일 주도주(+60%)·5일(+30%) 상승추세를 추종하되 당일 조정(-35%)에 진입해 고점 추격 방지 (샤프 최상위)",
+            "weight_tag": "하이브리드최적",
+            "is_base_weight": False,
             "w1_pct": -35,
-            "w5_pct": 50,
-            "w20_pct": 85,
+            "w5_pct": 30,
+            "w20_pct": 60,
         },
     ]
-    model_specs.extend(non_trend_specs)
+    model_specs.extend(defensive_opt_specs)
 
     for spec in model_specs:
         w1_pct = spec["w1_pct"]
@@ -1231,7 +1344,8 @@ def run_bulk_simulation(criteria="momentum", top_n=1, cash_threshold=10.0, trend
             pivot=pivot,
             precalc=precalc,
             cash_threshold=cash_threshold,
-            trend_hold_enabled=trend_hold_enabled,
+            trend_hold_enabled=(spec["hold_mode"] != "NONE"),
+            hold_mode=spec["hold_mode"],
         )
         
         if not sim_data or not sim_data.get('dates'):
@@ -1341,9 +1455,13 @@ def run_bulk_simulation(criteria="momentum", top_n=1, cash_threshold=10.0, trend
         models.append({
             "model_id": spec["model_id"],
             "model": spec["model"],
+            "group_order": spec.get("group_order", 1),
             "strategy_type": spec["strategy_type"],
+            "hold_mode": spec["hold_mode"],
             "strategy_label": spec["strategy_label"],
             "strategy_desc": spec["strategy_desc"],
+            "weight_tag": spec.get("weight_tag", ""),
+            "is_base_weight": bool(spec.get("is_base_weight", False)),
             "weights": {"w1": w1_pct, "w5": w5_pct, "w20": w20_pct},
             "ret_6m_to_3m": sanitize_float(p1_metrics["ret"]),
             "sharpe_6m_to_3m": sanitize_float(p1_metrics["sharpe"]),

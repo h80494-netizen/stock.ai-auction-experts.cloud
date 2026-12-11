@@ -1620,7 +1620,7 @@ export default function ETFStrategyView({
                 <div className="space-y-2">
                   <div className="text-xs font-bold text-gray-300 flex flex-wrap items-center justify-between gap-2">
                     <span className="flex items-center gap-1.5 text-sm font-extrabold text-blue-300">
-                      <span>🎯</span> 교체할 후보 모델 선택 (총 21개 모델 제공)
+                      <span>🎯</span> 교체할 후보 모델 선택 (총 {modelsList.length || 20}개 모델 제공)
                     </span>
                     <div className="flex items-center gap-2">
                       <span className="text-[11px] text-gray-400">모델 바로 선택:</span>

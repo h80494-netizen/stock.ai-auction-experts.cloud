@@ -664,6 +664,7 @@ async def get_etf_strategy(
     force_refresh: bool = False,
     cash_threshold: float = 10.0,
     trend_hold_enabled: bool = True,
+    hold_mode: Optional[str] = None,
 ):
     from etf_strategy import get_etf_strategy_results
     results = await asyncio.to_thread(
@@ -676,6 +677,8 @@ async def get_etf_strategy(
         force_refresh,
         cash_threshold,
         trend_hold_enabled,
+        None,
+        hold_mode,
     )
     return results
 
@@ -790,6 +793,7 @@ async def get_etf_sim(
     w20: float = 0.2,
     cash_threshold: float = 10.0,
     trend_hold_enabled: bool = True,
+    hold_mode: Optional[str] = None,
 ):
     from etf_strategy import get_etf_simulation
     return await asyncio.to_thread(
@@ -803,6 +807,7 @@ async def get_etf_sim(
         None,
         cash_threshold,
         trend_hold_enabled,
+        hold_mode,
     )
 
 @app.get("/api/etf/simulation-models")
