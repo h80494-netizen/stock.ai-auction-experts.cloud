@@ -602,6 +602,7 @@ def get_current_etf_signal(
     w20: Optional[float] = None,
     user_id: str = "admin",
     order_budget_krw: Optional[int] = None,
+    held_tickers: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
     현재 ETF 투자전략 설정 기준 추천 타겟 ETF(들)와 스코어 정보 및
@@ -629,6 +630,7 @@ def get_current_etf_signal(
         w5=use_w5,
         w20=use_w20,
         trend_hold_enabled=True,
+        held_tickers=held_tickers,
     )
     valid_items = [
         it for it in ranked[:use_top_n]
@@ -887,6 +889,22 @@ def inquire_kis_etf_us_account(
 
     effective_holdings = kis_holdings if kis_holdings else local_holdings
     held_tickers = [h["ticker"] for h in effective_holdings if h["qty"] > 0]
+
+    # ★ 실제 내 계좌 보유종목(held_tickers) 기준으로 [5MA > 20MA & 5MA 기울기 >= 0 강제 홀딩] 시그널 재산출
+    if held_tickers:
+        signal = get_current_etf_signal(
+            criteria=criteria,
+            top_n=top_n,
+            w1=w1,
+            w5=w5,
+            w20=w20,
+            user_id=uid,
+            order_budget_krw=budget_krw,
+            held_tickers=held_tickers,
+        )
+        target_disp = signal["target_display"]
+        target_qty_disp = signal.get("target_with_qty_display") or target_disp
+        first_target_qty = int(signal["target_details"][0]["order_qty"]) if signal.get("target_details") else int(cfg["order_qty"])
 
     # 3. 현재 전략 추천 시그널 및 교체 필요 여부(Delta) 계산
     target_tickers = signal["target_tickers"]

@@ -109,67 +109,116 @@ def init_db():
     conn.close()
     _DB_INITIALIZED = True
 
-def update_etf_data():
+def _is_series_healthy(s: pd.Series) -> bool:
+    """종목 시세 시리즈가 단일가 역채움(bfill) 등으로 오염되지 않은 정상 시계열인지 검증합니다."""
+    valid = s.dropna()
+    valid = valid[valid > 0]
+    if len(valid) < 20:
+        return False
+    recent = valid.tail(30).round(4).tolist()
+    if len(set(recent)) < 6:
+        return False
+    max_run, cur_run = 1, 1
+    for i in range(1, len(recent)):
+        if recent[i] == recent[i - 1]:
+            cur_run += 1
+            if cur_run > max_run:
+                max_run = cur_run
+        else:
+            cur_run = 1
+    return max_run < 8
+
+
+def update_etf_data(target_tickers=None):
     init_db()
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=20.0)
     c = conn.cursor()
-    
-    tickers = list(ETF_TARGETS.keys())
+
+    tickers = list(target_tickers) if target_tickers else list(ETF_TARGETS.keys())
     success = False
     try:
         raw_df = yf.download(tickers, period="2y", progress=False)
         if isinstance(raw_df.columns, pd.MultiIndex):
             df = raw_df["Close"].copy()
+        elif len(tickers) == 1 and "Close" in raw_df.columns:
+            df = raw_df[["Close"]].rename(columns={"Close": tickers[0]}).copy()
         else:
             df = raw_df.copy()
-            
-        if not df.empty:
-            df = df.ffill()
-            last_date = df.index[-1]
-            
-            # Fetch real latest prices using fast_info / ticker object to replace NaN or stale ffill prices on last_date
-            for ticker in tickers:
+
+        records = []
+        for ticker in tickers:
+            series = df[ticker].dropna() if (not df.empty and ticker in df.columns) else pd.Series(dtype=float)
+            # bulk 다운로드에서 누락되었거나 평탄(단일가) 오염 의심 시 개별 history(2y)로 재검증 수집
+            if not _is_series_healthy(series):
                 try:
-                    t_obj = yf.Ticker(ticker)
-                    last_price = t_obj.fast_info.get('lastPrice')
-                    if last_price and not math.isnan(last_price) and float(last_price) > 0:
-                        df.loc[last_date, ticker] = float(last_price)
-                    else:
-                        hist = t_obj.history(period="5d", interval="15m")
-                        if not hist.empty:
-                            valid_closes = hist['Close'].dropna()
-                            if not valid_closes.empty:
-                                df.loc[last_date, ticker] = float(valid_closes.iloc[-1])
+                    t_hist = yf.Ticker(ticker).history(period="2y", interval="1d", timeout=10)
+                    if not t_hist.empty and "Close" in t_hist.columns:
+                        series = t_hist["Close"].dropna()
                 except Exception as ex:
-                    print(f"Fetch real price failed for {ticker}: {ex}")
-                        
-            df = df.ffill().bfill()
-            
-            records = []
-            for date_idx, row in df.iterrows():
-                date_str = date_idx.strftime('%Y-%m-%d')
-                for ticker in tickers:
-                    if ticker in row and not pd.isna(row[ticker]):
-                        c_val = float(row[ticker])
-                        if c_val > 0 and not math.isnan(c_val) and not math.isinf(c_val):
-                            records.append((ticker, date_str, c_val))
-            
-            c.executemany('''
-                INSERT OR REPLACE INTO etf_daily_prices (ticker, date, close) 
+                    print(f"[ETF Update] Fallback history failed for {ticker}: {ex}")
+
+            if not _is_series_healthy(series):
+                print(f"[ETF Update] Skipping unhealthy/flat series for {ticker} (len={len(series)})")
+                continue
+
+            # 최신 실시간가 보강 (bfill 절대 금지!)
+            try:
+                t_obj = yf.Ticker(ticker)
+                last_price = t_obj.fast_info.get('lastPrice')
+                if last_price and not math.isnan(last_price) and float(last_price) > 0:
+                    series.iloc[-1] = float(last_price)
+            except Exception:
+                pass
+
+            for date_idx, val in series.items():
+                if pd.isna(val):
+                    continue
+                c_val = float(val)
+                if c_val > 0 and not math.isnan(c_val) and not math.isinf(c_val):
+                    date_str = date_idx.strftime('%Y-%m-%d') if hasattr(date_idx, 'strftime') else str(date_idx)[:10]
+                    records.append((ticker, date_str, round(c_val, 4)))
+
+        if records:
+            c.executemany(
+                '''
+                INSERT OR REPLACE INTO etf_daily_prices (ticker, date, close)
                 VALUES (?, ?, ?)
-            ''', records)
+                ''',
+                records,
+            )
             conn.commit()
             success = True
     except Exception as e:
         print(f"Failed to fetch ETF data from yfinance bulk download: {e}")
-        
+
     c.execute("DELETE FROM etf_daily_prices WHERE close IS NULL OR close <= 0")
     conn.commit()
     conn.close()
-    
+
     if success:
         with open(os.path.join(DATA_DIR, 'last_update.txt'), 'w') as f:
             f.write(datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+        _invalidate_etf_caches()
+    return success
+
+
+def repair_corrupted_etf_prices() -> list:
+    """DB 내 최근 30일 구간이 단일가로 평탄 오염된 ETF를 자동 감지하여 2년치 실제 시세로 복구합니다."""
+    init_db()
+    conn = sqlite3.connect(DB_PATH, timeout=20.0)
+    c = conn.cursor()
+    corrupted = []
+    for tk in ETF_TARGETS.keys():
+        c.execute("SELECT date, close FROM etf_daily_prices WHERE ticker=? ORDER BY date DESC LIMIT 30", (tk,))
+        rows = list(reversed(c.fetchall()))
+        s = pd.Series([r[1] for r in rows], dtype=float)
+        if not _is_series_healthy(s):
+            corrupted.append(tk)
+    conn.close()
+    if corrupted:
+        print(f"[ETF Repair] Detected corrupted/flat price series: {corrupted}. Repairing...", flush=True)
+        update_etf_data(target_tickers=corrupted)
+    return corrupted
 
 def sync_live_etf_prices(force: bool = False) -> dict:
     """
@@ -275,6 +324,8 @@ def check_and_update_etf_data(force_live: bool = False):
             if not _LAST_LIVE_SYNC_KST:
                 _LAST_LIVE_SYNC_KST = _get_cache_key()
                 _LAST_LIVE_SYNC_TS = time.time() - 30.0
+            # 서버 기동 시 평탄/단일가 오염 종목이 있으면 백그라운드에서 자동 복구
+            threading.Thread(target=repair_corrupted_etf_prices, daemon=True).start()
         else:
             update_etf_data()
             _DB_HAS_HISTORY = True
@@ -339,6 +390,17 @@ def _calc_lin_slope_pct_matrix(ma_df: pd.DataFrame, window: int = 5) -> np.ndarr
     return out
 
 
+def _calc_ma_1d_slope_pct_matrix(ma_df: pd.DataFrame) -> np.ndarray:
+    """
+    이동평균선(5MA/20MA)의 직전 거래일 대비 당일 기울기((MA[t] - MA[t-1]) / MA[t-1] * 100)를 산출합니다.
+    - 5일MA 자체가 이미 5거래일 평균이므로 당일 5일MA가 전일 대비 상승/보합(>= 0)인지 하락(< 0)인지 지연 없이 정확히 판별합니다.
+    """
+    prev = ma_df.shift(1)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        pct = ((ma_df - prev) / prev) * 100.0
+    return pct.to_numpy(dtype=float)
+
+
 def _compute_trend_hold_adjustment(
     criteria: str,
     close_val: float,
@@ -353,18 +415,22 @@ def _compute_trend_hold_adjustment(
     trend_hold_enabled: bool = True,
 ):
     """
-    5MA > 20MA & 5MA 기울기 > 0 & 20MA 기울기 > 0 정배열 상승추세 포지션 유지 가점과
-    단기 급등·고변동성 미보유 종목으로의 추격 스위칭 억제 페널티를 산출합니다.
+    핵심 홀딩 원칙 (Hard Trend-Hold):
+    - 현재 보유 중인 ETF가 [5일MA > 20일MA] 이고 [5일MA 기울기 >= 0 (마이너스가 되지 않음)]이면
+      다른 ETF의 단기 점수와 무관하게 무조건 현재 보유 ETF를 계속 홀딩(keep_trend=True)합니다.
+    - 반대로 [5일MA <= 20일MA] 또는 [5일MA 기울기 < 0]이 발생한 경우에만 스위칭을 허용합니다.
     """
-    trend_aligned = bool(
+    is_ma5_above_ma20 = bool(
         not math.isnan(ma5_val)
         and not math.isnan(ma20_val)
-        and not math.isnan(slope_ma5_pct)
-        and not math.isnan(slope_ma20_pct)
         and (ma5_val > ma20_val)
-        and (slope_ma5_pct > 0.0)
-        and (slope_ma20_pct > 0.0)
     )
+    is_ma5_non_negative = bool(
+        not math.isnan(slope_ma5_pct)
+        and (slope_ma5_pct >= 0.0)
+    )
+    trend_aligned = bool(is_ma5_above_ma20 and is_ma5_non_negative)
+
     if not trend_hold_enabled:
         return {
             "trend_aligned": trend_aligned,
@@ -372,23 +438,21 @@ def _compute_trend_hold_adjustment(
             "surge_switch_penalty": 0.0,
             "net_adjustment": 0.0,
             "keep_trend": False,
-            "trend_status_label": "📈 정배열 상승추세" if trend_aligned else "⏸️ 추세 혼조/약화",
+            "trend_status_label": "📈 정배열·5MA 상승" if trend_aligned else "⏸️ 추세 혼조/약화",
         }
 
     # 샤프지수(보통 -3~+4)와 모멘텀(보통 -10~+15) 스케일 정합성 보정
     scale = 1.0 if criteria == "sharpe" else 2.2
     trend_hold_bonus = 0.0
     surge_switch_penalty = 0.0
-    keep_trend = False
+    # ★ 강제 홀딩(Hard Hold) 판정: 보유 중 + 5일MA > 20일MA + 5일MA 기울기 >= 0 (마이너스 아님)
+    keep_trend = bool(is_held and is_ma5_above_ma20 and is_ma5_non_negative)
 
-    # 1) 5MA > 20MA & 양쪽 기울기 플러스 정배열 상승추세 가점
+    # 1) 5MA > 20MA & 5MA 기울기 >= 0 정배열 상승추세 가점
     if trend_aligned:
         trend_hold_bonus += 0.35 * scale
-        # 현재 보유 중인 포지션이 하루 급락(-3% 이하)이 아닌 정상 상승추세라면 강력한 포지션 유지 가점 부여
-        if is_held and r1 > -3.0:
+        if keep_trend:
             trend_hold_bonus += 1.50 * scale
-            if r20 > 0.0:
-                keep_trend = True
 
     # 2) 미보유 종목의 단기 급등/고변동성 스위칭 추격 위험 억제 페널티
     is_surge_penalized = False
@@ -403,15 +467,17 @@ def _compute_trend_hold_adjustment(
     net_adj = round(trend_hold_bonus - surge_switch_penalty, 4)
 
     if is_held and keep_trend:
-        status_label = "🛡️ 상승추세 포지션 유지 (5MA>20MA · 기울기+)"
-    elif is_held and trend_aligned:
-        status_label = "🛡️ 정배열 보유 유지 가점"
+        status_label = "🛡️ 강제 홀딩 유지 (5MA>20MA · 5MA기울기 ≥ 0)"
+    elif is_held and is_ma5_above_ma20 and not is_ma5_non_negative:
+        status_label = "🔄 스위치 허용 (5MA기울기 음전환)"
+    elif is_held and not is_ma5_above_ma20:
+        status_label = "🔄 스위치 허용 (5MA≤20MA 역배열)"
     elif is_surge_penalized:
         status_label = "⚠️ 단기급등 스위칭 억제"
     elif trend_aligned:
-        status_label = "📈 정배열 상승추세 (5MA>20MA · 기울기+)"
-    elif not math.isnan(ma5_val) and not math.isnan(ma20_val) and ma5_val > ma20_val:
-        status_label = "↗️ 정배열 전환/숨고르기"
+        status_label = "📈 정배열 상승추세 (5MA>20MA · 5MA기울기 ≥ 0)"
+    elif is_ma5_above_ma20:
+        status_label = "↗️ 정배열 숨고르기 (5MA기울기 음수)"
     else:
         status_label = "⏸️ 역배열/추세 약화"
 
@@ -492,14 +558,14 @@ def get_etf_strategy_results(
         except Exception as e:
             print(f"[ETF Strategy] Simulation prev-holding link notice: {e}")
 
-    # 5MA, 20MA 및 5거래일 선형회귀 기울기 산출을 위해 pivot 활용
+    # 5MA, 20MA 및 당일 1일 기울기((MA[t] - MA[t-1]) / MA[t-1] * 100) 산출을 위해 pivot 활용
     pivot = get_cached_etf_pivot(cache_key)
     ma5_map, ma20_map, s5_map, s20_map, std21_map = {}, {}, {}, {}, {}
     if pivot is not None and len(pivot) >= 24:
         ma5_df = pivot.rolling(5).mean()
         ma20_df = pivot.rolling(20).mean()
-        s5_mat = _calc_lin_slope_pct_matrix(ma5_df, window=5)
-        s20_mat = _calc_lin_slope_pct_matrix(ma20_df, window=5)
+        s5_mat = _calc_ma_1d_slope_pct_matrix(ma5_df)
+        s20_mat = _calc_ma_1d_slope_pct_matrix(ma20_df)
         std21_df = (pivot.pct_change() * 100.0).rolling(window=21).std()
         for c_idx, tk in enumerate(pivot.columns):
             ma5_map[tk] = float(ma5_df[tk].iloc[-1])
@@ -595,8 +661,12 @@ def get_etf_strategy_results(
             "quote_updated_at": _LAST_LIVE_SYNC_KST or cache_key
         })
 
-    # Sort by final_score descending
-    results = sorted(results, key=lambda x: x['final_score'], reverse=True)
+    # 강제 홀딩 보호 종목(현재 보유 + 5MA > 20MA + 5MA 기울기 >= 0)은 최우선 순위로 고정하여 무단 스위칭 차단
+    results = sorted(
+        results,
+        key=lambda x: (1 if x.get("is_trend_hold_protected") else 0, x['final_score']),
+        reverse=True,
+    )
 
     # Assign ranks & recommended weights based on top_n & cash_threshold (단, 상승추세 포지션 유지 보호 종목은 소폭 눌림 시에도 유지)
     equal_weight = 100.0 if top_n == 1 else (50.0 if top_n == 2 else 33.33)
@@ -787,8 +857,8 @@ def get_etf_simulation(
         ma20_df = pivot.rolling(20).mean()
         ma5_arr = ma5_df.to_numpy(dtype=float)
         ma20_arr = ma20_df.to_numpy(dtype=float)
-        s5_arr = _calc_lin_slope_pct_matrix(ma5_df, window=5)
-        s20_arr = _calc_lin_slope_pct_matrix(ma20_df, window=5)
+        s5_arr = _calc_ma_1d_slope_pct_matrix(ma5_df)
+        s20_arr = _calc_ma_1d_slope_pct_matrix(ma20_df)
 
     strategy_returns = [100.0] * n_dates
     selected_etf = [""] * n_dates
@@ -851,18 +921,27 @@ def get_etf_simulation(
 
             scores.append((tkr, final_score, score, keep_trend))
 
+        # ★ 강제 홀딩(Hard Hold) 원칙 적용:
+        # 현재 보유 종목 중 [5일MA > 20일MA] 이고 [5일MA 기울기 >= 0 (마이너스 아님)]인 종목은
+        # 다른 ETF의 단기 점수와 무관하게 무조건 먼저 유지(Holding)하고, 빈 슬롯만 1위 추천으로 채웁니다.
         scores.sort(key=lambda x: x[1], reverse=True)
 
-        top_candidates = scores[:top_n]
+        locked_held = [item for item in scores if item[3]]  # keep_trend == True
+        other_candidates = [item for item in scores if not item[3]]
+
         selected_tickers = []
         day_hold_protected = False
-        for tkr, scr, raw_mom_score, keep_trend in top_candidates:
-            if (scr <= 0.0 or raw_mom_score <= min_req_score) and not keep_trend:
-                selected_tickers.append("CASH")
-            else:
-                selected_tickers.append(tkr)
-                if keep_trend:
-                    day_hold_protected = True
+        for tkr, scr, raw_mom_score, keep_trend in locked_held[:top_n]:
+            selected_tickers.append(tkr)
+            day_hold_protected = True
+
+        remain_slots = top_n - len(selected_tickers)
+        if remain_slots > 0:
+            for tkr, scr, raw_mom_score, keep_trend in other_candidates[:remain_slots]:
+                if scr <= 0.0 or raw_mom_score <= min_req_score:
+                    selected_tickers.append("CASH")
+                else:
+                    selected_tickers.append(tkr)
 
         while len(selected_tickers) < top_n:
             selected_tickers.append("CASH")
@@ -960,8 +1039,8 @@ def run_bulk_simulation(criteria="momentum", top_n=1, cash_threshold=10.0, trend
         'rstd_arr': ((pivot.pct_change() * 100.0).rolling(window=21).std()).to_numpy(dtype=float),
         'ma5_arr': ma5_df.to_numpy(dtype=float),
         'ma20_arr': ma20_df.to_numpy(dtype=float),
-        's5_arr': _calc_lin_slope_pct_matrix(ma5_df, window=5),
-        's20_arr': _calc_lin_slope_pct_matrix(ma20_df, window=5),
+        's5_arr': _calc_ma_1d_slope_pct_matrix(ma5_df),
+        's20_arr': _calc_ma_1d_slope_pct_matrix(ma20_df),
         'kospi': kospi_aligned,
     }
 
