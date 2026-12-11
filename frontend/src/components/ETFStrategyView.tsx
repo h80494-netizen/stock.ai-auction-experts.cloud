@@ -113,6 +113,75 @@ export default function ETFStrategyView({
     return true;
   });
 
+  // 🩺 시세 무결성 진단 & 원클릭 응급처치 센터 상태
+  const [etfHealth, setEtfHealth] = useState<any>(null);
+  const [repairingEtf, setRepairingEtf] = useState<boolean>(false);
+  const [showEmergencyManualModal, setShowEmergencyManualModal] = useState<boolean>(false);
+
+  const fetchEtfHealth = async () => {
+    try {
+      const res = await fetch('/api/etf/emergency/health', { cache: 'no-store' });
+      if (res.ok) {
+        const json = await res.json();
+        if (json?.success && json.data) {
+          setEtfHealth(json.data);
+          return json.data;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  };
+
+  useEffect(() => {
+    fetchEtfHealth();
+  }, []);
+
+  const handleEmergencyRepair = async (forceAll: boolean = false) => {
+    setRepairingEtf(true);
+    try {
+      const res = await fetch('/api/etf/emergency/repair', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force_all: forceAll }),
+      });
+      const json = await res.json();
+      if (json?.health_after) {
+        setEtfHealth(json.health_after);
+      }
+      // 전략 랭킹 · 시뮬레이션 · KIS 자동주문 계좌 상태 일괄 즉시 재조회
+      const w1 = Math.abs(activeWeights.w1) > 1 ? activeWeights.w1 / 100 : activeWeights.w1;
+      const w5 = Math.abs(activeWeights.w5) > 1 ? activeWeights.w5 / 100 : activeWeights.w5;
+      const w20 = Math.abs(activeWeights.w20) > 1 ? activeWeights.w20 / 100 : activeWeights.w20;
+      const q = `?criteria=${criteria}&top_n=${topN}&w1=${w1}&w5=${w5}&w20=${w20}&cash_threshold=${encodeURIComponent(cashThreshold)}&trend_hold_enabled=${trendHoldEnabled ? 'true' : 'false'}`;
+      const [sRes, simRes] = await Promise.all([
+        fetch(`/api/etf/strategy${q}`, { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)),
+        fetch(`/api/etf/simulation${q}`, { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)),
+      ]);
+      if (Array.isArray(sRes) && sRes.length > 0) setData(sRes);
+      if (simRes && Array.isArray(simRes.dates)) setSimData(simRes);
+      await fetchKisEtfAccount(false);
+
+      const repairedList: string[] = json?.repaired_tickers || [];
+      const remainList: string[] = json?.remaining_issues || [];
+      setToastMessage(
+        remainList.length > 0
+          ? `⚠️ 응급복구 후에도 이상 종목(${remainList.join(', ')})이 남아 있습니다. 자동매매 일시정지를 권장합니다.`
+          : repairedList.length > 0
+          ? `✅ [응급복구 완료] ${repairedList.join(', ')} 실제 2년치 시세 복구 + 캐시 초기화 + 전략·계좌 신호 재계산 완료!`
+          : `✅ [시세 정상 확인] 11개 ETF 모두 무결성 정상(${json?.health_after?.healthy_count ?? 11}/11) · 최신 시세 및 신호 재동기화 완료!`
+      );
+      setTimeout(() => setToastMessage(null), 6000);
+    } catch (e) {
+      console.error('Emergency repair failed:', e);
+      setToastMessage('⚠️ 응급복구 요청 중 통신 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.');
+      setTimeout(() => setToastMessage(null), 5000);
+    } finally {
+      setRepairingEtf(false);
+    }
+  };
+
   useEffect(() => {
     if (typeof window !== 'undefined') {
       localStorage.setItem('etf_cash_threshold_annual', String(cashThreshold));
@@ -1129,18 +1198,70 @@ export default function ETFStrategyView({
   return (
     <div className="p-4 h-full overflow-y-auto space-y-6">
       
-      {/* 🚨 비상 일괄청산 (Kill-Switch) & 인터넷 차단·시스템 장애 대비 안전망 바 */}
+      {/* 🚨 비상 일괄청산 (Kill-Switch) & 시세 무결성·응급처치 안전망 바 */}
       <div className="bg-gradient-to-r from-rose-950/90 via-red-950/80 to-slate-950 border-2 border-rose-500/70 rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs shadow-xl">
         <div className="flex flex-wrap items-center gap-2">
           <span className="px-2.5 py-1 rounded-full bg-rose-600 text-white font-extrabold text-[11px] shadow animate-pulse">
-            🚨 비상 일괄청산 & 장애보호 안전망
+            🚨 비상 안전망 &amp; 응급처치 센터
           </span>
+          {etfHealth && (
+            <button
+              type="button"
+              onClick={() => setShowEmergencyManualModal(true)}
+              title="클릭하여 11개 ETF 시세 무결성 상세 진단표 및 응급처치 매뉴얼 열기"
+              className={`px-2.5 py-0.5 rounded-full font-extrabold text-[11px] border cursor-pointer transition ${
+                etfHealth.healthy
+                  ? 'bg-emerald-950/90 border-emerald-400/70 text-emerald-300 hover:bg-emerald-900'
+                  : 'bg-red-600 border-yellow-300 text-white animate-bounce'
+              }`}
+            >
+              {etfHealth.healthy
+                ? `🟢 시세 무결성 정상 (${etfHealth.healthy_count}/${etfHealth.total_count})`
+                : `🔴 시세 오염 감지: ${(etfHealth.corrupted_tickers || []).join(', ')}`}
+            </button>
+          )}
           <span className="text-rose-100 font-semibold text-[11px] sm:text-xs">
             현재 보유: <strong className="text-yellow-300 font-mono">{kisAccount?.HeldDisplay || '미보유 (CASH)'}</strong>
-            {' '}· 인터넷 차단이나 시스템 장애 시에도 AWS 클라우드 서버가 단독으로 예약을 관리하며, 우측 버튼으로 <strong>보유 ETF 전량 즉시 청산(CASH 전환) 및 자동예약 즉시 중지</strong>가 가능합니다.
+            {' '}· 매일 마감 30분 전(15:20 ET) 자동 시세 검증 · 오류 시 자동주문 차단
           </span>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            disabled={repairingEtf}
+            onClick={() => handleEmergencyRepair(false)}
+            title="11개 ETF 시세 오염(단일가 고정·지연)을 즉시 점검·복구하고 캐시 및 신호를 재계산합니다"
+            className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 border border-emerald-400/70 text-white font-extrabold shadow cursor-pointer flex items-center gap-1"
+          >
+            <span>{repairingEtf ? '⏳' : '🩺'}</span>
+            <span>{repairingEtf ? '점검·복구 중...' : '시세 점검·오염 복구'}</span>
+          </button>
+          <button
+            type="button"
+            disabled={kisLoading}
+            onClick={async () => {
+              const nextState = !kisAutoTrade;
+              setKisAutoTrade(nextState);
+              await handleSaveKisEtfConfig({ auto_trade_enabled: nextState });
+            }}
+            title="보유 종목은 그대로 유지한 채 15:50 ET 자동 교체 주문만 즉시 일시정지 또는 재개합니다"
+            className={`px-3 py-1.5 rounded-lg border font-extrabold shadow cursor-pointer flex items-center gap-1 ${
+              kisAutoTrade
+                ? 'bg-amber-600 hover:bg-amber-500 border-amber-300 text-slate-950'
+                : 'bg-sky-700 hover:bg-sky-600 border-sky-400 text-white'
+            }`}
+          >
+            <span>{kisAutoTrade ? '⏸️' : '▶️'}</span>
+            <span>{kisAutoTrade ? '자동매매 일시정지' : '자동매매 재개'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowEmergencyManualModal(true)}
+            className="px-3 py-1.5 rounded-lg bg-indigo-700 hover:bg-indigo-600 border border-indigo-400/70 text-white font-extrabold shadow cursor-pointer flex items-center gap-1"
+          >
+            <span>📖</span>
+            <span>응급처치 매뉴얼</span>
+          </button>
           <button
             type="button"
             disabled={kisLoading}
@@ -1163,13 +1284,13 @@ export default function ETFStrategyView({
                 alert('⚠️ 네트워크 연결 불안정이 감지되어 로컬 비상청산 큐에 등록되었습니다. 인터넷 복구 즉시 자동 전량청산이 실행되며, 긴급 시 한국투자증권 해외주식 데스크(02-3276-5300 / 1544-5000)로 즉시 전화 청산이 가능합니다.');
               }
             }}
-            className="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 border border-rose-300 text-white font-extrabold shadow-lg cursor-pointer flex items-center gap-1.5"
+            className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 border border-rose-300 text-white font-extrabold shadow-lg cursor-pointer flex items-center gap-1"
           >
             <span>🚨</span>
-            <span>비상 보유 ETF 전량 즉시청산 & 예약중지 (CASH)</span>
+            <span>전량 즉시청산 (CASH)</span>
           </button>
           <span className="px-2 py-1 rounded bg-slate-900/90 border border-rose-500/40 text-rose-200 font-mono text-[11px]">
-            ☎️ 장애 시 한투 비상주문: 1544-5000 (해외데스크 02-3276-5300)
+            ☎️ 한투: 1544-5000 (해외 02-3276-5300)
           </span>
         </div>
       </div>
@@ -3195,6 +3316,205 @@ export default function ETFStrategyView({
           </tbody>
         </table>
       </div>
+
+      {/* 📖 ETF 로테이션 오류 응급처치 매뉴얼 & 11개 ETF 시세 무결성 진단 모달 */}
+      {showEmergencyManualModal && (
+        <div
+          className="fixed inset-0 z-[140] bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6 overflow-y-auto"
+          onClick={() => setShowEmergencyManualModal(false)}
+        >
+          <div
+            className="bg-[#0d1320] border border-amber-500/60 rounded-2xl max-w-4xl w-full max-h-[90vh] overflow-y-auto p-5 sm:p-6 space-y-5 shadow-2xl text-gray-200"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-800 pb-3">
+              <div>
+                <h3 className="text-lg sm:text-xl font-black text-amber-300 flex items-center gap-2">
+                  <span>📖</span>
+                  <span>ETF 로테이션 오류 발생 시 30초 응급처치 매뉴얼 &amp; 즉시 복구 센터</span>
+                </h3>
+                <p className="text-xs text-gray-400 mt-1">
+                  시세 오염·신호 불일치·의도치 않은 스위칭 시그널이 보일 때 아래 순서대로 원클릭 조치하세요.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowEmergencyManualModal(false)}
+                className="px-3 py-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 text-gray-200 text-xs font-extrabold cursor-pointer"
+              >
+                닫기 ✕
+              </button>
+            </div>
+
+            {/* 1. 즉시 원클릭 응급조치 액션 패널 */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <button
+                type="button"
+                disabled={repairingEtf}
+                onClick={() => handleEmergencyRepair(false)}
+                className="p-3.5 rounded-xl bg-emerald-950/70 hover:bg-emerald-900/80 border border-emerald-500/60 text-left space-y-1 cursor-pointer transition"
+              >
+                <div className="text-sm font-extrabold text-emerald-300">
+                  {repairingEtf ? '⏳ 복구 실행 중...' : '1단계: 🩺 오염 종목 자동복구'}
+                </div>
+                <p className="text-[11px] text-gray-300">
+                  평탄/단일가 오염·지연 ETF만 감지해 2년치 실제 시세를 재수집하고 캐시·신호를 즉시 재계산합니다.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                disabled={repairingEtf}
+                onClick={() => {
+                  if (window.confirm('11개 전체 ETF의 2년치 일봉 데이터를 처음부터 강제 재수집하시겠습니까? (~5~10초 소요)')) {
+                    handleEmergencyRepair(true);
+                  }
+                }}
+                className="p-3.5 rounded-xl bg-sky-950/70 hover:bg-sky-900/80 border border-sky-500/60 text-left space-y-1 cursor-pointer transition"
+              >
+                <div className="text-sm font-extrabold text-sky-300">
+                  2단계: 🔄 11개 전체 2년치 강제 재수집
+                </div>
+                <p className="text-[11px] text-gray-300">
+                  시뮬레이션·수익률·샤프지수가 전반적으로 의심될 때 11개 ETF 전체 히스토리를 깨끗하게 다시 받아 덮어씁니다.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                disabled={kisLoading}
+                onClick={async () => {
+                  const nextState = !kisAutoTrade;
+                  setKisAutoTrade(nextState);
+                  await handleSaveKisEtfConfig({ auto_trade_enabled: nextState });
+                }}
+                className={`p-3.5 rounded-xl border text-left space-y-1 cursor-pointer transition ${
+                  kisAutoTrade
+                    ? 'bg-amber-950/70 hover:bg-amber-900/80 border-amber-500/70'
+                    : 'bg-indigo-950/70 hover:bg-indigo-900/80 border-indigo-400/70'
+                }`}
+              >
+                <div className={`text-sm font-extrabold ${kisAutoTrade ? 'text-amber-300' : 'text-indigo-300'}`}>
+                  {kisAutoTrade ? '3단계: ⏸️ 15:50 ET 자동매매 일시정지' : '▶️ 자동매매 다시 켜기 (현재 정지됨)'}
+                </div>
+                <p className="text-[11px] text-gray-300">
+                  현재 보유 ETF는 그대로 유지(청산 안 함)하면서 장마감 10분 전 자동 교체 주문만 안전하게 정지합니다.
+                </p>
+              </button>
+            </div>
+
+            {/* 2. 상황별 4대 응급처치 매뉴얼 */}
+            <div className="bg-slate-950/90 border border-slate-800 rounded-xl p-4 space-y-3 text-xs">
+              <h4 className="text-sm font-extrabold text-white">📋 증상별 4대 응급처치 체크리스트</h4>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div className="bg-slate-900/80 border border-slate-800 rounded-lg p-3 space-y-1">
+                  <div className="font-extrabold text-amber-300">① 하락 중인 ETF가 갑자기 1위로 뜨거나 시뮬레이션과 계좌가 다를 때</div>
+                  <p className="text-gray-300 leading-relaxed">
+                    • <strong>원인:</strong> 특정 ETF 과거 일봉이 단일가로 고정되어 변동성(표준편차)이 0에 수렴 → 샤프지수 폭등.<br />
+                    • <strong>조치:</strong> <strong>[⏸️ 자동매매 일시정지]</strong> 후 <strong>[🩺 시세 점검·오염 복구]</strong> 클릭 → 정상화 확인 후 자동매매 재개.
+                  </p>
+                </div>
+                <div className="bg-slate-900/80 border border-slate-800 rounded-lg p-3 space-y-1">
+                  <div className="font-extrabold text-emerald-300">② 보유 ETF가 5MA &gt; 20MA · 5MA 기울기 ≥ 0인데 교체 시그널이 보일 때</div>
+                  <p className="text-gray-300 leading-relaxed">
+                    • <strong>확인:</strong> 1위 ETF 추이 차트의 <strong>황금선(5MA) &gt; 로즈 점선(20MA)</strong> 및 툴팁의 <strong>5일MA 기울기 ≥ 0</strong> 여부 확인.<br />
+                    • <strong>조치:</strong> <strong>[🩺 시세 점검·오염 복구]</strong>로 실제 보유종목 기준 강제 홀딩 신호를 즉시 재산출합니다.
+                  </p>
+                </div>
+                <div className="bg-slate-900/80 border border-slate-800 rounded-lg p-3 space-y-1">
+                  <div className="font-extrabold text-sky-300">③ 미국장 마감(15:50 ET / 05:50 KST) 직전 이상 신호가 의심될 때</div>
+                  <p className="text-gray-300 leading-relaxed">
+                    • <strong>자동 보호:</strong> 매일 <strong>15:20 ET(마감 30분 전)</strong> 서버가 자동 진단·복구하며, 15:50 ET 직전 미복구 오염 발견 시 자동 주문을 스스로 차단합니다.<br />
+                    • <strong>수동 보호:</strong> 의심 시 <strong>[⏸️ 자동매매 일시정지]</strong>로 오늘 하루만 건너뛸 수 있습니다.
+                  </p>
+                </div>
+                <div className="bg-slate-900/80 border border-slate-800 rounded-lg p-3 space-y-1">
+                  <div className="font-extrabold text-rose-300">④ 서버 무응답 · 네트워크 단절 · 긴급 전량청산이 필요할 때</div>
+                  <p className="text-gray-300 leading-relaxed">
+                    • <strong>자동복구:</strong> AWS 워치독이 1분 주기로 장애를 감지해 자동 재기동·롤백합니다.<br />
+                    • <strong>비상 전화:</strong> 한국투자증권 <strong>1544-5000</strong> / 해외주식 데스크 <strong>02-3276-5300</strong>에서 직접 청산 가능.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* 3. 11개 ETF 실시간 시세 무결성 진단표 */}
+            <div className="bg-slate-950/90 border border-slate-800 rounded-xl p-4 space-y-2">
+              <div className="flex items-center justify-between">
+                <h4 className="text-sm font-extrabold text-white">
+                  🔎 11개 ETF 실시간 시세 무결성 진단표{' '}
+                  {etfHealth?.checked_at_kst && (
+                    <span className="text-[11px] font-mono text-gray-400 font-normal">
+                      (점검시각: {etfHealth.checked_at_kst} KST)
+                    </span>
+                  )}
+                </h4>
+                <button
+                  type="button"
+                  onClick={() => fetchEtfHealth()}
+                  className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-[11px] text-sky-300 font-bold cursor-pointer"
+                >
+                  🔄 진단 새로고침
+                </button>
+              </div>
+              {etfHealth?.details ? (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs font-mono text-left border-collapse">
+                    <thead>
+                      <tr className="bg-slate-900 text-gray-400 border-b border-slate-800">
+                        <th className="p-2">ETF</th>
+                        <th className="p-2 text-center">상태</th>
+                        <th className="p-2 text-right">최신 거래일</th>
+                        <th className="p-2 text-right">최신 종가</th>
+                        <th className="p-2 text-right">30일 고유값</th>
+                        <th className="p-2 text-right">최대 연속동일가</th>
+                        <th className="p-2 text-right">최대 일변동</th>
+                        <th className="p-2">진단 내용</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/70">
+                      {etfHealth.details.map((row: any) => (
+                        <tr key={row.ticker} className={row.healthy ? '' : 'bg-red-950/40'}>
+                          <td className="p-2 font-bold text-white">
+                            {row.ticker} <span className="text-[10px] text-gray-400 font-sans">{row.name}</span>
+                          </td>
+                          <td className="p-2 text-center">
+                            {row.healthy ? (
+                              <span className="px-2 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-600/50 text-[10px] font-bold">
+                                정상
+                              </span>
+                            ) : (
+                              <span className="px-2 py-0.5 rounded bg-red-600 text-white text-[10px] font-bold">
+                                오염/이상
+                              </span>
+                            )}
+                          </td>
+                          <td className="p-2 text-right text-gray-300">{row.last_date || '-'}</td>
+                          <td className="p-2 text-right text-yellow-300">${Number(row.last_close || 0).toFixed(2)}</td>
+                          <td className="p-2 text-right">{row.unique_closes_30d} / {row.rows_30d}</td>
+                          <td className={`p-2 text-right ${row.max_flat_run >= 8 ? 'text-red-400 font-bold' : 'text-gray-300'}`}>
+                            {row.max_flat_run}일
+                          </td>
+                          <td className="p-2 text-right">{Number(row.max_abs_daily_pct || 0).toFixed(2)}%</td>
+                          <td className="p-2 font-sans text-[11px] text-gray-300">
+                            {row.issues && row.issues.length > 0 ? (
+                              <span className="text-red-300 font-bold">{row.issues.join(', ')}</span>
+                            ) : (
+                              <span className="text-emerald-400">정상 시계열</span>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <div className="text-xs text-gray-400 py-4 text-center">진단 데이터를 불러오는 중...</div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

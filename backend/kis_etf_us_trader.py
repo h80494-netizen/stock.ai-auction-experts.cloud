@@ -1614,11 +1614,21 @@ def run_scheduled_us_market_close_etf_rotation(user_id: str = "admin") -> Dict[s
     if et_now.weekday() >= 5:
         return {"success": True, "skipped": True, "reason": "미국장 주말 휴장"}
 
+    # ★ 자동매매 실행 직전 11개 ETF 시세 무결성 자동 점검 & 오염 발견 시 즉시 복구 (미복구 시 잘못된 스위칭 주문 원천 차단)
     try:
-        from etf_strategy import sync_live_etf_prices
-        sync_live_etf_prices(force=True)
+        from etf_strategy import audit_etf_prices_health, repair_corrupted_etf_prices, sync_live_etf_prices
+        health = audit_etf_prices_health()
+        if not health.get("healthy", True):
+            print(f"[KIS_ETF_US] ⚠️ 주문 직전 시세 오염 감지({health.get('corrupted_tickers')}) → 자동 응급복구 실행", flush=True)
+            rep = repair_corrupted_etf_prices(force_all=False)
+            if rep.get("remaining_issues"):
+                msg = f"🛡️ [안전차단] 시세 오염 미복구 종목({rep['remaining_issues']})이 감지되어 오늘 자동 교체 주문을 안전 중단했습니다."
+                print(f"[KIS_ETF_US] {msg}", flush=True)
+                return {"success": False, "skipped": True, "reason": msg, "remaining_issues": rep["remaining_issues"]}
+        else:
+            sync_live_etf_prices(force=True)
     except Exception as e:
-        print(f"[KIS_ETF_US] 미국장 마감 10분 전(15:50 ET) ETF 가격 갱신 참고: {e}")
+        print(f"[KIS_ETF_US] 미국장 마감 10분 전(15:50 ET) ETF 가격 점검/갱신 참고: {e}")
 
     budget_krw = int(cfg.get("order_budget_krw") or DEFAULT_ORDER_BUDGET_KRW)
     return execute_etf_us_rebalance_or_order(

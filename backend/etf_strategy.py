@@ -202,23 +202,119 @@ def update_etf_data(target_tickers=None):
     return success
 
 
-def repair_corrupted_etf_prices() -> list:
-    """DB 내 최근 30일 구간이 단일가로 평탄 오염된 ETF를 자동 감지하여 2년치 실제 시세로 복구합니다."""
+def audit_etf_prices_health() -> dict:
+    """
+    11개 글로벌 ETF의 DB 시세 무결성(단일가 평탄 오염, 데이터 부족, 최신일 불일치, 이상 급등락)을 전수 진단합니다.
+    """
     init_db()
     conn = sqlite3.connect(DB_PATH, timeout=20.0)
     c = conn.cursor()
-    corrupted = []
-    for tk in ETF_TARGETS.keys():
-        c.execute("SELECT date, close FROM etf_daily_prices WHERE ticker=? ORDER BY date DESC LIMIT 30", (tk,))
+    details = []
+    corrupted_tickers = []
+    latest_dates = []
+
+    for tk, name in ETF_TARGETS.items():
+        c.execute(
+            "SELECT date, close FROM etf_daily_prices WHERE ticker=? ORDER BY date DESC LIMIT 30",
+            (tk,),
+        )
         rows = list(reversed(c.fetchall()))
-        s = pd.Series([r[1] for r in rows], dtype=float)
-        if not _is_series_healthy(s):
-            corrupted.append(tk)
+        closes = [float(r[1]) for r in rows if r[1] is not None and float(r[1]) > 0]
+        uniq_cnt = len(set(round(v, 4) for v in closes))
+        max_flat_run, cur_run = (1, 1) if closes else (0, 0)
+        max_abs_daily_pct = 0.0
+        for i in range(1, len(closes)):
+            if round(closes[i], 4) == round(closes[i - 1], 4):
+                cur_run += 1
+                if cur_run > max_flat_run:
+                    max_flat_run = cur_run
+            else:
+                cur_run = 1
+            if closes[i - 1] > 0:
+                dp = abs((closes[i] - closes[i - 1]) / closes[i - 1]) * 100.0
+                if dp > max_abs_daily_pct:
+                    max_abs_daily_pct = dp
+
+        last_date = rows[-1][0] if rows else ""
+        if last_date:
+            latest_dates.append(last_date)
+        last_close = round(closes[-1], 2) if closes else 0.0
+
+        issues = []
+        if len(closes) < 20:
+            issues.append(f"데이터 부족({len(closes)}일)")
+        if uniq_cnt < 6:
+            issues.append(f"단일가 오염(고유값 {uniq_cnt}개)")
+        if max_flat_run >= 8:
+            issues.append(f"연속 동일가 {max_flat_run}일")
+        if max_abs_daily_pct >= 25.0:
+            issues.append(f"일일 이상급등락({max_abs_daily_pct:.1f}%)")
+
+        is_ok = len(issues) == 0
+        if not is_ok:
+            corrupted_tickers.append(tk)
+
+        details.append({
+            "ticker": tk,
+            "name": name,
+            "healthy": is_ok,
+            "rows_30d": len(closes),
+            "unique_closes_30d": uniq_cnt,
+            "max_flat_run": max_flat_run,
+            "max_abs_daily_pct": round(max_abs_daily_pct, 2),
+            "last_date": last_date,
+            "last_close": last_close,
+            "issues": issues,
+        })
     conn.close()
-    if corrupted:
-        print(f"[ETF Repair] Detected corrupted/flat price series: {corrupted}. Repairing...", flush=True)
-        update_etf_data(target_tickers=corrupted)
-    return corrupted
+
+    max_latest_date = max(latest_dates) if latest_dates else ""
+    stale_tickers = []
+    for item in details:
+        if max_latest_date and item["last_date"] and item["last_date"] < max_latest_date:
+            item["issues"].append(f"최신일 지연({item['last_date']} < {max_latest_date})")
+            item["healthy"] = False
+            stale_tickers.append(item["ticker"])
+            if item["ticker"] not in corrupted_tickers:
+                corrupted_tickers.append(item["ticker"])
+
+    healthy_count = sum(1 for d in details if d["healthy"])
+    return {
+        "healthy": len(corrupted_tickers) == 0,
+        "total_count": len(details),
+        "healthy_count": healthy_count,
+        "corrupted_tickers": corrupted_tickers,
+        "stale_tickers": stale_tickers,
+        "latest_us_date": max_latest_date,
+        "checked_at_kst": (datetime.utcnow() + timedelta(hours=9)).strftime("%Y-%m-%d %H:%M:%S"),
+        "details": details,
+    }
+
+
+def repair_corrupted_etf_prices(force_all: bool = False) -> dict:
+    """
+    DB 내 평탄/단일가 오염 또는 지연 ETF(또는 force_all=True 시 11개 전체)를
+    2년치 실제 시세로 강제 재수집하고 모든 메모리 캐시를 즉시 초기화합니다.
+    """
+    before = audit_etf_prices_health()
+    targets = list(ETF_TARGETS.keys()) if force_all else list(before["corrupted_tickers"])
+    repaired = []
+    if targets:
+        print(f"[ETF Repair] Repairing ETF price series (force_all={force_all}): {targets}", flush=True)
+        update_etf_data(target_tickers=targets)
+        repaired = targets
+    # 항상 최신 5일 실시간 시세 재동기화 및 전체 캐시 무효화
+    sync_live_etf_prices(force=True)
+    _invalidate_etf_caches()
+    after = audit_etf_prices_health()
+    return {
+        "success": True,
+        "force_all": bool(force_all),
+        "detected_before": before["corrupted_tickers"],
+        "repaired_tickers": repaired,
+        "remaining_issues": after["corrupted_tickers"],
+        "health_after": after,
+    }
 
 def sync_live_etf_prices(force: bool = False) -> dict:
     """

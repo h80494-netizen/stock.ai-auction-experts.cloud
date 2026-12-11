@@ -264,6 +264,13 @@ def start_scheduler():
         scheduler.add_job(_safe_job(update_etf_data, "update_etf_data_08"), CronTrigger(hour=8, minute=0, timezone='Asia/Seoul'), id="update_etf_data_08", replace_existing=True)
         scheduler.add_job(_safe_job(update_etf_data, "update_etf_data_18"), CronTrigger(hour=18, minute=0, timezone='Asia/Seoul'), id="update_etf_data_18", replace_existing=True)
         try:
+            from etf_strategy import repair_corrupted_etf_prices
+            scheduler.add_job(
+                _safe_job(lambda: repair_corrupted_etf_prices(force_all=False), "us_etf_pre_trade_health_audit"),
+                CronTrigger(hour=15, minute=20, day_of_week='mon-fri', timezone='America/New_York'),
+                id="us_etf_pre_trade_health_audit",
+                replace_existing=True,
+            )
             from kis_etf_us_trader import ensure_us_etf_auto_trader_worker, run_scheduled_us_market_close_etf_rotation
             scheduler.add_job(
                 _safe_job(run_scheduled_us_market_close_etf_rotation, "us_etf_rotation"),
@@ -630,6 +637,22 @@ def get_stocks():
     return stocks
 
 # --- ETF / ETN Endpoints ---
+
+@app.get("/api/etf/emergency/health")
+def api_etf_emergency_health():
+    """11개 글로벌 ETF 시세 무결성(평탄 오염·지연·이상급등락) 실시간 진단 API."""
+    from etf_strategy import audit_etf_prices_health
+    return {"success": True, "data": audit_etf_prices_health()}
+
+
+@app.post("/api/etf/emergency/repair")
+def api_etf_emergency_repair(payload: Dict[str, Any] = None):
+    """원클릭 응급처치: 오염 ETF(또는 전체 11개) 2년치 실제 시세 강제 재수집 + 메모리 캐시 전체 초기화 + 신호 재산출."""
+    from etf_strategy import repair_corrupted_etf_prices
+    force_all = bool((payload or {}).get("force_all", False))
+    res = repair_corrupted_etf_prices(force_all=force_all)
+    return res
+
 
 @app.get("/api/etf/strategy")
 async def get_etf_strategy(
