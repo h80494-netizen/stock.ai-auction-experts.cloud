@@ -691,18 +691,52 @@ export default function ETFStrategyView({
   const chartData = useMemo(() => {
     if (!simData || !simData.dates) return [];
     
-    // 1. 전체 데이터를 객체 배열로 변환
+    // 1. 전체 데이터를 객체 배열로 변환 (기간 슬라이싱 전 전체 구간에서 5일MA·20일MA·5MA 기울기 선행 계산)
+    const tickersList = simData.etfs ? Object.keys(simData.etfs) : [];
+    const ma5ByTicker: Record<string, (number | null)[]> = {};
+    const ma20ByTicker: Record<string, (number | null)[]> = {};
+    const ma5SlopeByTicker: Record<string, (number | null)[]> = {};
+
+    tickersList.forEach((ticker) => {
+      const arr: number[] = simData.etfs[ticker] || [];
+      const m5: (number | null)[] = new Array(arr.length).fill(null);
+      const m20: (number | null)[] = new Array(arr.length).fill(null);
+      const s5: (number | null)[] = new Array(arr.length).fill(null);
+      let sum5 = 0;
+      let sum20 = 0;
+      for (let i = 0; i < arr.length; i++) {
+        const v = Number(arr[i] || 0);
+        sum5 += v;
+        sum20 += v;
+        if (i >= 5) sum5 -= Number(arr[i - 5] || 0);
+        if (i >= 20) sum20 -= Number(arr[i - 20] || 0);
+        if (i >= 4) {
+          m5[i] = sum5 / 5;
+          if (i >= 5 && m5[i - 1] && (m5[i - 1] as number) > 0) {
+            s5[i] = (((m5[i] as number) - (m5[i - 1] as number)) / (m5[i - 1] as number)) * 100;
+          }
+        }
+        if (i >= 19) {
+          m20[i] = sum20 / 20;
+        }
+      }
+      ma5ByTicker[ticker] = m5;
+      ma20ByTicker[ticker] = m20;
+      ma5SlopeByTicker[ticker] = s5;
+    });
+
     const allData = simData.dates.map((date: string, i: number) => {
       const point: any = {
         date,
         originalStrategy: simData.strategy[i],
         Selected: simData.selected_etf[i]
       };
-      if (simData.etfs) {
-        Object.keys(simData.etfs).forEach(ticker => {
-          point[`original_${ticker}`] = simData.etfs[ticker][i];
-        });
-      }
+      tickersList.forEach(ticker => {
+        point[`original_${ticker}`] = simData.etfs[ticker][i];
+        point[`original_${ticker}_MA5`] = ma5ByTicker[ticker][i];
+        point[`original_${ticker}_MA20`] = ma20ByTicker[ticker][i];
+        point[`${ticker}_MA5_SLOPE`] = ma5SlopeByTicker[ticker][i];
+      });
       return point;
     });
 
@@ -750,6 +784,15 @@ export default function ETFStrategyView({
       Object.keys(baseEtfs).forEach(ticker => {
         if (baseEtfs[ticker] > 0) {
           newPoint[ticker] = (d[`original_${ticker}`] / baseEtfs[ticker]) * 100;
+          if (d[`original_${ticker}_MA5`] != null) {
+            newPoint[`${ticker}_MA5`] = (d[`original_${ticker}_MA5`] / baseEtfs[ticker]) * 100;
+          }
+          if (d[`original_${ticker}_MA20`] != null) {
+            newPoint[`${ticker}_MA20`] = (d[`original_${ticker}_MA20`] / baseEtfs[ticker]) * 100;
+          }
+          if (d[`${ticker}_MA5_SLOPE`] != null) {
+            newPoint[`${ticker}_MA5_SLOPE`] = d[`${ticker}_MA5_SLOPE`];
+          }
         } else {
           newPoint[ticker] = 100;
         }
@@ -1043,16 +1086,38 @@ export default function ETFStrategyView({
 
   const CustomTooltip = ({ active, payload, label }: any) => {
     if (active && payload && payload.length) {
-      const selected = payload[0].payload.Selected;
+      const rowData = payload[0].payload || {};
+      const selected = rowData.Selected;
+      const ma5Entry = payload.find((e: any) => typeof e.dataKey === 'string' && e.dataKey.endsWith('_MA5'));
+      const ma20Entry = payload.find((e: any) => typeof e.dataKey === 'string' && e.dataKey.endsWith('_MA20'));
+      const baseTickerForMa = ma5Entry ? String(ma5Entry.dataKey).replace(/_MA5$/, '') : null;
+      const slope5Val = baseTickerForMa ? rowData[`${baseTickerForMa}_MA5_SLOPE`] : null;
+      const isHoldZone =
+        ma5Entry &&
+        ma20Entry &&
+        typeof ma5Entry.value === 'number' &&
+        typeof ma20Entry.value === 'number' &&
+        ma5Entry.value > ma20Entry.value &&
+        (slope5Val == null || Number(slope5Val) >= 0);
       return (
         <div className="bg-gray-900 border border-gray-700 p-3 rounded shadow-lg text-sm z-50 relative">
           <p className="font-bold mb-1 text-white">{label}</p>
           <p className="text-yellow-400 font-bold mb-2">선택된 ETF: {selected}</p>
           {payload.map((entry: any, index: number) => (
             <p key={`item-${index}`} style={{ color: entry.color }} className={entry.dataKey === 'Strategy' ? 'font-bold' : ''}>
-              {entry.name}: {entry.value?.toFixed(2)}
+              {entry.name}: {typeof entry.value === 'number' ? entry.value.toFixed(2) : entry.value}
             </p>
           ))}
+          {baseTickerForMa && typeof slope5Val === 'number' && (
+            <div className="mt-2 pt-1.5 border-t border-gray-700 text-xs space-y-0.5">
+              <p className={slope5Val >= 0 ? 'text-emerald-300 font-bold' : 'text-rose-400 font-bold'}>
+                5일MA 기울기(전일비): {slope5Val >= 0 ? '+' : ''}{slope5Val.toFixed(3)}%
+              </p>
+              <p className={isHoldZone ? 'text-amber-300 font-extrabold' : 'text-gray-400'}>
+                {isHoldZone ? '🛡️ 정배열 홀딩 구간 (5MA > 20MA · 기울기 ≥ 0)' : '🔄 스위치 허용 구간 (5MA ≤ 20MA 또는 기울기 음수)'}
+              </p>
+            </div>
+          )}
         </div>
       );
     }
@@ -2786,13 +2851,36 @@ export default function ETFStrategyView({
           </p>
         </div>
 
-        {/* 현재 추천 ETF 단독 차트 */}
+        {/* 현재 추천 ETF 단독 차트 (종가 + 5일MA + 20일MA 동시 표시) */}
         <div className="bg-gray-800 p-4 rounded-lg shadow-lg border border-gray-700">
-          <div className="flex flex-col md:flex-row justify-between items-center mb-4 h-auto md:h-8">
+          <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-2 mb-4">
             <h3 className="text-xl font-bold flex items-center flex-wrap gap-2">
-              📈 현재 1위 ETF ({topETF.ticker}) 추이
+              📈 현재 1위 ETF ({topETF.ticker}) 추이 · 5일MA / 20일MA
               {isCash && <span className="text-red-400 text-sm whitespace-nowrap bg-red-900/20 px-2 py-0.5 rounded border border-red-900">- 스코어 미달로 CASH 권장</span>}
             </h3>
+            {topETF.ma5 !== undefined && topETF.ma20 !== undefined && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
+                <span className="px-2 py-0.5 rounded bg-amber-950/80 border border-amber-500/50 text-amber-300 font-bold">
+                  5MA ${Number(topETF.ma5).toFixed(2)}
+                </span>
+                <span className="px-2 py-0.5 rounded bg-rose-950/80 border border-rose-500/50 text-rose-300 font-bold">
+                  20MA ${Number(topETF.ma20).toFixed(2)}
+                </span>
+                <span
+                  className={`px-2 py-0.5 rounded border font-extrabold ${
+                    Number(topETF.ma5) > Number(topETF.ma20) && Number(topETF.slope_ma5_pct ?? 0) >= 0
+                      ? 'bg-emerald-950/90 border-emerald-500/60 text-emerald-300'
+                      : 'bg-slate-900 border-slate-600 text-slate-300'
+                  }`}
+                >
+                  5MA기울기 {Number(topETF.slope_ma5_pct ?? 0) >= 0 ? '+' : ''}
+                  {Number(topETF.slope_ma5_pct ?? 0).toFixed(3)}%{' '}
+                  {Number(topETF.ma5) > Number(topETF.ma20) && Number(topETF.slope_ma5_pct ?? 0) >= 0
+                    ? '· 🛡️ 홀딩 유지'
+                    : '· 🔄 스위치 가능'}
+                </span>
+              </div>
+            )}
           </div>
           
           {chartData.length > 0 ? (
@@ -2808,10 +2896,29 @@ export default function ETFStrategyView({
                   <Line 
                     type="monotone" 
                     dataKey={topETF.ticker} 
-                    name={`${topETF.ticker} 수익률`}
+                    name={`${topETF.ticker} 수익률(종가)`}
                     stroke={ETF_COLORS[topETF.ticker] || '#3b82f6'} 
-                    strokeWidth={4} 
+                    strokeWidth={3} 
                     dot={false}
+                  />
+                  <Line
+                    type="monotone"
+                    dataKey={`${topETF.ticker}_MA5`}
+                    name="5일 MA"
+                    stroke="#facc15"
+                    strokeWidth={2.2}
+                    dot={false}
+                    connectNulls
+                  />
+                  <Line
+                    type="monotone"
+                    dataKey={`${topETF.ticker}_MA20`}
+                    name="20일 MA"
+                    stroke="#f43f5e"
+                    strokeWidth={2}
+                    strokeDasharray="5 3"
+                    dot={false}
+                    connectNulls
                   />
                 </LineChart>
               </ResponsiveContainer>
@@ -2822,7 +2929,7 @@ export default function ETFStrategyView({
             </div>
           )}
           <p className="text-sm text-gray-400 mt-2 text-center">
-            현재 모멘텀 랭킹 1위인 {topETF.ticker}의 해당 기간 단독 수익률(Base=100)입니다.
+            현재 1위 {topETF.ticker}의 수익률(Base=100)과 <strong className="text-amber-300">5일 MA(황금 실선)</strong> · <strong className="text-rose-300">20일 MA(로즈 점선)</strong> 추이입니다. (5일MA &gt; 20일MA &amp; 5일MA 기울기 ≥ 0 유지 시 강제 홀딩)
           </p>
         </div>
       </div>
