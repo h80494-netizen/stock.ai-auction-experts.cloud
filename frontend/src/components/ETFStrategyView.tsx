@@ -738,7 +738,7 @@ export default function ETFStrategyView({
     setTrendHoldEnabled(toHoldMode !== 'NONE');
     updateWeights(normWeights);
     setShowModelSwap(false);
-    await fetchActiveModelHealth(false);
+    await Promise.all([fetchActiveModelHealth(false), fetchKisEtfAccount(false)]);
     setSwitchingRecommended(false);
 
     // 4. Show Notification Toast
@@ -2919,6 +2919,8 @@ export default function ETFStrategyView({
                           className={`py-1.5 px-2 font-bold ${
                             String(ord.side).includes('BUY')
                               ? 'text-emerald-400'
+                              : String(ord.side).includes('MODEL_SWAP')
+                              ? 'text-amber-300'
                               : String(ord.side).includes('RESERVE')
                               ? 'text-sky-400'
                               : 'text-rose-400'

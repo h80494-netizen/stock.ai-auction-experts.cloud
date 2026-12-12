@@ -1580,6 +1580,106 @@ def execute_etf_us_rebalance_or_order(
     }
 
 
+def record_model_swap_to_order_ledger(
+    from_model: str,
+    to_model: str,
+    to_weights: Any,
+    hold_mode: str = "MA5_GT_MA20_SLOPE_POS",
+    criteria: str = "sharpe",
+    top_n: int = 1,
+    user_id: str = "admin",
+) -> Dict[str, Any]:
+    """
+    ETF 전략 모델 교체(수동/자동)가 발생할 때 실제 주문 실행 원장(etf_us_kis_order_log)에 즉시 기록합니다.
+    - 신규 모델의 추천 ETF가 현재 보유 ETF와 다르면: 실제 동시 매도(SELL) + 신규 매수(BUY) 리밸런싱을 체결·기록합니다.
+    - 신규 모델의 추천 ETF가 현재 보유 ETF와 동일하면: MODEL_SWAP(유지) 이력을 원장에 영구 기록합니다.
+    """
+    _init_etf_kis_tables()
+    uid = _normalize_uid(user_id)
+    cfg = get_kis_etf_us_config(user_id=uid)
+    budget_krw = int(cfg.get("order_budget_krw") or DEFAULT_ORDER_BUDGET_KRW)
+
+    # 1. 신규 모델 기준으로 현재 보유종목 대비 교체 필요 여부(Delta) 판정
+    status_now = inquire_kis_etf_us_account(
+        criteria=criteria,
+        top_n=top_n,
+        user_id=uid,
+        order_budget_krw=budget_krw,
+    )
+    rotation_needed = bool(status_now.get("rotation_needed", False))
+    swap_reason = f"[모델교체] {from_model} ➔ {to_model} (비중 {to_weights}% · {hold_mode})"
+
+    if rotation_needed:
+        # 신규 모델에 따라 타겟 ETF가 변경된 경우: 실제 매도(SELL) + 매수(BUY) 리밸런싱 실행 및 원장 기록
+        return execute_etf_us_rebalance_or_order(
+            action="AUTO_ROTATE",
+            criteria=criteria,
+            top_n=top_n,
+            force_rebalance=True,
+            reason=f"{swap_reason} — 신규 모델 추천 ETF로 실제 교체 체결",
+            user_id=uid,
+            order_budget_krw=budget_krw,
+        )
+
+    # 2. 신규 모델 적용 후에도 보유 ETF가 동일한 경우: MODEL_SWAP(유지) 원장 기록
+    holdings = status_now.get("holdings") or []
+    held_str = ", ".join([h["ticker"] for h in holdings]) if holdings else "CASH"
+    held_qty_str = (
+        ", ".join([f"{h['ticker']}({int(h['qty'])}주)" for h in holdings])
+        if holdings
+        else "CASH"
+    )
+    primary_ticker = holdings[0]["ticker"] if holdings else "CASH"
+    primary_qty = int(holdings[0]["qty"]) if holdings else 0
+    primary_price = float(holdings[0].get("curr_price_usd") or 0.0) if holdings else 0.0
+    primary_excg = (
+        str(holdings[0].get("exchange_cd") or US_ETF_EXCHANGE_MAP.get(primary_ticker, {}).get("order_excg", "AMEX"))
+        if holdings
+        else "-"
+    )
+
+    kst_now_str = _get_kst_now().strftime("%Y-%m-%d %H:%M:%S")
+    us_date_str = _get_us_et_now().strftime("%Y-%m-%d")
+    acc_no = f"{cfg.get('cano', '44790516')}-{cfg.get('acnt_prdt_cd', '01')}"
+    mode_str = str(cfg.get("mode", "PAPER")).upper()
+    broker_msg = f"[모델교체 원장기록] {from_model} ➔ {to_model} ({to_weights}%) · 보유종목({held_qty_str}) 동일로 Holding 유지"
+
+    conn = sqlite3.connect(DB_PATH, timeout=30.0)
+    c = conn.cursor()
+    c.execute(
+        """
+        INSERT INTO etf_us_kis_order_log
+        (user_id, executed_at_kst, us_trading_date, mode, account_no, ticker, exchange_cd, side, qty,
+         ord_dvsn, ord_dvsn_label, exec_price_usd, prev_holding_tickers, target_holding_tickers,
+         broker_status, broker_order_no, broker_msg, reason)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            uid,
+            kst_now_str,
+            us_date_str,
+            mode_str,
+            acc_no,
+            primary_ticker,
+            primary_excg,
+            "MODEL_SWAP(유지)",
+            primary_qty,
+            str(cfg.get("ord_dvsn", "33")),
+            "모델교체 · Holding 유지",
+            round(primary_price, 2),
+            held_str,
+            held_qty_str,
+            "MODEL_SWAP_LOGGED",
+            f"SWAP-{int(time.time())}",
+            broker_msg,
+            swap_reason,
+        ),
+    )
+    conn.commit()
+    conn.close()
+    return {"success": True, "action": "MODEL_SWAP_HOLD", "message": broker_msg}
+
+
 def get_all_users_etf_us_summary() -> Dict[str, Dict[str, Any]]:
     """관리자(Admin) 전용: 모든 회원(user_id)의 미국 ETF 보유 현황 및 최근 주문내역 요약을 반환합니다."""
     _init_etf_kis_tables()

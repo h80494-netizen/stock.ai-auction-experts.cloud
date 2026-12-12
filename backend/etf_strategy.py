@@ -1879,7 +1879,24 @@ def save_model_swap(from_model, from_weights, from_ret, from_sharpe, to_model, t
         criteria=criteria,
         top_n=top_n,
     )
-    return {"status": "success", "timestamp": ts, "active_model": active_saved}
+
+    # 모델 교체 시 실제 매매원장(etf_us_kis_order_log)에도 교체 체결(또는 Holding 유지) 이력 자동 기록
+    ledger_result = None
+    try:
+        from kis_etf_us_trader import record_model_swap_to_order_ledger
+        ledger_result = record_model_swap_to_order_ledger(
+            from_model=from_model,
+            to_model=to_model,
+            to_weights=to_weights,
+            hold_mode=active_saved.get("hold_mode", "MA5_GT_MA20_SLOPE_POS"),
+            criteria=criteria,
+            top_n=top_n,
+            user_id="admin",
+        )
+    except Exception as leg_err:
+        print(f"[ETF Model Swap] Order ledger record notice: {leg_err}")
+
+    return {"status": "success", "timestamp": ts, "active_model": active_saved, "ledger_result": ledger_result}
 
 
 def get_model_swap_history():
