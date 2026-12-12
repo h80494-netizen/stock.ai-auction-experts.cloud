@@ -62,7 +62,7 @@ export default function IntegratedPnlSummaryView({
   userId = "admin",
   userName = "",
   isAdmin = false,
-  etfWeights = { w1: 0.5, w5: 0.3, w20: 0.2 },
+  etfWeights = { w1: -0.35, w5: 0.3, w20: 0.6 },
   stocks = [],
   onNavigateTab,
 }: IntegratedPnlSummaryViewProps) {
@@ -95,10 +95,11 @@ export default function IntegratedPnlSummaryView({
   const [krLivePrices, setKrLivePrices] = useState<Record<string, number>>({});
   const [krOrderStatus, setKrOrderStatus] = useState<any>(null);
 
-  // 3) ETF 투자전략 상태
+  // 3) ETF 투자전략 상태 (서버 영구 저장 활성 모델 자동 동기화)
   const [etfRanking, setEtfRanking] = useState<any[]>([]);
   const [etfSimData, setEtfSimData] = useState<any>(null);
   const [etfKisAccount, setEtfKisAccount] = useState<any>(null);
+  const [activeEtfModelInfo, setActiveEtfModelInfo] = useState<any>(null);
 
   const todayStr = useMemo(() => {
     return new Date(Date.now() + 9 * 3600 * 1000).toISOString().split("T")[0];
@@ -125,9 +126,34 @@ export default function IntegratedPnlSummaryView({
       if (isManual) setRefreshing(true);
       try {
         const ts = Date.now();
-        const w1 = etfWeights?.w1 ?? 0.5;
-        const w5 = etfWeights?.w5 ?? 0.3;
-        const w20 = etfWeights?.w20 ?? 0.2;
+        let w1 = etfWeights?.w1 ?? -0.35;
+        let w5 = etfWeights?.w5 ?? 0.3;
+        let w20 = etfWeights?.w20 ?? 0.6;
+        let holdMode =
+          typeof window !== "undefined"
+            ? localStorage.getItem("etf_main_hold_mode") || "MA5_GT_MA20_SLOPE_POS"
+            : "MA5_GT_MA20_SLOPE_POS";
+
+        // 서버에 영구 저장된 활성 모델(예: Model 20)을 최우선 로드하여 새로 로그인해도 동일한 모델 수익률 보장
+        try {
+          const actRes = await fetch(`/api/etf/active-model?include_health=false&t=${ts}`, {
+            cache: "no-store",
+          });
+          if (actRes.ok) {
+            const actJson = await actRes.json();
+            const actModel = actJson?.data?.active_model;
+            if (actModel?.weights) {
+              w1 = Number(actModel.weights.w1);
+              w5 = Number(actModel.weights.w5);
+              w20 = Number(actModel.weights.w20);
+              if (actModel.hold_mode) holdMode = String(actModel.hold_mode);
+              setActiveEtfModelInfo(actModel);
+            }
+          }
+        } catch {
+          // ignore
+        }
+
         const cashTh =
           typeof window !== "undefined"
             ? Number(localStorage.getItem("etf_cash_threshold_annual") || 10)
@@ -178,10 +204,10 @@ export default function IntegratedPnlSummaryView({
             headers: { "x-user-id": effectiveUserId },
           }).then((r) => (r.ok ? r.json() : null)),
           fetch(
-            `/api/etf/strategy?criteria=sharpe&top_n=1&w1=${w1}&w5=${w5}&w20=${w20}&cash_threshold=${cashTh}&t=${ts}`
+            `/api/etf/strategy?criteria=sharpe&top_n=1&w1=${w1}&w5=${w5}&w20=${w20}&cash_threshold=${cashTh}&trend_hold_enabled=${holdMode !== "NONE"}&hold_mode=${holdMode}&t=${ts}`
           ).then((r) => (r.ok ? r.json() : [])),
           fetch(
-            `/api/etf/simulation?criteria=sharpe&top_n=1&w1=${w1}&w5=${w5}&w20=${w20}&cash_threshold=${cashTh}&t=${ts}`
+            `/api/etf/simulation?criteria=sharpe&top_n=1&w1=${w1}&w5=${w5}&w20=${w20}&cash_threshold=${cashTh}&trend_hold_enabled=${holdMode !== "NONE"}&hold_mode=${holdMode}&t=${ts}`
           ).then((r) => (r.ok ? r.json() : null)),
           fetch(
             `/api/etf/kis-account?criteria=sharpe&top_n=1&w1=${w1}&w5=${w5}&w20=${w20}&user_id=${encodeURIComponent(effectiveUserId)}&order_budget_krw=50000000&t=${ts}`,
@@ -665,8 +691,11 @@ export default function IntegratedPnlSummaryView({
       const usDate = String(dates[i] || "");
       if (!usDate || selArr[i] === "Waiting") continue;
 
-      // 미국 거래일(usDate)의 손익을 직후 한국 시장 개장일(kstDate)에 고정 배정하여 시간이 지나도 항상 그 한국 개장일에 그대로 유지
-      const kstDate = getNextKoreanMarketDay(usDate);
+      // 미국 거래일(usDate)의 손익을 직후 한국 시장 개장일(kstDate)에 배정
+      // 단, 금요일 미국장 마감 후 토·일 주말/휴일에는 아직 도래하지 않은 다음주 월요일(> todayStr)을 만들지 않고
+      // 오늘(todayStr)로 귀속시켜 주말 내내 직전 확정 손익이 표시되고 월요일에 그대로 월요일 개장일로 자연 이관되도록 처리
+      const rawNextKrDate = getNextKoreanMarketDay(usDate);
+      const kstDate = rawNextKrDate > todayStr ? todayStr : rawNextKrDate;
       const yearKey = kstDate.slice(0, 4);
 
       const prevRaw = String(selArr[i - 1] || "CASH");
@@ -1037,11 +1066,35 @@ export default function IntegratedPnlSummaryView({
     const totalEtfTaxKrw = latestRow ? latestRow.cumEtfTaxKrw : 0;
     const grandTotalPnl = totalFutPnl + totalKrPnl + totalEtfPnl;
 
-    // 한국 시장이 열린 가장 최신 개장일(latestRow.date) 기준: 자정이 넘어 주말/새벽이 되어도 최신 한국 시장 개장일의 당일 손익이 그대로 유지되도록 보장
-    const activeKrMarketDate = futuresByDate[todayStr] || krByDate[todayStr] ? todayStr : (latestRow?.date || todayStr);
+    // ★ 한국 시장이 열린 가장 최신 개장일 기준 + 휴일/주말에도 ETF 직전 확정 손익이 월요일까지 계속 유지되도록 보장
+    const latestKrFutOrStockDate = (() => {
+      const krOnlyDates = Array.from(
+        new Set<string>([...Object.keys(futuresByDate), ...Object.keys(krByDate)])
+      )
+        .filter((d) => d <= todayStr)
+        .sort((a, b) => a.localeCompare(b));
+      return krOnlyDates.length > 0 ? krOnlyDates[krOnlyDates.length - 1] : (latestRow?.date || todayStr);
+    })();
+    const activeKrMarketDate =
+      futuresByDate[todayStr] || krByDate[todayStr] ? todayStr : latestKrFutOrStockDate;
+
     const todayFut = futuresByDate[activeKrMarketDate] || (latestRow?.futures ?? null);
     const todayKr = krByDate[activeKrMarketDate] || (latestRow?.krOrder ?? null);
-    const todayEtf = etfByDate[activeKrMarketDate] || (latestRow?.etf ?? null);
+
+    // ETF 일일손익: 주말·공휴일·미국장 휴장일에도 0원으로 초기화하지 않고 직전 확정 미국장 손익을 월요일까지 그대로 유지 표시
+    const etfDatesDesc = Object.keys(etfByDate)
+      .filter((d) => d <= todayStr)
+      .sort((a, b) => b.localeCompare(a));
+    const latestSettledEtf =
+      etfDatesDesc
+        .map((d) => etfByDate[d])
+        .find((e) => e && !String(e.tradeStatus || "").includes("휴장") && (e.dailyPnlKrw !== 0 || e.grossDailyPnlKrw !== 0)) ||
+      etfDatesDesc.map((d) => etfByDate[d]).find((e) => e && !String(e.tradeStatus || "").includes("휴장")) ||
+      etfByDate[todayStr] ||
+      etfByDate[activeKrMarketDate] ||
+      (latestRow?.etf ?? null);
+
+    const todayEtf = latestSettledEtf;
     const topRankEtf = etfRanking[0] || null;
 
     const todayCombinedPnl =
@@ -1712,10 +1765,15 @@ export default function IntegratedPnlSummaryView({
         <div className="bg-slate-900/95 border border-sky-500/40 rounded-2xl p-4 space-y-3 shadow-xl flex flex-col justify-between">
           <div className="space-y-2.5">
             <div className="flex items-center justify-between border-b border-slate-800 pb-2">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <span className="px-2 py-0.5 rounded bg-sky-500/20 border border-sky-500/40 text-sky-300 text-xs font-extrabold">
                   ③ 글로벌 ETF 투자전략
                 </span>
+                {activeEtfModelInfo?.model && (
+                  <span className="px-2 py-0.5 rounded bg-indigo-500/20 border border-indigo-400/50 text-indigo-200 text-[10px] font-extrabold font-mono">
+                    🔒 {activeEtfModelInfo.model}
+                  </span>
+                )}
                 <span className="text-xs font-mono text-slate-400">
                   한도 {Math.round(etfBudgetKrw / 10000).toLocaleString()}만원 · 환율 {usdKrwRate.toLocaleString()}원
                 </span>
@@ -1760,7 +1818,7 @@ export default function IntegratedPnlSummaryView({
                     </div>
                     <div className="bg-slate-950 border border-emerald-500/40 rounded-xl p-2.5">
                       <div className="text-[10px] text-emerald-300 font-bold">
-                        오늘(KST) {includeUsCapitalGainsTax ? "세후" : "세전"}손익
+                        직전/당일 {includeUsCapitalGainsTax ? "세후" : "세전"}손익
                       </div>
                       <div
                         className={`text-sm font-black mt-1 ${
@@ -1769,6 +1827,9 @@ export default function IntegratedPnlSummaryView({
                       >
                         {formatKrw(curEtf?.dailyPnlKrw ?? 0)}
                       </div>
+                      {curEtf?.usTradeDate && (
+                        <div className="text-[9px] text-slate-400 mt-0.5">US {curEtf.usTradeDate} 확정</div>
+                      )}
                     </div>
                   </div>
 

@@ -1493,7 +1493,358 @@ def run_bulk_simulation(criteria="momentum", top_n=1, cash_threshold=10.0, trend
     return models
 
 
-def save_model_swap(from_model, from_weights, from_ret, from_sharpe, to_model, to_weights, to_ret, to_sharpe, criteria="sharpe", top_n=1):
+ACTIVE_MODEL_CONFIG_PATH = os.path.join(DATA_DIR, "etf_active_model.json")
+
+
+def _parse_weights_str(weights_val) -> dict:
+    """'w1/w5/w20' 문자열 또는 dict를 소수/퍼센트 가중치 딕셔너리로 변환합니다."""
+    if isinstance(weights_val, dict):
+        w1 = float(weights_val.get("w1", -0.35))
+        w5 = float(weights_val.get("w5", 0.30))
+        w20 = float(weights_val.get("w20", 0.60))
+    else:
+        s = str(weights_val or "").strip()
+        parts = [p.strip().replace("%", "") for p in s.split("/") if p.strip()]
+        if len(parts) == 3:
+            w1, w5, w20 = float(parts[0]), float(parts[1]), float(parts[2])
+        else:
+            w1, w5, w20 = -35.0, 30.0, 60.0
+    if abs(w1) > 1.0 or abs(w5) > 1.0 or abs(w20) > 1.0:
+        w1_pct, w5_pct, w20_pct = round(w1, 2), round(w5, 2), round(w20, 2)
+        w1_dec, w5_dec, w20_dec = round(w1 / 100.0, 4), round(w5 / 100.0, 4), round(w20 / 100.0, 4)
+    else:
+        w1_dec, w5_dec, w20_dec = round(w1, 4), round(w5, 4), round(w20, 4)
+        w1_pct, w5_pct, w20_pct = round(w1 * 100.0, 2), round(w5 * 100.0, 2), round(w20 * 100.0, 2)
+    return {
+        "w1": w1_dec,
+        "w5": w5_dec,
+        "w20": w20_dec,
+        "w1_pct": w1_pct,
+        "w5_pct": w5_pct,
+        "w20_pct": w20_pct,
+    }
+
+
+def _infer_hold_mode_from_model_name(model_name: str, fallback: str = "MA5_GT_MA20_SLOPE_POS") -> str:
+    s = str(model_name or "")
+    if "순수비중" in s or "NONE" in s.upper():
+        return "NONE"
+    if "5MA>20MA·기울기" in s or "기울기+" in s or "최적" in s or "역추세" in s or "횡보" in s or "하이브리드" in s or "방어" in s:
+        return "MA5_GT_MA20_SLOPE_POS"
+    if "5MA>20MA" in s:
+        return "MA5_GT_MA20"
+    return _normalize_hold_mode(fallback, True)
+
+
+def get_active_etf_model() -> dict:
+    """
+    서버에 영구 저장된 현재 운용 ETF 전략 모델을 조회합니다.
+    - etf_active_model.json이 없으면 DB model_swaps의 가장 최근 교체 저장 이력에서 자동 복원합니다.
+    - 브라우저 새로고침·재접속·타 기기에서도 적용한 모델(예: Model 20)이 영구 유지됩니다.
+    """
+    import json
+
+    os.makedirs(DATA_DIR, exist_ok=True)
+    if os.path.exists(ACTIVE_MODEL_CONFIG_PATH):
+        try:
+            with open(ACTIVE_MODEL_CONFIG_PATH, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            if isinstance(saved, dict) and saved.get("weights"):
+                w_norm = _parse_weights_str(saved.get("weights"))
+                saved["weights"] = {"w1": w_norm["w1"], "w5": w_norm["w5"], "w20": w_norm["w20"]}
+                saved["weights_pct"] = {"w1": w_norm["w1_pct"], "w5": w_norm["w5_pct"], "w20": w_norm["w20_pct"]}
+                saved["hold_mode"] = _normalize_hold_mode(saved.get("hold_mode"), True)
+                saved["criteria"] = saved.get("criteria") if saved.get("criteria") in ("sharpe", "momentum") else "sharpe"
+                saved["top_n"] = max(1, min(3, int(saved.get("top_n") or 1)))
+                saved["auto_switch_on_alert"] = bool(saved.get("auto_switch_on_alert", True))
+                return saved
+        except Exception as e:
+            print(f"[ETF Active Model] Read error: {e}")
+
+    # 파일이 없으면 model_swaps 최신 이력에서 복원 (기본값: Model 20 [-35/30/60])
+    model_id = 20
+    model_name = "Model 20 [최적하이브리드: 추세+역추세]"
+    w_norm = _parse_weights_str({"w1": -0.35, "w5": 0.30, "w20": 0.60})
+    hold_mode = "MA5_GT_MA20_SLOPE_POS"
+    criteria = "sharpe"
+    top_n = 1
+    updated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    try:
+        hist = get_model_swap_history()
+        if hist:
+            latest = hist[0]
+            to_m = str(latest.get("to_model") or "").strip()
+            to_w = latest.get("to_weights")
+            if to_m and to_w:
+                model_name = to_m
+                w_norm = _parse_weights_str(to_w)
+                hold_mode = _infer_hold_mode_from_model_name(to_m, "MA5_GT_MA20_SLOPE_POS")
+                criteria = latest.get("criteria") if latest.get("criteria") in ("sharpe", "momentum") else "sharpe"
+                top_n = max(1, min(3, int(latest.get("top_n") or 1)))
+                updated_at = str(latest.get("timestamp") or updated_at)
+                # model_id 파싱 (예: "Model 20 [...]")
+                import re
+                m_num = re.search(r"Model\s+(\d+)", to_m)
+                if m_num:
+                    model_id = int(m_num.group(1))
+    except Exception as e:
+        print(f"[ETF Active Model] History restore notice: {e}")
+
+    cfg = {
+        "model_id": model_id,
+        "model": model_name,
+        "weights": {"w1": w_norm["w1"], "w5": w_norm["w5"], "w20": w_norm["w20"]},
+        "weights_pct": {"w1": w_norm["w1_pct"], "w5": w_norm["w5_pct"], "w20": w_norm["w20_pct"]},
+        "hold_mode": hold_mode,
+        "criteria": criteria,
+        "top_n": top_n,
+        "auto_switch_on_alert": True,
+        "updated_at": updated_at,
+    }
+    try:
+        with open(ACTIVE_MODEL_CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+    return cfg
+
+
+def set_active_etf_model(
+    model_name: str,
+    weights,
+    hold_mode: str = None,
+    model_id: int = None,
+    criteria: str = None,
+    top_n: int = None,
+    auto_switch_on_alert: bool = None,
+) -> dict:
+    """
+    선택된 운용 모델을 서버(etf_active_model.json) 및 KIS 자동매매 설정(kis_etf_us_config.json)에 동시 영구 저장합니다.
+    """
+    import json
+    import re
+
+    cur = get_active_etf_model()
+    w_norm = _parse_weights_str(weights) if weights is not None else _parse_weights_str(cur.get("weights"))
+    use_name = str(model_name or cur.get("model") or "Model 20 [최적하이브리드: 추세+역추세]").strip()
+    if model_id is None:
+        m_num = re.search(r"Model\s+(\d+)", use_name)
+        use_id = int(m_num.group(1)) if m_num else int(cur.get("model_id") or 20)
+    else:
+        use_id = int(model_id)
+
+    use_hold = _normalize_hold_mode(
+        hold_mode if hold_mode is not None else _infer_hold_mode_from_model_name(use_name, cur.get("hold_mode", "MA5_GT_MA20_SLOPE_POS")),
+        True,
+    )
+    use_criteria = criteria if criteria in ("sharpe", "momentum") else cur.get("criteria", "sharpe")
+    use_top_n = max(1, min(3, int(top_n))) if top_n is not None else int(cur.get("top_n", 1))
+    use_auto_switch = bool(cur.get("auto_switch_on_alert", True)) if auto_switch_on_alert is None else bool(auto_switch_on_alert)
+
+    saved = {
+        "model_id": use_id,
+        "model": use_name,
+        "weights": {"w1": w_norm["w1"], "w5": w_norm["w5"], "w20": w_norm["w20"]},
+        "weights_pct": {"w1": w_norm["w1_pct"], "w5": w_norm["w5_pct"], "w20": w_norm["w20_pct"]},
+        "hold_mode": use_hold,
+        "criteria": use_criteria,
+        "top_n": use_top_n,
+        "auto_switch_on_alert": use_auto_switch,
+        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with open(ACTIVE_MODEL_CONFIG_PATH, "w", encoding="utf-8") as f:
+        json.dump(saved, f, ensure_ascii=False, indent=2)
+
+    # KIS 자동매매 설정(admin)에도 즉시 동기화하여 전략 화면과 자동주문 시그널이 100% 일치하도록 보장
+    try:
+        from kis_etf_us_trader import update_kis_etf_us_config
+        update_kis_etf_us_config(
+            {
+                "criteria": use_criteria,
+                "top_n": use_top_n,
+                "weights": saved["weights"],
+                "hold_mode": use_hold,
+                "active_model_id": use_id,
+                "active_model_name": use_name,
+            },
+            user_id="admin",
+        )
+    except Exception as e:
+        print(f"[ETF Active Model] KIS config sync notice: {e}")
+
+    return saved
+
+
+def evaluate_active_model_health(
+    criteria: str = None,
+    top_n: int = 1,
+    cash_threshold: float = 10.0,
+    allow_auto_switch: bool = False,
+) -> dict:
+    """
+    현재 영구 적용 중인 ETF 모델의 실전 성과 건강도 및 교체 사유(Replacement Triggers)를 진단합니다.
+    - 교체 사유 발생 시 경고 사유 목록(reasons)과 차기 최적 추천 모델(recommended_next_model)을 반환합니다.
+    - allow_auto_switch=True이고 auto_switch_on_alert=True이면 자동으로 차기 최적 모델로 스위칭 및 이력 저장을 수행합니다.
+    """
+    active_cfg = get_active_etf_model()
+    use_criteria = criteria if criteria in ("sharpe", "momentum") else active_cfg.get("criteria", "sharpe")
+    use_top_n = max(1, min(3, int(top_n or active_cfg.get("top_n", 1))))
+
+    models = run_bulk_simulation(criteria=use_criteria, top_n=use_top_n, cash_threshold=cash_threshold)
+    now_kst_str = (datetime.utcnow() + timedelta(hours=9)).strftime("%Y-%m-%d %H:%M:%S KST")
+
+    if not models:
+        return {
+            "active_model": active_cfg,
+            "needs_swap": False,
+            "severity": "OK",
+            "reasons": [],
+            "recommended_next_model": None,
+            "auto_switched": False,
+            "evaluated_at_kst": now_kst_str,
+        }
+
+    # 현재 저장된 활성 모델 정확 매칭 (model_id -> model명 -> weights+hold_mode)
+    cur_id = int(active_cfg.get("model_id") or 0)
+    cur_name = str(active_cfg.get("model") or "")
+    cur_hold = _normalize_hold_mode(active_cfg.get("hold_mode"), True)
+    cur_wp = active_cfg.get("weights_pct") or _parse_weights_str(active_cfg.get("weights"))
+    cw1 = float(cur_wp.get("w1", cur_wp.get("w1_pct", -35)))
+    cw5 = float(cur_wp.get("w5", cur_wp.get("w5_pct", 30)))
+    cw20 = float(cur_wp.get("w20", cur_wp.get("w20_pct", 60)))
+
+    cur_model_obj = next((m for m in models if int(m.get("model_id", 0)) == cur_id), None)
+    if cur_model_obj is None:
+        cur_model_obj = next((m for m in models if m.get("model") == cur_name), None)
+    if cur_model_obj is None:
+        cur_model_obj = next(
+            (
+                m for m in models
+                if m.get("hold_mode") == cur_hold
+                and abs(float(m["weights"]["w1"]) - cw1) <= 1.0
+                and abs(float(m["weights"]["w5"]) - cw5) <= 1.0
+                and abs(float(m["weights"]["w20"]) - cw20) <= 1.0
+            ),
+            None,
+        )
+    if cur_model_obj is None:
+        cur_model_obj = models[-1]
+
+    # 차기 후보 모델 종합 스코어링 (전체 샤프 45% + 최근3M 샤프 35% + 최근3M 수익률 안정성 20% - MDD 페널티)
+    def _rank_score(m):
+        sh_all = float(m.get("sharpe", 0.0))
+        sh_3m = float(m.get("sharpe_3m_to_now", 0.0))
+        ret_3m = float(m.get("ret_3m_to_now", m.get("ret_3m", 0.0)))
+        mdd_all = float(m.get("mdd", 0.0))
+        return (sh_all * 45.0) + (sh_3m * 25.0) + (ret_3m * 1.2) - (mdd_all * 0.8)
+
+    ranked_all = sorted(models, key=_rank_score, reverse=True)
+    candidates = [m for m in ranked_all if m.get("model_id") != cur_model_obj.get("model_id")]
+    best_next = candidates[0] if candidates else None
+
+    cur_ret_3m = float(cur_model_obj.get("ret_3m_to_now", cur_model_obj.get("ret_3m", 0.0)))
+    cur_sh_all = float(cur_model_obj.get("sharpe", 0.0))
+    cur_sh_3m = float(cur_model_obj.get("sharpe_3m_to_now", 0.0))
+    cur_mdd = float(cur_model_obj.get("mdd", 0.0))
+    cur_mdd_3m = float(cur_model_obj.get("mdd_3m_to_now", 0.0))
+
+    reasons = []
+    severity = "OK"
+
+    if cur_ret_3m <= -5.0:
+        reasons.append(f"최근 3개월 수익률 부진 ({cur_ret_3m:+.2f}% ≤ -5.0% 경보 기준)")
+        severity = "CRITICAL"
+    if cur_mdd >= 18.0 or cur_mdd_3m >= 12.0:
+        reasons.append(f"최대낙폭(MDD) 위험 한도 초과 (전체 -{cur_mdd:.1f}% / 최근3M -{cur_mdd_3m:.1f}%)")
+        severity = "CRITICAL"
+    if best_next is not None:
+        nxt_ret_3m = float(best_next.get("ret_3m_to_now", best_next.get("ret_3m", 0.0)))
+        nxt_sh_all = float(best_next.get("sharpe", 0.0))
+        nxt_sh_3m = float(best_next.get("sharpe_3m_to_now", 0.0))
+        if (nxt_ret_3m - cur_ret_3m) >= 6.0 and nxt_sh_all >= (cur_sh_all - 0.15):
+            reasons.append(
+                f"차기 후보({best_next['model']})가 최근 3개월 수익률에서 +{nxt_ret_3m - cur_ret_3m:.1f}%p 우위 (현재 {cur_ret_3m:+.1f}% vs 차기 {nxt_ret_3m:+.1f}%)"
+            )
+            if severity == "OK":
+                severity = "WARNING"
+        if cur_sh_3m < 0.0 and nxt_sh_3m >= 0.6 and nxt_sh_all >= cur_sh_all:
+            reasons.append(
+                f"최근 3개월 위험조정수익률 음전환 (현재 샤프 {cur_sh_3m:.2f} vs 차기 {best_next['model']} 샤프 {nxt_sh_3m:.2f})"
+            )
+            if severity == "OK":
+                severity = "WARNING"
+
+    needs_swap = len(reasons) > 0 and best_next is not None
+    auto_switched = False
+
+    if needs_swap and allow_auto_switch and bool(active_cfg.get("auto_switch_on_alert", True)):
+        try:
+            from_w = f"{cur_model_obj['weights']['w1']}/{cur_model_obj['weights']['w5']}/{cur_model_obj['weights']['w20']}"
+            to_w = f"{best_next['weights']['w1']}/{best_next['weights']['w5']}/{best_next['weights']['w20']}"
+            save_model_swap(
+                from_model=cur_model_obj["model"],
+                from_weights=from_w,
+                from_ret=cur_model_obj.get("total_ret", 0.0),
+                from_sharpe=cur_model_obj.get("sharpe", 0.0),
+                to_model=best_next["model"],
+                to_weights=to_w,
+                to_ret=best_next.get("total_ret", 0.0),
+                to_sharpe=best_next.get("sharpe", 0.0),
+                criteria=use_criteria,
+                top_n=use_top_n,
+            )
+            active_cfg = set_active_etf_model(
+                model_name=best_next["model"],
+                weights=best_next["weights"],
+                hold_mode=best_next.get("hold_mode", "MA5_GT_MA20_SLOPE_POS"),
+                model_id=best_next.get("model_id"),
+                criteria=use_criteria,
+                top_n=use_top_n,
+            )
+            auto_switched = True
+            print(f"[ETF Auto-Model-Switch] 🔄 교체사유 발생으로 자동 스위칭 완료: {cur_model_obj['model']} -> {best_next['model']} ({'; '.join(reasons)})", flush=True)
+        except Exception as sw_err:
+            print(f"[ETF Auto-Model-Switch] Error: {sw_err}")
+
+    def _slim_model(m):
+        if not m:
+            return None
+        return {
+            "model_id": m.get("model_id"),
+            "model": m.get("model"),
+            "strategy_type": m.get("strategy_type"),
+            "strategy_label": m.get("strategy_label"),
+            "hold_mode": m.get("hold_mode"),
+            "weights": m.get("weights"),
+            "total_ret": round(float(m.get("total_ret", 0.0)), 2),
+            "ret_3m": round(float(m.get("ret_3m_to_now", m.get("ret_3m", 0.0))), 2),
+            "ret_6m": round(float(m.get("ret_6m", 0.0)), 2),
+            "sharpe": round(float(m.get("sharpe", 0.0)), 2),
+            "sharpe_3m": round(float(m.get("sharpe_3m_to_now", 0.0)), 2),
+            "mdd": round(float(m.get("mdd", 0.0)), 2),
+            "mdd_3m": round(float(m.get("mdd_3m_to_now", 0.0)), 2),
+            "trade_count": int(m.get("trade_count", 0)),
+        }
+
+    cur_rank = next((idx + 1 for idx, m in enumerate(ranked_all) if m.get("model_id") == cur_model_obj.get("model_id")), 1)
+
+    return {
+        "active_model": active_cfg,
+        "active_metrics": _slim_model(cur_model_obj),
+        "active_rank": cur_rank,
+        "total_models": len(models),
+        "needs_swap": needs_swap,
+        "severity": severity,
+        "reasons": reasons,
+        "recommended_next_model": _slim_model(best_next),
+        "auto_switched": auto_switched,
+        "evaluated_at_kst": now_kst_str,
+    }
+
+
+def save_model_swap(from_model, from_weights, from_ret, from_sharpe, to_model, to_weights, to_ret, to_sharpe, criteria="sharpe", top_n=1, hold_mode=None, model_id=None):
     init_db()
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
@@ -1518,7 +1869,17 @@ def save_model_swap(from_model, from_weights, from_ret, from_sharpe, to_model, t
     ))
     conn.commit()
     conn.close()
-    return {"status": "success", "timestamp": ts}
+
+    # 교체 저장 시 서버 영구 활성 모델 + KIS 설정까지 동시 업데이트
+    active_saved = set_active_etf_model(
+        model_name=to_model,
+        weights=to_weights,
+        hold_mode=hold_mode,
+        model_id=model_id,
+        criteria=criteria,
+        top_n=top_n,
+    )
+    return {"status": "success", "timestamp": ts, "active_model": active_saved}
 
 
 def get_model_swap_history():

@@ -69,7 +69,18 @@ export default function ETFStrategyView({
   const [topN, setTopN] = useState<number>(1);
   
   // Use props if available, otherwise fallback to local state (for standalone usage if any)
-  const [localWeights, setLocalWeights] = useState({ w1: 0.5, w5: 0.3, w20: 0.2 });
+  const [localWeights, setLocalWeights] = useState({ w1: -0.35, w5: 0.3, w20: 0.6 });
+  const [holdMode, setHoldMode] = useState<'NONE' | 'MA5_GT_MA20' | 'MA5_GT_MA20_SLOPE_POS'>(() => {
+    if (typeof window !== 'undefined') {
+      const m = localStorage.getItem('etf_main_hold_mode');
+      if (m === 'NONE' || m === 'MA5_GT_MA20' || m === 'MA5_GT_MA20_SLOPE_POS') return m;
+    }
+    return 'MA5_GT_MA20_SLOPE_POS';
+  });
+  const [activeModelConfig, setActiveModelConfig] = useState<any>(null);
+  const [modelHealth, setModelHealth] = useState<any>(null);
+  const [autoSwitchOnAlert, setAutoSwitchOnAlert] = useState<boolean>(true);
+  const [switchingRecommended, setSwitchingRecommended] = useState<boolean>(false);
   
   const [showModelSwap, setShowModelSwap] = useState(false);
   const [modelsList, setModelsList] = useState<any[]>([]);
@@ -134,8 +145,43 @@ export default function ETFStrategyView({
     return null;
   };
 
+  const fetchActiveModelHealth = async (syncWeights: boolean = false) => {
+    try {
+      const res = await fetch(
+        `/api/etf/active-model?criteria=${criteria}&top_n=${topN}&cash_threshold=${cashThreshold}&include_health=true&t=${Date.now()}`,
+        { cache: 'no-store' }
+      );
+      if (res.ok) {
+        const json = await res.json();
+        const hd = json?.data;
+        if (hd) {
+          setModelHealth(hd);
+          if (hd.active_model) {
+            setActiveModelConfig(hd.active_model);
+            setAutoSwitchOnAlert(Boolean(hd.active_model.auto_switch_on_alert ?? true));
+            if (hd.active_model.hold_mode) {
+              const hm = hd.active_model.hold_mode as 'NONE' | 'MA5_GT_MA20' | 'MA5_GT_MA20_SLOPE_POS';
+              setHoldMode(hm);
+              setTrendHoldEnabled(hm !== 'NONE');
+            }
+            if (syncWeights && hd.active_model.weights) {
+              updateWeights({
+                w1: Number(hd.active_model.weights.w1),
+                w5: Number(hd.active_model.weights.w5),
+                w20: Number(hd.active_model.weights.w20),
+              });
+            }
+          }
+        }
+      }
+    } catch (e) {
+      console.error('Active model health fetch error:', e);
+    }
+  };
+
   useEffect(() => {
     fetchEtfHealth();
+    fetchActiveModelHealth(true);
   }, []);
 
   const handleEmergencyRepair = async (forceAll: boolean = false) => {
@@ -154,7 +200,7 @@ export default function ETFStrategyView({
       const w1 = Math.abs(activeWeights.w1) > 1 ? activeWeights.w1 / 100 : activeWeights.w1;
       const w5 = Math.abs(activeWeights.w5) > 1 ? activeWeights.w5 / 100 : activeWeights.w5;
       const w20 = Math.abs(activeWeights.w20) > 1 ? activeWeights.w20 / 100 : activeWeights.w20;
-      const q = `?criteria=${criteria}&top_n=${topN}&w1=${w1}&w5=${w5}&w20=${w20}&cash_threshold=${encodeURIComponent(cashThreshold)}&trend_hold_enabled=${trendHoldEnabled ? 'true' : 'false'}`;
+      const q = `?criteria=${criteria}&top_n=${topN}&w1=${w1}&w5=${w5}&w20=${w20}&cash_threshold=${encodeURIComponent(cashThreshold)}&trend_hold_enabled=${holdMode !== 'NONE' ? 'true' : 'false'}&hold_mode=${holdMode}`;
       const [sRes, simRes] = await Promise.all([
         fetch(`/api/etf/strategy${q}`, { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)),
         fetch(`/api/etf/simulation${q}`, { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)),
@@ -191,8 +237,9 @@ export default function ETFStrategyView({
   useEffect(() => {
     if (typeof window !== 'undefined') {
       localStorage.setItem('etf_trend_hold_enabled', String(trendHoldEnabled));
+      localStorage.setItem('etf_main_hold_mode', holdMode);
     }
-  }, [trendHoldEnabled]);
+  }, [trendHoldEnabled, holdMode]);
 
   const activeWeights = etfWeights || localWeights;
   const updateWeights = setEtfWeights || setLocalWeights;
@@ -394,7 +441,7 @@ export default function ETFStrategyView({
     try {
       await fetch('/api/etf/refresh-prices', { method: 'POST' });
       const ts = Date.now();
-      const query = `?criteria=${criteria}&top_n=${topN}&w1=${activeWeights.w1}&w5=${activeWeights.w5}&w20=${activeWeights.w20}&cash_threshold=${cashThreshold}&trend_hold_enabled=${trendHoldEnabled}&force_refresh=true&t=${ts}`;
+      const query = `?criteria=${criteria}&top_n=${topN}&w1=${activeWeights.w1}&w5=${activeWeights.w5}&w20=${activeWeights.w20}&cash_threshold=${cashThreshold}&trend_hold_enabled=${holdMode !== 'NONE'}&hold_mode=${holdMode}&force_refresh=true&t=${ts}`;
       const [stratRes, simRes] = await Promise.all([
         fetch(`/api/etf/strategy${query}`, { cache: 'no-store' }),
         fetch(`/api/etf/simulation${query}`, { cache: 'no-store' }),
@@ -467,33 +514,57 @@ export default function ETFStrategyView({
       .finally(() => setModelsLoading(false));
   }, [criteria, topN, cashThreshold, trendHoldEnabled]);
 
-  // Determine current active model matching activeWeights
+  // Determine current active model matching saved activeModelConfig -> model_id -> weights + holdMode
   const currentModel = useMemo(() => {
     if (!modelsList || modelsList.length === 0) return null;
     const w1_pct = Math.round(Math.abs(activeWeights.w1) > 1 ? activeWeights.w1 : activeWeights.w1 * 100);
     const w5_pct = Math.round(Math.abs(activeWeights.w5) > 1 ? activeWeights.w5 : activeWeights.w5 * 100);
     const w20_pct = Math.round(Math.abs(activeWeights.w20) > 1 ? activeWeights.w20 : activeWeights.w20 * 100);
 
-    const matched = modelsList.find((m: any) =>
+    // 1) 가중치 + holdMode 정확 매칭 우선
+    const exactMatch = modelsList.find((m: any) =>
+      m.hold_mode === holdMode &&
       Math.abs(m.weights.w1 - w1_pct) <= 1 &&
       Math.abs(m.weights.w5 - w5_pct) <= 1 &&
       Math.abs(m.weights.w20 - w20_pct) <= 1
     );
-    return matched || modelsList[0];
-  }, [modelsList, activeWeights]);
+    if (exactMatch) return exactMatch;
 
-  // Effective model comparison target (if selected in modal use selectedSwapModel, otherwise fallback to previousModel)
+    // 2) 서버 영구 저장 model_id / model명 매칭
+    if (activeModelConfig?.model_id) {
+      const byId = modelsList.find((m: any) => Number(m.model_id) === Number(activeModelConfig.model_id));
+      if (byId) return byId;
+    }
+
+    // 3) 가중치만 매칭
+    const byWeights = modelsList.find((m: any) =>
+      Math.abs(m.weights.w1 - w1_pct) <= 1 &&
+      Math.abs(m.weights.w5 - w5_pct) <= 1 &&
+      Math.abs(m.weights.w20 - w20_pct) <= 1
+    );
+    return byWeights || modelsList[modelsList.length - 1];
+  }, [modelsList, activeWeights, holdMode, activeModelConfig]);
+
+  // Effective model comparison target (if selected in modal use selectedSwapModel, otherwise recommended next model or previousModel)
   const displaySwapTarget = useMemo(() => {
-    if (selectedSwapModel) return selectedSwapModel;
+    if (selectedSwapModel && currentModel && selectedSwapModel.model !== currentModel.model) {
+      return selectedSwapModel;
+    }
+    if (modelHealth?.recommended_next_model && modelsList.length > 0) {
+      const rec = modelsList.find((m: any) => Number(m.model_id) === Number(modelHealth.recommended_next_model.model_id));
+      if (rec && (!currentModel || rec.model !== currentModel.model)) return rec;
+    }
     if (previousModel && currentModel && previousModel.model !== currentModel.model) return previousModel;
     if (modelsList.length > 1 && currentModel) {
-      return modelsList.find((m: any) => m.model !== currentModel.model) || modelsList[1];
+      return modelsList.find((m: any) => m.model !== currentModel.model) || modelsList[0];
     }
     return null;
-  }, [selectedSwapModel, previousModel, currentModel, modelsList]);
+  }, [selectedSwapModel, previousModel, currentModel, modelsList, modelHealth]);
 
   const { compareChartData, comparePeriodStats } = useMemo(() => {
-    const target = selectedSwapModel || displaySwapTarget;
+    const target = (selectedSwapModel && currentModel && selectedSwapModel.model !== currentModel.model)
+      ? selectedSwapModel
+      : displaySwapTarget;
     const defaultStats = {
       currRet: currentModel?.total_ret ?? 0,
       currSharpe: currentModel?.sharpe ?? 0,
@@ -558,17 +629,15 @@ export default function ETFStrategyView({
     const baseSwap = swapStrat[firstIdx] && swapStrat[firstIdx] > 0 ? swapStrat[firstIdx] : 100;
     const baseKospi = kospiSeries[firstIdx] && kospiSeries[firstIdx] > 0 ? kospiSeries[firstIdx] : 100;
 
-    const currKey = currentModel.model || '현재 모델';
-    const swapKey = target.model || '비교/교체 모델';
-
+    // Recharts는 dataKey에 대괄호([])가 들어가면 lodash 경로 파싱 오류가 나므로 고정 안전 키(currModelVal/swapModelVal) 사용
     const rows = indices.map((idx) => {
       const cVal = currStrat[idx] ? (currStrat[idx] / baseCurr) * 100 : 100;
       const sVal = swapStrat[idx] ? (swapStrat[idx] / baseSwap) * 100 : 100;
       const kVal = kospiSeries[idx] ? (kospiSeries[idx] / baseKospi) * 100 : 100;
       return {
         date: dates[idx],
-        [currKey]: Number(cVal.toFixed(2)),
-        [swapKey]: Number(sVal.toFixed(2)),
+        currModelVal: Number(cVal.toFixed(2)),
+        swapModelVal: Number(sVal.toFixed(2)),
         KOSPI: Number(kVal.toFixed(2)),
       };
     });
@@ -607,22 +676,25 @@ export default function ETFStrategyView({
     };
   }, [currentModel, selectedSwapModel, displaySwapTarget, period, simData]);
 
-  const handleApplyModelSwap = async () => {
-    if (!selectedSwapModel) return;
+  const handleApplyModelSwap = async (overrideTarget?: any) => {
+    const targetModel = overrideTarget || selectedSwapModel;
+    if (!targetModel) return;
     
-    const fromModelName = currentModel ? currentModel.model : '적용 모델';
-    const fromW = currentModel ? `${currentModel.weights.w1}/${currentModel.weights.w5}/${currentModel.weights.w20}` : `${activeWeights.w1*100}/${activeWeights.w5*100}/${activeWeights.w20*100}`;
+    const fromModelName = currentModel ? currentModel.model : (activeModelConfig?.model || '적용 모델');
+    const fromW = currentModel ? `${currentModel.weights.w1}/${currentModel.weights.w5}/${currentModel.weights.w20}` : `${Math.round(activeWeights.w1*100)}/${Math.round(activeWeights.w5*100)}/${Math.round(activeWeights.w20*100)}`;
     const fromRet = currentModel ? currentModel.total_ret : 0;
     const fromSharpe = currentModel ? currentModel.sharpe : 0;
 
-    const toModelName = selectedSwapModel.model;
-    const toW = `${selectedSwapModel.weights.w1}/${selectedSwapModel.weights.w5}/${selectedSwapModel.weights.w20}`;
-    const toRet = selectedSwapModel.total_ret;
-    const toSharpe = selectedSwapModel.sharpe;
+    const toModelName = targetModel.model;
+    const toW = `${targetModel.weights.w1}/${targetModel.weights.w5}/${targetModel.weights.w20}`;
+    const toRet = targetModel.total_ret;
+    const toSharpe = targetModel.sharpe;
+    const toHoldMode = (targetModel.hold_mode || 'MA5_GT_MA20_SLOPE_POS') as 'NONE' | 'MA5_GT_MA20' | 'MA5_GT_MA20_SLOPE_POS';
 
-    // 1. Save to Backend DB
+    setSwitchingRecommended(true);
+    // 1. Save to Backend DB + Permanent Active Model + KIS Config
     try {
-      await fetch('/api/etf/save-model-swap', {
+      const res = await fetch('/api/etf/save-model-swap', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -635,9 +707,17 @@ export default function ETFStrategyView({
           to_ret: toRet,
           to_sharpe: toSharpe,
           criteria: criteria,
-          top_n: topN
+          top_n: topN,
+          hold_mode: toHoldMode,
+          model_id: targetModel.model_id,
         })
       });
+      if (res.ok) {
+        const savedJson = await res.json();
+        if (savedJson?.active_model) {
+          setActiveModelConfig(savedJson.active_model);
+        }
+      }
       fetchSwapHistory();
     } catch (err) {
       console.error('Failed to save model swap:', err);
@@ -648,18 +728,46 @@ export default function ETFStrategyView({
       setPreviousModel({ ...currentModel });
     }
 
-    // 3. Update weights
+    // 3. Update weights & holdMode permanently
     const normWeights = {
-      w1: Math.abs(selectedSwapModel.weights.w1) > 1 ? selectedSwapModel.weights.w1 / 100 : selectedSwapModel.weights.w1,
-      w5: Math.abs(selectedSwapModel.weights.w5) > 1 ? selectedSwapModel.weights.w5 / 100 : selectedSwapModel.weights.w5,
-      w20: Math.abs(selectedSwapModel.weights.w20) > 1 ? selectedSwapModel.weights.w20 / 100 : selectedSwapModel.weights.w20,
+      w1: Math.abs(targetModel.weights.w1) > 1 ? targetModel.weights.w1 / 100 : targetModel.weights.w1,
+      w5: Math.abs(targetModel.weights.w5) > 1 ? targetModel.weights.w5 / 100 : targetModel.weights.w5,
+      w20: Math.abs(targetModel.weights.w20) > 1 ? targetModel.weights.w20 / 100 : targetModel.weights.w20,
     };
+    setHoldMode(toHoldMode);
+    setTrendHoldEnabled(toHoldMode !== 'NONE');
     updateWeights(normWeights);
     setShowModelSwap(false);
+    await fetchActiveModelHealth(false);
+    setSwitchingRecommended(false);
 
     // 4. Show Notification Toast
-    setToastMessage(`✅ 모델이 성공적으로 저장 및 교체되었습니다! (${fromModelName} ➔ ${toModelName})`);
-    setTimeout(() => setToastMessage(null), 4000);
+    setToastMessage(`✅ 모델이 서버에 영구 저장 및 교체되었습니다! 새로 로그인해도 유지됩니다. (${fromModelName} ➔ ${toModelName})`);
+    setTimeout(() => setToastMessage(null), 5000);
+  };
+
+  const handleToggleAutoSwitch = async () => {
+    const nextVal = !autoSwitchOnAlert;
+    setAutoSwitchOnAlert(nextVal);
+    try {
+      const res = await fetch('/api/etf/active-model', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ auto_switch_on_alert: nextVal }),
+      });
+      if (res.ok) {
+        const json = await res.json();
+        if (json?.data) setModelHealth(json.data);
+      }
+      setToastMessage(
+        nextVal
+          ? '🤖 교체 사유 발생 시 차기 최우수 모델 자동 스위칭이 활성화되었습니다.'
+          : '⏸️ 자동 모델 스위칭이 해제되었습니다. (경고문만 표시 후 수동 교체)'
+      );
+      setTimeout(() => setToastMessage(null), 4000);
+    } catch (e) {
+      console.error('Failed to toggle auto switch:', e);
+    }
   };
 
 
@@ -708,7 +816,7 @@ export default function ETFStrategyView({
       if (isInitial && data.length === 0) setLoading(true);
       try {
         const ts = Date.now();
-        const query = `?criteria=${criteria}&top_n=${topN}&w1=${activeWeights.w1}&w5=${activeWeights.w5}&w20=${activeWeights.w20}&cash_threshold=${cashThreshold}&trend_hold_enabled=${trendHoldEnabled}&t=${ts}`;
+        const query = `?criteria=${criteria}&top_n=${topN}&w1=${activeWeights.w1}&w5=${activeWeights.w5}&w20=${activeWeights.w20}&cash_threshold=${cashThreshold}&trend_hold_enabled=${holdMode !== 'NONE'}&hold_mode=${holdMode}&t=${ts}`;
         const [stratRes, simRes] = await Promise.allSettled([
           fetchWithRetry(`/api/etf/strategy${query}`, 2),
           fetchWithRetry(`/api/etf/simulation${query}`, 2)
@@ -753,7 +861,7 @@ export default function ETFStrategyView({
       isMounted = false;
       if (pollInterval) clearInterval(pollInterval);
     };
-  }, [criteria, topN, activeWeights, cashThreshold, trendHoldEnabled]);
+  }, [criteria, topN, activeWeights, cashThreshold, trendHoldEnabled, holdMode]);
 
 
 
@@ -844,11 +952,22 @@ export default function ETFStrategyView({
       });
     }
 
-    return filteredData.map((d: any) => {
+    const budgetKrwForChart = Math.max(100000, Number(kisOrderBudgetKrw) || 50000000);
+    let runningChartCumPnl = 0;
+    return filteredData.map((d: any, idx: number) => {
+      const prevOrig = idx > 0 ? filteredData[idx - 1].originalStrategy : d.originalStrategy;
+      const dailyRetPct = idx === 0 || !prevOrig ? 0 : ((d.originalStrategy - prevOrig) / prevOrig) * 100;
+      const dailyPnlKrw = Math.round(budgetKrwForChart * (dailyRetPct / 100));
+      runningChartCumPnl += dailyPnlKrw;
+      const cumRetPct = baseStrategy > 0 ? ((d.originalStrategy / baseStrategy) - 1) * 100 : 0;
       const newPoint: any = {
         date: d.date,
         Selected: d.Selected,
-        Strategy: (d.originalStrategy / baseStrategy) * 100
+        Strategy: (d.originalStrategy / baseStrategy) * 100,
+        dailyRetPct: Number(dailyRetPct.toFixed(2)),
+        dailyPnlKrw,
+        cumRetPct: Number(cumRetPct.toFixed(2)),
+        cumPnlKrw: runningChartCumPnl,
       };
       Object.keys(baseEtfs).forEach(ticker => {
         if (baseEtfs[ticker] > 0) {
@@ -868,7 +987,7 @@ export default function ETFStrategyView({
       });
       return newPoint;
     });
-  }, [simData, period]);
+  }, [simData, period, kisOrderBudgetKrw]);
 
   const referenceAreas = useMemo(() => {
     if (!chartData || chartData.length === 0) return [];
@@ -1168,10 +1287,29 @@ export default function ETFStrategyView({
         typeof ma20Entry.value === 'number' &&
         ma5Entry.value > ma20Entry.value &&
         (slope5Val == null || Number(slope5Val) >= 0);
+      const dRet = typeof rowData.dailyRetPct === 'number' ? rowData.dailyRetPct : null;
+      const dPnl = typeof rowData.dailyPnlKrw === 'number' ? rowData.dailyPnlKrw : null;
+      const cPnl = typeof rowData.cumPnlKrw === 'number' ? rowData.cumPnlKrw : null;
+      const cRet = typeof rowData.cumRetPct === 'number' ? rowData.cumRetPct : null;
       return (
         <div className="bg-gray-900 border border-gray-700 p-3 rounded shadow-lg text-sm z-50 relative">
           <p className="font-bold mb-1 text-white">{label}</p>
-          <p className="text-yellow-400 font-bold mb-2">선택된 ETF: {selected}</p>
+          {currentModel && (
+            <p className="text-indigo-300 text-xs font-bold mb-1">📌 적용 모델: {currentModel.model}</p>
+          )}
+          <p className="text-yellow-400 font-bold mb-1.5">선택된 ETF: {selected}</p>
+          {dPnl !== null && dRet !== null && (
+            <div className="mb-2 pb-1.5 border-b border-gray-700 text-xs font-mono space-y-0.5">
+              <p className={dPnl >= 0 ? 'text-emerald-300 font-bold' : 'text-rose-400 font-bold'}>
+                일일 손익: {dPnl >= 0 ? '+' : ''}{dPnl.toLocaleString()}원 ({dRet >= 0 ? '+' : ''}{dRet.toFixed(2)}%)
+              </p>
+              {cPnl !== null && cRet !== null && (
+                <p className={cPnl >= 0 ? 'text-sky-300 font-bold' : 'text-rose-400 font-bold'}>
+                  구간 누적: {cPnl >= 0 ? '+' : ''}{cPnl.toLocaleString()}원 ({cRet >= 0 ? '+' : ''}{cRet.toFixed(2)}%)
+                </p>
+              )}
+            </div>
+          )}
           {payload.map((entry: any, index: number) => (
             <p key={`item-${index}`} style={{ color: entry.color }} className={entry.dataKey === 'Strategy' ? 'font-bold' : ''}>
               {entry.name}: {typeof entry.value === 'number' ? entry.value.toFixed(2) : entry.value}
@@ -1303,6 +1441,109 @@ export default function ETFStrategyView({
         </div>
       )}
 
+      {/* 📌 영구 저장 활성 모델 운용 현황 & 교체 사유 실시간 경보·차기 모델 스위칭 배너 */}
+      {modelHealth && (
+        <div
+          className={`rounded-xl p-3.5 sm:p-4 border-2 shadow-xl space-y-2.5 ${
+            modelHealth.needs_swap
+              ? modelHealth.severity === 'CRITICAL'
+                ? 'bg-gradient-to-r from-rose-950/95 via-red-950/85 to-amber-950/80 border-rose-400'
+                : 'bg-gradient-to-r from-amber-950/95 via-yellow-950/80 to-slate-950 border-amber-400'
+              : 'bg-gradient-to-r from-slate-900 via-indigo-950/70 to-emerald-950/50 border-emerald-500/60'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                className={`px-2.5 py-1 rounded-full text-xs font-extrabold ${
+                  modelHealth.needs_swap
+                    ? 'bg-rose-600 text-white animate-pulse'
+                    : 'bg-emerald-600 text-white'
+                }`}
+              >
+                {modelHealth.needs_swap ? '🚨 모델 교체 사유 발생 (경고)' : '🔒 영구 저장 모델 정상 운용중'}
+              </span>
+              <span className="text-sm font-extrabold text-white">
+                {activeModelConfig?.model || currentModel?.model || 'Model 20'}
+              </span>
+              <span className="px-2 py-0.5 rounded bg-black/40 border border-indigo-400/50 text-indigo-200 font-mono text-xs font-bold">
+                비중 {activeModelConfig?.weights_pct?.w1 ?? currentModel?.weights?.w1 ?? -35}/
+                {activeModelConfig?.weights_pct?.w5 ?? currentModel?.weights?.w5 ?? 30}/
+                {activeModelConfig?.weights_pct?.w20 ?? currentModel?.weights?.w20 ?? 60}%
+              </span>
+              {modelHealth.active_metrics && (
+                <span className="text-xs font-mono text-slate-200">
+                  20개 중 <strong className="text-amber-300">#{modelHealth.active_rank}위</strong> · 전체샤프{' '}
+                  <strong className="text-emerald-300">{modelHealth.active_metrics.sharpe}</strong> · 최근3M{' '}
+                  <strong className={modelHealth.active_metrics.ret_3m >= 0 ? 'text-emerald-300' : 'text-rose-400'}>
+                    {modelHealth.active_metrics.ret_3m >= 0 ? '+' : ''}
+                    {modelHealth.active_metrics.ret_3m}%
+                  </strong>{' '}
+                  · MDD <strong className="text-pink-300">-{modelHealth.active_metrics.mdd}%</strong>
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleToggleAutoSwitch}
+                className={`px-3 py-1.5 rounded-lg text-xs font-extrabold border cursor-pointer transition ${
+                  autoSwitchOnAlert
+                    ? 'bg-indigo-700 hover:bg-indigo-600 border-indigo-400 text-white'
+                    : 'bg-slate-800 hover:bg-slate-700 border-slate-600 text-slate-300'
+                }`}
+              >
+                {autoSwitchOnAlert ? '🤖 교체사유 시 차기모델 자동스위칭 ON' : '⏸️ 교체사유 자동스위칭 OFF (경고만)'}
+              </button>
+              {modelHealth.recommended_next_model && (
+                <button
+                  type="button"
+                  disabled={switchingRecommended}
+                  onClick={() => {
+                    const recFull = modelsList.find(
+                      (m: any) => Number(m.model_id) === Number(modelHealth.recommended_next_model.model_id)
+                    );
+                    handleApplyModelSwap(recFull || modelHealth.recommended_next_model);
+                  }}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-extrabold border shadow cursor-pointer ${
+                    modelHealth.needs_swap
+                      ? 'bg-amber-500 hover:bg-amber-400 border-yellow-200 text-slate-950 animate-pulse'
+                      : 'bg-slate-800 hover:bg-slate-700 border-slate-600 text-sky-200'
+                  }`}
+                >
+                  {switchingRecommended
+                    ? '⏳ 스위칭 저장 중...'
+                    : `⚡ 차기 추천(${modelHealth.recommended_next_model.model})으로 스위칭`}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {modelHealth.needs_swap && Array.isArray(modelHealth.reasons) && modelHealth.reasons.length > 0 ? (
+            <div className="bg-black/40 border border-rose-500/50 rounded-lg p-2.5 text-xs space-y-1">
+              <div className="font-extrabold text-amber-300">
+                ⚠️ 교체 경고 사유 (차기 추천: {modelHealth.recommended_next_model?.model} · 샤프 {modelHealth.recommended_next_model?.sharpe} · 최근3M {modelHealth.recommended_next_model?.ret_3m >= 0 ? '+' : ''}{modelHealth.recommended_next_model?.ret_3m}%):
+              </div>
+              {modelHealth.reasons.map((rs: string, rIdx: number) => (
+                <div key={rIdx} className="text-rose-200 font-semibold">• {rs}</div>
+              ))}
+            </div>
+          ) : (
+            <div className="text-[11px] text-emerald-200/90 flex flex-wrap items-center justify-between gap-2">
+              <span>
+                ✅ 현재 영구 저장 모델({activeModelConfig?.model || currentModel?.model})은 새로 로그인해도 그대로 유지되며, 교체 사유(최근 3M -5% 이하 · MDD 한도 초과 · 차기 모델 대비 +6%p 이상 열세) 발생 시 즉시 경고 후 차기 모델로 스위칭됩니다.
+              </span>
+              {modelHealth.recommended_next_model && (
+                <span className="font-mono text-slate-300">
+                  차기 대기 1순위: <strong className="text-sky-300">{modelHealth.recommended_next_model.model}</strong> (샤프 {modelHealth.recommended_next_model.sharpe})
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
       <div className="flex flex-col sm:flex-row justify-center items-center gap-3 mb-4 sm:mb-6 flex-wrap">
         {/* 단일 1종목(100%) 집중 배지 (2종목·3종목 선택 삭제) */}
         <div className="bg-gray-800 px-3 py-2 rounded-lg flex items-center gap-2 shadow-lg border border-teal-500/40">
@@ -1315,7 +1556,13 @@ export default function ETFStrategyView({
         {/* 5MA·20MA 정배열 기울기(+) 포지션 유지 & 급등 스위칭 억제 토글 */}
         <button
           type="button"
-          onClick={() => setTrendHoldEnabled((prev) => !prev)}
+          onClick={() => {
+            setTrendHoldEnabled((prev) => {
+              const next = !prev;
+              setHoldMode(next ? 'MA5_GT_MA20_SLOPE_POS' : 'NONE');
+              return next;
+            });
+          }}
           title="5일 이동평균선이 20일 이동평균선 위에 있고 두 선의 기울기가 모두 플러스(+)이면 보유 포지션을 계속 유지하도록 스코어링 가점을 부여하고, 급등 종목 스위칭 변동성 위험을 억제합니다."
           className={`px-3 py-2 rounded-lg text-xs sm:text-sm font-extrabold border transition-all shadow-lg cursor-pointer flex items-center gap-1.5 ${
             trendHoldEnabled
@@ -1976,8 +2223,8 @@ export default function ETFStrategyView({
                                   name,
                                 ]}
                               />
-                              <Line type="monotone" dataKey={currentModel.model} name={`[현재] ${currentModel.model}`} stroke="#818cf8" strokeWidth={2.5} dot={false} />
-                              <Line type="monotone" dataKey={selectedSwapModel.model} name={`[교체] ${selectedSwapModel.model}`} stroke="#fbbf24" strokeWidth={2.5} dot={false} />
+                              <Line type="monotone" dataKey="currModelVal" name={`[현재] ${currentModel.model}`} stroke="#818cf8" strokeWidth={2.5} dot={false} />
+                              <Line type="monotone" dataKey="swapModelVal" name={`[교체] ${selectedSwapModel.model}`} stroke="#fbbf24" strokeWidth={2.5} dot={false} />
                               <Line type="monotone" dataKey="KOSPI" name="[벤치마크] KOSPI 지수" stroke="#10b981" strokeWidth={2} strokeDasharray="5 5" dot={false} />
                             </LineChart>
                           </ResponsiveContainer>
@@ -2012,7 +2259,7 @@ export default function ETFStrategyView({
                   </button>
                   <button
                     disabled={!selectedSwapModel}
-                    onClick={handleApplyModelSwap}
+                    onClick={() => handleApplyModelSwap()}
                     className="flex-1 sm:flex-none px-6 py-2.5 bg-gradient-to-r from-blue-600 via-emerald-600 to-teal-600 hover:from-blue-500 hover:to-teal-500 text-white rounded-xl text-sm font-extrabold shadow-xl transition-all disabled:opacity-50 active:scale-95 flex items-center justify-center gap-2 border border-emerald-400/40 cursor-pointer"
                   >
                     <span>💾</span>
@@ -2811,7 +3058,7 @@ export default function ETFStrategyView({
                   <Legend />
                   <Line 
                     type="monotone" 
-                    dataKey={currentModel.model} 
+                    dataKey="currModelVal" 
                     name={`[교체 전/현재] ${currentModel.model}`} 
                     stroke="#818cf8" 
                     strokeWidth={3} 
@@ -2819,7 +3066,7 @@ export default function ETFStrategyView({
                   />
                   <Line 
                     type="monotone" 
-                    dataKey={displaySwapTarget.model} 
+                    dataKey="swapModelVal" 
                     name={`[교체 후/비교] ${displaySwapTarget.model}`} 
                     stroke="#fbbf24" 
                     strokeWidth={3} 
@@ -2896,23 +3143,55 @@ export default function ETFStrategyView({
 
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
         <div className="bg-gray-800 p-4 rounded-lg shadow-lg border border-gray-700">
-          <div className="flex flex-col md:flex-row justify-between items-center mb-4">
-            <h3 className="text-xl font-bold">📈 모멘텀 스위칭 전략 백테스트 (Base = 100)</h3>
-            <div className="flex flex-wrap gap-1 mt-3 md:mt-0 bg-gray-900 p-1 rounded-lg w-full md:w-auto">
-              {periodOptions.map(p => (
-                <button
-                  key={p}
-                  onClick={() => setPeriod(p)}
-                  className={`flex-1 md:flex-none px-2.5 py-1.5 md:py-1 text-xs md:text-sm font-bold rounded-md transition-colors whitespace-nowrap ${
-                    period === p 
-                      ? 'bg-blue-600 text-white shadow' 
-                      : 'text-gray-400 hover:text-white hover:bg-gray-700'
-                  }`}
-                >
-                  {p}
-                </button>
-              ))}
+          <div className="flex flex-col gap-2 mb-4">
+            <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-2">
+              <h3 className="text-xl font-bold flex flex-wrap items-center gap-2">
+                <span>📈 모멘텀 스위칭 전략 백테스트 (Base = 100)</span>
+                {currentModel && (
+                  <span className="text-xs font-mono px-2.5 py-0.5 rounded-full bg-indigo-950 border border-indigo-400/60 text-indigo-200 font-extrabold">
+                    📌 {currentModel.model} ({currentModel.weights.w1}/{currentModel.weights.w5}/{currentModel.weights.w20}%)
+                  </span>
+                )}
+              </h3>
+              <div className="flex flex-wrap gap-1 bg-gray-900 p-1 rounded-lg w-full md:w-auto">
+                {periodOptions.map(p => (
+                  <button
+                    key={p}
+                    onClick={() => setPeriod(p)}
+                    className={`flex-1 md:flex-none px-2.5 py-1.5 md:py-1 text-xs md:text-sm font-bold rounded-md transition-colors whitespace-nowrap ${
+                      period === p 
+                        ? 'bg-blue-600 text-white shadow' 
+                        : 'text-gray-400 hover:text-white hover:bg-gray-700'
+                    }`}
+                  >
+                    {p}
+                  </button>
+                ))}
+              </div>
             </div>
+            {etfTradingLedgerRows.length > 0 && (() => {
+              const latestActiveRow = etfTradingLedgerRows.find((r: any) => r.dailyPnlKrw !== 0) || etfTradingLedgerRows[0];
+              const latestTopRow = etfTradingLedgerRows[0];
+              return (
+                <div className="flex flex-wrap items-center gap-2 text-xs font-mono bg-gray-900/90 border border-gray-700 rounded-lg px-3 py-2">
+                  <span className="text-gray-400">
+                    최신 일일손익 ({latestActiveRow.date}):
+                  </span>
+                  <span className={`font-extrabold ${latestActiveRow.dailyPnlKrw >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                    {latestActiveRow.dailyPnlKrw >= 0 ? '+' : ''}{Number(latestActiveRow.dailyPnlKrw).toLocaleString()}원 ({latestActiveRow.dailyRetPct >= 0 ? '+' : ''}{latestActiveRow.dailyRetPct.toFixed(2)}%)
+                  </span>
+                  <span className="text-gray-600">|</span>
+                  <span className="text-gray-400">구간 누적손익 ({period}):</span>
+                  <span className={`font-extrabold ${latestTopRow.cumPnlKrw >= 0 ? 'text-amber-300' : 'text-rose-400'}`}>
+                    {latestTopRow.cumPnlKrw >= 0 ? '+' : ''}{Number(latestTopRow.cumPnlKrw).toLocaleString()}원 ({latestTopRow.cumRetPct >= 0 ? '+' : ''}{latestTopRow.cumRetPct.toFixed(2)}%)
+                  </span>
+                  <span className="text-gray-600">|</span>
+                  <span className="text-sky-300 font-bold">
+                    보유포지션: {latestTopRow.targetEtf}
+                  </span>
+                </div>
+              );
+            })()}
           </div>
           
           {chartData.length > 0 ? (

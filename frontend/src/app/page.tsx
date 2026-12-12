@@ -128,7 +128,57 @@ export default function Home() {
     }
   }, [isAuthenticated, permissionsLoaded, isAdmin, menuPermissions, activeTab]);
   const [selectedTetrisSector, setSelectedTetrisSector] = useState<string>('ALL');
-  const [etfWeights, setEtfWeights] = useState({ w1: 0.5, w5: 0.3, w20: 0.2 });
+  const [etfWeights, setEtfWeights] = useState(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const saved = localStorage.getItem('etf_active_model_weights_v1');
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          if (parsed && typeof parsed.w1 === 'number' && typeof parsed.w5 === 'number' && typeof parsed.w20 === 'number') {
+            return parsed;
+          }
+        }
+      } catch {}
+    }
+    return { w1: -0.35, w5: 0.3, w20: 0.6 };
+  });
+
+  // 서버에 영구 저장된 ETF 활성 모델(예: Model 20)을 로그인·새로고침 시 자동 복원
+  useEffect(() => {
+    let active = true;
+    fetch('/api/etf/active-model?include_health=false', { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json) => {
+        const act = json?.data?.active_model;
+        if (active && act?.weights) {
+          const nw = {
+            w1: Number(act.weights.w1),
+            w5: Number(act.weights.w5),
+            w20: Number(act.weights.w20),
+          };
+          setEtfWeights(nw);
+          try {
+            localStorage.setItem('etf_active_model_weights_v1', JSON.stringify(nw));
+            if (act.hold_mode) {
+              localStorage.setItem('etf_main_hold_mode', String(act.hold_mode));
+              localStorage.setItem('etf_trend_hold_enabled', String(act.hold_mode !== 'NONE'));
+            }
+          } catch {}
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [isAuthenticated]);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined' && etfWeights) {
+      try {
+        localStorage.setItem('etf_active_model_weights_v1', JSON.stringify(etfWeights));
+      } catch {}
+    }
+  }, [etfWeights]);
   const [globalSearchTicker, setGlobalSearchTicker] = useState("");
   const [stocks, setStocks] = useState<any[]>([]);
   const [globalData, setGlobalData] = useState<any>({ indices: [], stocks: [] });

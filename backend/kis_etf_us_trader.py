@@ -311,7 +311,10 @@ def get_kis_etf_us_config(user_id: str = "admin") -> Dict[str, Any]:
         "reserved_at_kst": "",
         "criteria": "sharpe",
         "top_n": 1,
-        "weights": {"w1": 0.5, "w5": 0.3, "w20": 0.2},
+        "weights": {"w1": -0.35, "w5": 0.30, "w20": 0.60},
+        "hold_mode": "MA5_GT_MA20_SLOPE_POS",
+        "active_model_id": 20,
+        "active_model_name": "Model 20 [최적하이브리드: 추세+역추세]",
         "last_auto_traded_us_date": "",
         "default_100_migrated": True,
         "default_50m_krw_migrated": True,
@@ -357,6 +360,19 @@ def get_kis_etf_us_config(user_id: str = "admin") -> Dict[str, Any]:
         default_cfg["broker_code"] = broker_code
         default_cfg["broker_name"] = broker_name
         default_cfg["account_nickname"] = account_nickname
+        # 서버에 영구 저장된 활성 모델(etf_active_model.json)과 admin KIS 설정의 weights/hold_mode 항상 동기화
+        try:
+            from etf_strategy import get_active_etf_model
+            act = get_active_etf_model()
+            if act and isinstance(act.get("weights"), dict):
+                default_cfg["weights"] = act["weights"]
+                default_cfg["hold_mode"] = act.get("hold_mode", "MA5_GT_MA20_SLOPE_POS")
+                default_cfg["active_model_id"] = act.get("model_id", 20)
+                default_cfg["active_model_name"] = act.get("model", "Model 20 [최적하이브리드: 추세+역추세]")
+                if act.get("criteria") in ("sharpe", "momentum"):
+                    default_cfg["criteria"] = act["criteria"]
+        except Exception:
+            pass
 
     try:
         default_cfg["order_budget_krw"] = max(
@@ -456,12 +472,18 @@ def update_kis_etf_us_config(updates: Dict[str, Any], user_id: str = "admin") ->
         cfg["top_n"] = max(1, min(3, int(updates["top_n"])))
     if "weights" in updates and isinstance(updates["weights"], dict):
         w = updates["weights"]
-        w1 = float(w.get("w1", 0.5))
-        w5 = float(w.get("w5", 0.3))
-        w20 = float(w.get("w20", 0.2))
-        if w1 > 1 or w5 > 1 or w20 > 1:
+        w1 = float(w.get("w1", -0.35))
+        w5 = float(w.get("w5", 0.30))
+        w20 = float(w.get("w20", 0.60))
+        if abs(w1) > 1 or abs(w5) > 1 or abs(w20) > 1:
             w1, w5, w20 = w1 / 100.0, w5 / 100.0, w20 / 100.0
         cfg["weights"] = {"w1": round(w1, 4), "w5": round(w5, 4), "w20": round(w20, 4)}
+    if "hold_mode" in updates and updates["hold_mode"]:
+        cfg["hold_mode"] = str(updates["hold_mode"]).strip().upper()
+    if "active_model_id" in updates and updates["active_model_id"] is not None:
+        cfg["active_model_id"] = int(updates["active_model_id"])
+    if "active_model_name" in updates and updates["active_model_name"]:
+        cfg["active_model_name"] = str(updates["active_model_name"]).strip()
     if "last_auto_traded_us_date" in updates:
         cfg["last_auto_traded_us_date"] = str(updates["last_auto_traded_us_date"])
     cfg["default_100_migrated"] = True
@@ -612,10 +634,11 @@ def get_current_etf_signal(
     cfg = get_kis_etf_us_config(user_id=uid)
     use_criteria = criteria or cfg.get("criteria", "sharpe")
     use_top_n = top_n if top_n is not None else int(cfg.get("top_n", 1))
-    w_cfg = cfg.get("weights", {"w1": 0.5, "w5": 0.3, "w20": 0.2})
-    use_w1 = w1 if w1 is not None else float(w_cfg.get("w1", 0.5))
-    use_w5 = w5 if w5 is not None else float(w_cfg.get("w5", 0.3))
-    use_w20 = w20 if w20 is not None else float(w_cfg.get("w20", 0.2))
+    w_cfg = cfg.get("weights", {"w1": -0.35, "w5": 0.30, "w20": 0.60})
+    use_w1 = w1 if w1 is not None else float(w_cfg.get("w1", -0.35))
+    use_w5 = w5 if w5 is not None else float(w_cfg.get("w5", 0.30))
+    use_w20 = w20 if w20 is not None else float(w_cfg.get("w20", 0.60))
+    use_hold_mode = str(cfg.get("hold_mode") or "MA5_GT_MA20_SLOPE_POS")
     budget_krw = int(
         order_budget_krw
         if (order_budget_krw is not None and int(order_budget_krw) > 0)
@@ -629,8 +652,9 @@ def get_current_etf_signal(
         w1=use_w1,
         w5=use_w5,
         w20=use_w20,
-        trend_hold_enabled=True,
+        trend_hold_enabled=(use_hold_mode != "NONE"),
         held_tickers=held_tickers,
+        hold_mode=use_hold_mode,
     )
     valid_items = [
         it for it in ranked[:use_top_n]
@@ -1614,9 +1638,14 @@ def run_scheduled_us_market_close_etf_rotation(user_id: str = "admin") -> Dict[s
     if et_now.weekday() >= 5:
         return {"success": True, "skipped": True, "reason": "미국장 주말 휴장"}
 
-    # ★ 자동매매 실행 직전 11개 ETF 시세 무결성 자동 점검 & 오염 발견 시 즉시 복구 (미복구 시 잘못된 스위칭 주문 원천 차단)
+    # ★ 자동매매 실행 직전 1) 시세 무결성 자동 점검 & 2) 활성 모델 교체 사유 발생 시 차기 모델 자동 스위칭 점검
     try:
-        from etf_strategy import audit_etf_prices_health, repair_corrupted_etf_prices, sync_live_etf_prices
+        from etf_strategy import (
+            audit_etf_prices_health,
+            evaluate_active_model_health,
+            repair_corrupted_etf_prices,
+            sync_live_etf_prices,
+        )
         health = audit_etf_prices_health()
         if not health.get("healthy", True):
             print(f"[KIS_ETF_US] ⚠️ 주문 직전 시세 오염 감지({health.get('corrupted_tickers')}) → 자동 응급복구 실행", flush=True)
@@ -1627,8 +1656,10 @@ def run_scheduled_us_market_close_etf_rotation(user_id: str = "admin") -> Dict[s
                 return {"success": False, "skipped": True, "reason": msg, "remaining_issues": rep["remaining_issues"]}
         else:
             sync_live_etf_prices(force=True)
+        # 교체 사유 발생 + 자동 스위칭 ON이면 차기 추천 모델로 자동 전환 후 주문 신호 산출
+        evaluate_active_model_health(allow_auto_switch=True)
     except Exception as e:
-        print(f"[KIS_ETF_US] 미국장 마감 10분 전(15:50 ET) ETF 가격 점검/갱신 참고: {e}")
+        print(f"[KIS_ETF_US] 미국장 마감 10분 전(15:50 ET) ETF 가격/모델 점검 참고: {e}")
 
     budget_krw = int(cfg.get("order_budget_krw") or DEFAULT_ORDER_BUDGET_KRW)
     return execute_etf_us_rebalance_or_order(

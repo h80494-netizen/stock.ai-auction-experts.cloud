@@ -706,6 +706,9 @@ class KISEtfUsConfigRequest(BaseModel):
     criteria: Optional[str] = None
     top_n: Optional[int] = None
     weights: Optional[Dict[str, float]] = None
+    hold_mode: Optional[str] = None
+    active_model_id: Optional[int] = None
+    active_model_name: Optional[str] = None
 
 
 class KISEtfUsOrderRequest(BaseModel):
@@ -826,6 +829,54 @@ async def api_get_etf_simulation_models(
         trend_hold_enabled,
     )
 
+class ActiveEtfModelRequest(BaseModel):
+    model_id: Optional[int] = None
+    model: Optional[str] = None
+    weights: Optional[Any] = None
+    hold_mode: Optional[str] = None
+    criteria: Optional[str] = None
+    top_n: Optional[int] = None
+    auto_switch_on_alert: Optional[bool] = None
+
+
+@app.get("/api/etf/active-model")
+async def api_get_active_etf_model(
+    criteria: Optional[str] = None,
+    top_n: int = 1,
+    cash_threshold: float = 10.0,
+    include_health: bool = True,
+):
+    from etf_strategy import evaluate_active_model_health, get_active_etf_model
+    if include_health:
+        data = await asyncio.to_thread(
+            evaluate_active_model_health,
+            criteria,
+            top_n,
+            cash_threshold,
+            False,
+        )
+        return {"success": True, "data": data}
+    cfg = await asyncio.to_thread(get_active_etf_model)
+    return {"success": True, "data": {"active_model": cfg}}
+
+
+@app.post("/api/etf/active-model")
+async def api_set_active_etf_model(req: ActiveEtfModelRequest):
+    from etf_strategy import evaluate_active_model_health, set_active_etf_model
+    saved = await asyncio.to_thread(
+        set_active_etf_model,
+        req.model,
+        req.weights,
+        req.hold_mode,
+        req.model_id,
+        req.criteria,
+        req.top_n,
+        req.auto_switch_on_alert,
+    )
+    health = await asyncio.to_thread(evaluate_active_model_health, saved.get("criteria"), saved.get("top_n", 1), 10.0, False)
+    return {"success": True, "active_model": saved, "data": health}
+
+
 class ModelSwapRequest(BaseModel):
     from_model: str
     from_weights: Any
@@ -837,6 +888,8 @@ class ModelSwapRequest(BaseModel):
     to_sharpe: float = 0.0
     criteria: str = "sharpe"
     top_n: int = 1
+    hold_mode: Optional[str] = None
+    model_id: Optional[int] = None
 
 @app.post("/api/etf/save-model-swap")
 async def api_save_model_swap(req: ModelSwapRequest):
@@ -851,7 +904,9 @@ async def api_save_model_swap(req: ModelSwapRequest):
         to_ret=req.to_ret,
         to_sharpe=req.to_sharpe,
         criteria=req.criteria,
-        top_n=req.top_n
+        top_n=req.top_n,
+        hold_mode=req.hold_mode,
+        model_id=req.model_id,
     )
 
 @app.get("/api/etf/swap-history")
