@@ -298,6 +298,55 @@ def _fetch_single_fundamentals(
     except Exception:
         pass
 
+    # 2.5) /finance/annual 에서 최신 확정 연도의 실제 배당성향(%) 수집
+    annual_actual_payout = None
+    try:
+        r_ann = requests.get(
+            f"https://m.stock.naver.com/api/stock/{clean_code}/finance/annual",
+            headers=headers,
+            timeout=6.0,
+        )
+        if r_ann.status_code == 200:
+            fi_a = (r_ann.json() or {}).get("financeInfo") or {}
+            a_titles = [c for c in (fi_a.get("trTitleList") or []) if str(c.get("isConsensus") or "N").upper() != "Y"]
+            a_rows = fi_a.get("rowList") or []
+            a_map: Dict[str, Dict[str, Any]] = {}
+            for rw in a_rows:
+                tn = str(rw.get("title") or "").strip()
+                if tn:
+                    a_map[tn] = rw.get("columns") or {}
+
+            def _get_ann_val(metric_substr: str, col_key: str) -> Optional[float]:
+                for k_name, cols_d in a_map.items():
+                    if metric_substr in k_name:
+                        cell = (cols_d or {}).get(col_key)
+                        if isinstance(cell, dict):
+                            v = _parse_num(cell.get("value"))
+                            if v is not None:
+                                return v
+                return None
+
+            confirmed_prs: List[float] = []
+            for col in a_titles:
+                ck = str(col.get("key") or "")
+                if not ck:
+                    continue
+                pr_a = _get_ann_val("배당성향", ck)
+                if pr_a is None or pr_a <= 0:
+                    dps_a = _get_ann_val("주당배당금", ck)
+                    eps_a = _get_ann_val("EPS", ck)
+                    if dps_a and dps_a > 0 and eps_a and eps_a > 0:
+                        pr_c = (dps_a / eps_a) * 100.0
+                        if 0 < pr_c <= 300.0:
+                            pr_a = pr_c
+                if pr_a is not None and pr_a > 0:
+                    confirmed_prs.append(round(pr_a, 1))
+            if confirmed_prs:
+                normal_prs = [p for p in confirmed_prs if p <= 150.0]
+                annual_actual_payout = normal_prs[-1] if normal_prs else confirmed_prs[-1]
+    except Exception:
+        pass
+
     # 실시간 가격도 없고 재무정보도 전혀 못 받았으면 실패 처리
     if price is None and mcap_eok is None and cur_roe is None and pbr_live is None:
         return ticker, None
@@ -345,17 +394,23 @@ def _fetch_single_fundamentals(
     final_prev_roe = round(prev_roe, 2) if prev_roe is not None else final_roe
     qoq_roe_diff = round(final_roe - final_prev_roe, 2)
     roe_pbr_ratio = round(final_roe / final_pbr, 2) if final_pbr > 0 else 0.0
-    final_div = round(div_yield, 2) if (div_yield is not None and div_yield >= 0) else 0.0
-    final_dps = round(dps_live, 0) if (dps_live is not None and dps_live >= 0) else 0.0
-    if final_div <= 0 and final_dps > 0 and final_price > 0:
-        final_div = round((final_dps / final_price) * 100.0, 2)
-    elif final_dps <= 0 and final_div > 0 and final_price > 0:
-        final_dps = round(final_price * final_div / 100.0, 0)
-    final_payout_ratio = 0.0
-    if final_dps > 0 and final_eps > 0:
-        pr_val = (final_dps / final_eps) * 100.0
-        if 0 < pr_val <= 300.0:
-            final_payout_ratio = round(pr_val, 1)
+    # ★ 연도별 실제 확정 배당성향 기반 → 이익(TTM EPS) 기반 추정 DPS → 현주가 감안 배당수익률 산정
+    if annual_actual_payout is not None and annual_actual_payout > 0:
+        final_payout_ratio = round(float(annual_actual_payout), 1)
+        final_dps = round(final_eps * (final_payout_ratio / 100.0), 0) if final_eps > 0 else 0.0
+        final_div = round((final_dps / final_price) * 100.0, 2) if (final_dps > 0 and final_price > 0) else 0.0
+    else:
+        final_div = round(div_yield, 2) if (div_yield is not None and div_yield >= 0) else 0.0
+        final_dps = round(dps_live, 0) if (dps_live is not None and dps_live >= 0) else 0.0
+        if final_div <= 0 and final_dps > 0 and final_price > 0:
+            final_div = round((final_dps / final_price) * 100.0, 2)
+        elif final_dps <= 0 and final_div > 0 and final_price > 0:
+            final_dps = round(final_price * final_div / 100.0, 0)
+        final_payout_ratio = 0.0
+        if final_dps > 0 and final_eps > 0:
+            pr_val = (final_dps / final_eps) * 100.0
+            if 0 < pr_val <= 200.0:
+                final_payout_ratio = round(pr_val, 1)
 
     # 목표주가 및 상승여력(잠재력 %): 증권사 컨센서스 우선, 미보유 시 ROE·BPS 기반 RIM 내재가치 추정
     if consensus_target is not None and consensus_target > 0 and final_price > 0:

@@ -291,14 +291,50 @@ export default function StockDashboard({ stocks = [], globalStocks = [], globalS
                   const calculatedEquity = typeof latestBps === 'number' && latestBps > 0 ? latestBps * outShares : 0;
                   const totalEquity = latestEquity > 0 ? latestEquity : (calculatedEquity > 0 ? calculatedEquity : (s.capital || 0));
 
+                  // 연도별 실제 확정 연간 배당성향 추출 (최신 확정 연도 우선)
+                  const confirmedAnnualPayouts = annualFinancials
+                    .filter((a: any) => !String(a.period || '').includes('(E)') && !a.is_estimate)
+                    .map((a: any) => {
+                      let pr = Number(a.payout_ratio ?? 0);
+                      const aDps = Number(a.dps ?? 0);
+                      const aEps = Number(a.eps ?? 0);
+                      if (pr <= 0 && aDps > 0 && aEps > 0) {
+                        const c = (aDps / aEps) * 100;
+                        if (c > 0 && c <= 300) pr = c;
+                      }
+                      return pr;
+                    })
+                    .filter((pr: number) => pr > 0);
+                  const normalAnnualPayouts = confirmedAnnualPayouts.filter((pr: number) => pr <= 150);
+                  const annualActualPayout =
+                    normalAnnualPayouts.length > 0
+                      ? normalAnnualPayouts[normalAnnualPayouts.length - 1]
+                      : confirmedAnnualPayouts.length > 0
+                      ? confirmedAnnualPayouts[confirmedAnnualPayouts.length - 1]
+                      : Number(s.payout_ratio || 0);
+
+                  const refEps = Number(
+                    (quarterlyFinancials.length > 0
+                      ? (quarterlyFinancials[quarterlyFinancials.length - 1].eps_ttm ||
+                          quarterlyFinancials[quarterlyFinancials.length - 1].eps)
+                      : 0) ||
+                      s.eps ||
+                      (refFinList.length > 0 ? (refFinList[refFinList.length - 1].eps_ttm || refFinList[refFinList.length - 1].eps) : 0) ||
+                      0
+                  );
+
                   const rawDps = Number(s.dps || 0);
                   const rawDivYield = Number(s.div_yield || 0);
-                  const dispDps = rawDps > 0 ? rawDps : (rawDivYield > 0 && currentPrice > 0 ? Math.round((currentPrice * rawDivYield) / 100) : 0);
-                  const dispDivYield = rawDivYield > 0 ? rawDivYield : (dispDps > 0 && currentPrice > 0 ? (dispDps / currentPrice) * 100 : 0);
-                  const rawPayout = Number(s.payout_ratio || 0);
-                  const refEps = Number(s.eps || (refFinList.length > 0 ? (refFinList[refFinList.length - 1].eps_ttm || refFinList[refFinList.length - 1].eps) : 0) || 0);
-                  const calcPayout = dispDps > 0 && refEps > 0 ? (dispDps / refEps) * 100 : 0;
-                  const dispPayout = rawPayout > 0 ? rawPayout : (calcPayout > 0 && calcPayout <= 300 ? calcPayout : 0);
+                  // 확정 연간 실제 배당성향이 있으면 이익(TTM EPS) × 실제 배당성향 → 현주가 감안 배당수익률 일관 산정
+                  const dispPayout = annualActualPayout > 0 ? annualActualPayout : (rawDps > 0 && refEps > 0 && (rawDps / refEps) * 100 <= 200 ? (rawDps / refEps) * 100 : 0);
+                  const dispDps =
+                    dispPayout > 0
+                      ? (refEps > 0 ? Math.round(refEps * (dispPayout / 100)) : 0)
+                      : (rawDps > 0 ? rawDps : (rawDivYield > 0 && currentPrice > 0 ? Math.round((currentPrice * rawDivYield) / 100) : 0));
+                  const dispDivYield =
+                    dispDps > 0 && currentPrice > 0
+                      ? (dispDps / currentPrice) * 100
+                      : (dispPayout > 0 ? 0 : rawDivYield);
 
                   return (
                     <>
@@ -306,9 +342,9 @@ export default function StockDashboard({ stocks = [], globalStocks = [], globalS
                       <div className="text-gray-500">액면가</div><div className="text-right">{(s.par_value || 0).toLocaleString()} {currencyInfo.basic}</div>
                       <div className="text-gray-500">자본(총계)</div><div className="text-right">{(totalEquity / currencyInfo.div).toLocaleString(undefined, {maximumFractionDigits:1})} {currencyInfo.hm}</div>
                       <div className="text-gray-500">시가총액</div><div className="text-right">{(mcap / currencyInfo.div).toLocaleString(undefined, {maximumFractionDigits:0})} {currencyInfo.hm}</div>
-                      <div className="text-gray-500">주당배당금 (DPS)</div><div className="text-right text-amber-300">{dispDps > 0 ? `${dispDps.toLocaleString()} ${currencyInfo.basic}` : '-'}</div>
-                      <div className="text-gray-500">배당수익률</div><div className="text-right text-emerald-400 font-bold">{dispDivYield > 0 ? `${dispDivYield.toFixed(2)}%` : '-'}</div>
-                      <div className="text-gray-500">배당성향</div><div className="text-right text-cyan-300">{dispPayout > 0 ? `${dispPayout.toFixed(1)}%` : '-'}</div>
+                      <div className="text-gray-500">추정 주당배당금</div><div className="text-right text-amber-300">{dispDps > 0 ? `${dispDps.toLocaleString()} ${currencyInfo.basic}` : '-'}</div>
+                      <div className="text-gray-500">추정 배당수익률</div><div className="text-right text-emerald-400 font-bold">{dispDivYield > 0 ? `${dispDivYield.toFixed(2)}%` : '-'}</div>
+                      <div className="text-gray-500">연간 실제 배당성향</div><div className="text-right text-cyan-300">{dispPayout > 0 ? `${dispPayout.toFixed(1)}%` : '-'}</div>
                     </>
                   );
                 })()}
@@ -366,8 +402,8 @@ export default function StockDashboard({ stocks = [], globalStocks = [], globalS
               </div>
               <div className="text-right text-[10px] text-gray-400 mb-1">
                 {financialPeriod === 'quarterly'
-                  ? '(* 이익/EPS: 직전 4개 분기 롤링 합계[예: 작년 4Q~금년 3Q 합산] · 자본/BPS: 해당 분기말 시점 잔액 [비합산] · ROE/PER/PBR: 4분기 롤링 이익 ÷ 분기말 자본)'
-                  : '(단위: 억원, 원, %, 배 · 주가 및 발행주식수 연동)'}
+                  ? '(* 이익/EPS: 4분기 롤링 합계 · 자본/BPS: 분기말 잔액 · 배당성향: 연도별 실제 연간 배당성향 일정 적용 · 배당수익률: 이익×배당성향 ÷ 현주가 추정)'
+                  : '(단위: 억원, 원, %, 배 · 연도별 실제 배당성향 기반 현주가 감안 배당수익률 산정)'}
               </div>
               {(() => {
                 const s = stockDetails.stock || {};
@@ -376,6 +412,47 @@ export default function StockDashboard({ stocks = [], globalStocks = [], globalS
                 const mcap = Number(s.marketCap || s.market_cap || (curPrice * rawShares) || 0);
                 const outShares = rawShares > 0 ? rawShares : (mcap > 0 && curPrice > 0 ? Math.floor(mcap / curPrice) : 0);
                 const isQuarterly = financialPeriod === 'quarterly';
+
+                // 확정 연간 실적에서 연도별 실제 배당성향(%) 맵 구축
+                const annualPayoutByYear: Record<string, number> = {};
+                const confirmedYearsList: Array<{ yr: string; pr: number }> = [];
+                (stockDetails.financials || [])
+                  .filter((a: any) => !String(a.period || '').includes('Q') && !String(a.period || '').includes('(E)') && !a.is_estimate)
+                  .forEach((a: any) => {
+                    const yr = String(a.period || '').slice(0, 4);
+                    if (!/^\d{4}$/.test(yr)) return;
+                    let pr = Number(a.payout_ratio ?? 0);
+                    const aDps = Number(a.dps ?? 0);
+                    const aEps = Number(a.eps ?? 0);
+                    if (pr <= 0 && aDps > 0 && aEps > 0) {
+                      const c = (aDps / aEps) * 100;
+                      if (c > 0 && c <= 300) pr = c;
+                    }
+                    if (pr > 0) {
+                      annualPayoutByYear[yr] = pr;
+                      confirmedYearsList.push({ yr, pr });
+                    }
+                  });
+                confirmedYearsList.sort((a, b) => a.yr.localeCompare(b.yr));
+                const normalConfirmed = confirmedYearsList.filter((x) => x.pr <= 150);
+                const latestConfirmedAnnualPayout =
+                  normalConfirmed.length > 0
+                    ? normalConfirmed[normalConfirmed.length - 1].pr
+                    : confirmedYearsList.length > 0
+                    ? confirmedYearsList[confirmedYearsList.length - 1].pr
+                    : Number(s.payout_ratio || 0);
+
+                const resolveAnnualActualPayout = (periodStr: string): number => {
+                  const yr = String(periodStr || '').slice(0, 4);
+                  if (yr && annualPayoutByYear[yr] && annualPayoutByYear[yr] <= 200) {
+                    return annualPayoutByYear[yr];
+                  }
+                  if (/^\d{4}$/.test(yr) && confirmedYearsList.length > 0) {
+                    const prior = confirmedYearsList.filter((x) => x.yr <= yr && x.pr <= 200);
+                    if (prior.length > 0) return prior[prior.length - 1].pr;
+                  }
+                  return latestConfirmedAnnualPayout;
+                };
 
                 const rawFiltered = (stockDetails.financials || [])
                   .filter((f: any) => (isQuarterly ? String(f.period).includes('Q') : !String(f.period).includes('Q')));
@@ -454,26 +531,34 @@ export default function StockDashboard({ stocks = [], globalStocks = [], globalS
                     per = pbr / (roe / 100.0);
                   }
 
-                  // 주당배당금(DPS), 배당수익률(%), 배당성향(%)
-                  let dps = Number(f.dps ?? 0);
-                  if (dps <= 0 && isQuarterly && Number(s.dps) > 0) {
-                    dps = Number(s.dps);
-                  }
-                  let divYield = Number(f.div_yield ?? 0);
-                  if (divYield <= 0 && dps > 0 && curPrice > 0) {
-                    divYield = (dps / curPrice) * 100.0;
-                  } else if (divYield <= 0 && isQuarterly && Number(s.div_yield) > 0) {
-                    divYield = Number(s.div_yield);
-                  }
-                  if (dps <= 0 && divYield > 0 && curPrice > 0) {
-                    dps = Math.round((curPrice * divYield) / 100.0);
-                  }
-                  let payoutRatio = Number(f.payout_ratio ?? 0);
-                  if (payoutRatio <= 0 && dps > 0 && eps > 0) {
-                    const pr = (dps / eps) * 100.0;
-                    if (pr > 0 && pr <= 300) payoutRatio = pr;
-                  } else if (payoutRatio <= 0 && isQuarterly && Number(s.payout_ratio) > 0) {
-                    payoutRatio = Number(s.payout_ratio);
+                  // ★ 연도별 실제 배당성향 기반 → 이익(EPS) 기반 추정 DPS → 현주가 감안 배당수익률 산정
+                  const isEstPeriod = Boolean(f.is_estimate) || String(f.period || '').includes('(E)');
+                  let payoutRatio = 0;
+                  let dps = 0;
+                  let divYield = 0;
+
+                  if (isQuarterly || isEstPeriod) {
+                    // 분기(4Q 롤링 TTM) 및 미확정 추정 연도: 해당 연도(또는 직전 확정 연도) 실제 연간 배당성향을 일정 적용
+                    payoutRatio = resolveAnnualActualPayout(String(f.period || ''));
+                    if (payoutRatio > 0) {
+                      dps = eps > 0 ? Math.round(eps * (payoutRatio / 100.0)) : 0;
+                      divYield = dps > 0 && curPrice > 0 ? (dps / curPrice) * 100.0 : 0;
+                    } else {
+                      dps = Number(f.dps ?? 0);
+                      divYield = dps > 0 && curPrice > 0 ? (dps / curPrice) * 100.0 : Number(f.div_yield ?? 0);
+                    }
+                  } else {
+                    // 확정 연간: 해당 연도 실제 배당성향 및 실제 DPS 유지 + 현주가 감안 배당수익률 산정
+                    dps = Number(f.dps ?? 0);
+                    payoutRatio = Number(f.payout_ratio ?? 0);
+                    if (payoutRatio <= 0 && dps > 0 && eps > 0) {
+                      const pr = (dps / eps) * 100.0;
+                      if (pr > 0 && pr <= 300) payoutRatio = pr;
+                    }
+                    if (dps <= 0 && payoutRatio > 0 && eps > 0) {
+                      dps = Math.round(eps * (payoutRatio / 100.0));
+                    }
+                    divYield = dps > 0 && curPrice > 0 ? (dps / curPrice) * 100.0 : Number(f.div_yield ?? 0);
                   }
 
                   return {
@@ -595,7 +680,9 @@ export default function StockDashboard({ stocks = [], globalStocks = [], globalS
                         ))}
                       </tr>
                       <tr className="border-b border-gray-800">
-                        <td className="py-2 text-left text-emerald-400 font-semibold">배당수익률 (%)</td>
+                        <td className="py-2 text-left text-emerald-400 font-semibold">
+                          {isQuarterly ? '배당수익률 (현주가추정, %)' : '배당수익률 (현주가, %)'}
+                        </td>
                         {filteredFins.map((f: any) => (
                           <td key={f.period} className="px-1 text-emerald-400 font-bold">
                             {f._divYield > 0 ? `${f._divYield.toFixed(2)}%` : '-'}
@@ -603,7 +690,9 @@ export default function StockDashboard({ stocks = [], globalStocks = [], globalS
                         ))}
                       </tr>
                       <tr className="border-b border-gray-800">
-                        <td className="py-2 text-left text-gray-400">주당배당금</td>
+                        <td className="py-2 text-left text-gray-400">
+                          {isQuarterly ? '주당배당금 (이익추정)' : '주당배당금'}
+                        </td>
                         {filteredFins.map((f: any) => (
                           <td key={f.period} className="px-1 text-amber-300">
                             {f._dps > 0 ? Math.round(f._dps).toLocaleString() : '-'}
@@ -611,7 +700,9 @@ export default function StockDashboard({ stocks = [], globalStocks = [], globalS
                         ))}
                       </tr>
                       <tr>
-                        <td className="py-2 text-left text-gray-400">배당성향 (%)</td>
+                        <td className="py-2 text-left text-gray-400">
+                          {isQuarterly ? '배당성향 (연간실제, %)' : '배당성향 (%)'}
+                        </td>
                         {filteredFins.map((f: any) => (
                           <td key={f.period} className="px-1 text-cyan-300">
                             {f._payoutRatio > 0 ? `${f._payoutRatio.toFixed(1)}%` : '-'}

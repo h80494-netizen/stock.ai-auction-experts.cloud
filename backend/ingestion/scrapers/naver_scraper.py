@@ -480,22 +480,16 @@ def get_naver_fundamentals(code: str):
                 if per_val != 0:
                     p_obj['per'] = round(per_val, 2)
 
-                # 9) 주당배당금(dps), 배당수익률(div_yield %), 배당성향(payout_ratio %) 산출
+                # 9) 원시 배당 항목 보존 (연도별 실제 배당성향 기반 일괄 재산정은 연간/분기 파싱 완료 후 수행)
                 dps_val = float(p_obj.get('dps') or 0.0)
-                if dps_val <= 0 and is_q and float(fund_data.get('dps') or 0.0) > 0:
-                    dps_val = float(fund_data.get('dps') or 0.0)
                 if dps_val > 0:
                     p_obj['dps'] = round(dps_val, 0)
                 dy_val = float(p_obj.get('div_yield') or 0.0)
-                if dy_val <= 0 and dps_val > 0 and ref_price > 0:
-                    dy_val = (dps_val / ref_price) * 100.0
-                elif dy_val <= 0 and is_q and float(fund_data.get('div_yield') or 0.0) > 0:
-                    dy_val = float(fund_data.get('div_yield') or 0.0)
                 if dy_val > 0:
                     p_obj['div_yield'] = round(dy_val, 2)
                 pr_val = float(p_obj.get('payout_ratio') or 0.0)
                 eff_eps_for_pr = ttm_eps if is_q else eps_val
-                if pr_val <= 0 and dps_val > 0 and eff_eps_for_pr > 0:
+                if pr_val <= 0 and not is_q and dps_val > 0 and eff_eps_for_pr > 0:
                     pr_calc = (dps_val / eff_eps_for_pr) * 100.0
                     if 0 < pr_calc <= 300:
                         pr_val = pr_calc
@@ -554,11 +548,9 @@ def get_naver_fundamentals(code: str):
                     'per': round(per_v, 2),
                     'pbr': round(pbr_v, 2),
                     'roe': round(roe_v, 2),
-                    'dps': round(float(fund_data.get('dps') or 0.0), 0),
-                    'div_yield': round(float(fund_data.get('div_yield') or 0.0), 2),
-                    'payout_ratio': round((float(fund_data.get('dps') or 0.0) / eps_ttm_v) * 100.0, 1)
-                    if (float(fund_data.get('dps') or 0.0) > 0 and eps_ttm_v > 0 and (float(fund_data.get('dps') or 0.0) / eps_ttm_v) * 100.0 <= 300)
-                    else 0.0,
+                    'dps': 0.0,
+                    'div_yield': 0.0,
+                    'payout_ratio': 0.0,
                 })
             fund_data['financials_quarterly'].sort(key=lambda x: str(x.get('raw_ym') or x.get('period') or ''))
             fund_data['financials_quarterly'] = fund_data['financials_quarterly'][-6:]
@@ -581,28 +573,109 @@ def get_naver_fundamentals(code: str):
         if fund_data['roe'] == 'N/A' and isinstance(fund_data['eps'], (int, float)) and isinstance(fund_data['bps'], (int, float)) and fund_data['bps'] > 0:
             fund_data['roe'] = round((fund_data['eps'] / fund_data['bps']) * 100, 2)
 
-        # 주당배당금(dps), 배당수익률(div_yield %), 배당성향(payout_ratio %) 상단 요약 보완
-        confirmed_annual_dps = [
-            r for r in fund_data['financials_annual']
-            if not r.get('is_estimate') and float(r.get('dps') or 0) > 0
-        ]
-        if float(fund_data.get('dps') or 0) <= 0 and confirmed_annual_dps:
-            fund_data['dps'] = round(float(confirmed_annual_dps[-1]['dps']), 0)
-        cur_p_for_div = float(fund_data.get('current_price') or 0)
-        if float(fund_data.get('div_yield') or 0) <= 0 and float(fund_data.get('dps') or 0) > 0 and cur_p_for_div > 0:
-            fund_data['div_yield'] = round((float(fund_data['dps']) / cur_p_for_div) * 100.0, 2)
-        elif float(fund_data.get('dps') or 0) <= 0 and float(fund_data.get('div_yield') or 0) > 0 and cur_p_for_div > 0:
-            fund_data['dps'] = round(cur_p_for_div * float(fund_data['div_yield']) / 100.0, 0)
+        # ★ [핵심 배당 산정 원칙]:
+        # 배당수익률이 달라지더라도 배당성향은 연도별 실제 배당성향으로 일정하게 유지되어야 함.
+        # 1) 확정 연간 실적에서 연도별 실제 배당성향(annual_payout_by_year) 추출
+        # 2) 각 연도·분기(4Q 롤링 TTM)는 해당 연도(미확정 연도는 직전 확정 연도)의 실제 배당성향을 적용하여
+        #    [추정 DPS = 이익(EPS) × 실제 배당성향(%)] → [현주가 감안 배당수익률 = 추정 DPS / 현재주가 × 100] 산정
+        cur_p_for_div = float(fund_data.get('current_price') or 0.0)
+        annual_payout_by_year = {}
+        confirmed_payout_list = []
 
-        # 배당성향(%): 최근 확정 연간 배당성향 우선, 없으면 (주당배당금 / EPS) * 100 산출
-        if confirmed_annual_dps and float(confirmed_annual_dps[-1].get('payout_ratio') or 0) > 0:
-            fund_data['payout_ratio'] = round(float(confirmed_annual_dps[-1]['payout_ratio']), 1)
+        for ann in fund_data['financials_annual']:
+            yr = str(ann.get('raw_ym') or ann.get('period') or '')[:4]
+            if not yr.isdigit() or ann.get('is_estimate'):
+                continue
+            pr = float(ann.get('payout_ratio') or 0.0)
+            a_dps = float(ann.get('dps') or 0.0)
+            a_eps = float(ann.get('eps') or 0.0)
+            if pr <= 0 and a_dps > 0 and a_eps > 0:
+                pr_c = (a_dps / a_eps) * 100.0
+                if 0 < pr_c <= 300:
+                    pr = pr_c
+            if pr > 0:
+                pr_rounded = round(pr, 1)
+                ann['payout_ratio'] = pr_rounded
+                annual_payout_by_year[yr] = pr_rounded
+                confirmed_payout_list.append((yr, pr_rounded))
+
+        # 직전 확정 연도 실제 배당성향 결정 (일회성 순이익 급감으로 200% 초과 시 정상 범위(<=150%) 최근 확정 연도 우선)
+        latest_confirmed_payout = 0.0
+        if confirmed_payout_list:
+            normal_prs = [p for (_, p) in confirmed_payout_list if 0 < p <= 150.0]
+            latest_confirmed_payout = normal_prs[-1] if normal_prs else confirmed_payout_list[-1][1]
+
+        def _resolve_year_actual_payout(year_str: str) -> float:
+            if year_str in annual_payout_by_year and annual_payout_by_year[year_str] <= 200.0:
+                return annual_payout_by_year[year_str]
+            # 해당 연도 미확정(예: 진행 중인 2026년)이면 가장 가까운 직전 확정 연도의 실제 배당성향 사용
+            if year_str.isdigit() and confirmed_payout_list:
+                prior = [p for (y, p) in confirmed_payout_list if y <= year_str and p <= 200.0]
+                if prior:
+                    return prior[-1]
+            return latest_confirmed_payout
+
+        # A. 연간 재무제표 배당수익률·DPS·배당성향 정규화
+        for ann in fund_data['financials_annual']:
+            yr = str(ann.get('raw_ym') or ann.get('period') or '')[:4]
+            a_eps = float(ann.get('eps') or 0.0)
+            a_dps = float(ann.get('dps') or 0.0)
+            if ann.get('is_estimate'):
+                pr_use = _resolve_year_actual_payout(yr)
+                if pr_use > 0:
+                    ann['payout_ratio'] = round(pr_use, 1)
+                    est_dps = round(a_eps * (pr_use / 100.0), 0) if a_eps > 0 else 0.0
+                    ann['dps'] = est_dps
+                    ann['div_yield'] = round((est_dps / cur_p_for_div) * 100.0, 2) if (est_dps > 0 and cur_p_for_div > 0) else 0.0
+                elif a_dps > 0 and cur_p_for_div > 0:
+                    ann['div_yield'] = round((a_dps / cur_p_for_div) * 100.0, 2)
+            else:
+                # 확정 연도: 실제 연도별 배당성향 및 실제 DPS 유지 + 현주가 감안 배당수익률 산정
+                if a_dps > 0 and cur_p_for_div > 0:
+                    ann['div_yield'] = round((a_dps / cur_p_for_div) * 100.0, 2)
+                elif a_dps <= 0 and float(ann.get('payout_ratio') or 0.0) > 0 and a_eps > 0:
+                    est_dps = round(a_eps * (float(ann['payout_ratio']) / 100.0), 0)
+                    ann['dps'] = est_dps
+                    if cur_p_for_div > 0:
+                        ann['div_yield'] = round((est_dps / cur_p_for_div) * 100.0, 2)
+
+        # B. 분기(4Q 롤링 TTM) 재무제표: 연도별 실제 배당성향 × TTM EPS(4Q합) 기반 추정 DPS & 현주가 감안 배당수익률 산정
+        for q_row in fund_data['financials_quarterly']:
+            yr = str(q_row.get('raw_ym') or q_row.get('period') or '')[:4]
+            pr_use = _resolve_year_actual_payout(yr)
+            q_eps_ttm = float(q_row.get('eps_ttm') or 0.0)
+            if q_eps_ttm == 0.0:
+                q_eps_ttm = float(q_row.get('eps') or 0.0) * 4.0
+            if pr_use > 0:
+                q_row['payout_ratio'] = round(pr_use, 1)
+                est_dps = round(q_eps_ttm * (pr_use / 100.0), 0) if q_eps_ttm > 0 else 0.0
+                q_row['dps'] = est_dps
+                q_row['div_yield'] = round((est_dps / cur_p_for_div) * 100.0, 2) if (est_dps > 0 and cur_p_for_div > 0) else 0.0
+            else:
+                q_row['payout_ratio'] = 0.0
+                q_row['dps'] = 0.0
+                q_row['div_yield'] = 0.0
+
+        # C. 상단 기본정보 요약 (최신 확정 연간 실제 배당성향 + 최신 4Q TTM 이익 기반 추정 DPS + 현주가 감안 추정 배당수익률)
+        actual_q_rows = [q for q in fund_data['financials_quarterly'] if not q.get('is_estimate') and float(q.get('eps_ttm') or 0) != 0]
+        latest_ttm_eps = float(actual_q_rows[-1]['eps_ttm']) if actual_q_rows else (
+            float(fund_data['eps']) if isinstance(fund_data.get('eps'), (int, float)) else 0.0
+        )
+        if latest_confirmed_payout > 0:
+            fund_data['payout_ratio'] = round(latest_confirmed_payout, 1)
+            est_top_dps = round(latest_ttm_eps * (latest_confirmed_payout / 100.0), 0) if latest_ttm_eps > 0 else 0.0
+            fund_data['dps'] = est_top_dps
+            fund_data['div_yield'] = round((est_top_dps / cur_p_for_div) * 100.0, 2) if (est_top_dps > 0 and cur_p_for_div > 0) else 0.0
         else:
+            # 연간 확정 배당성향이 없는 신규상장/리츠 등은 네이버 공식값 폴백
+            if float(fund_data.get('div_yield') or 0) <= 0 and float(fund_data.get('dps') or 0) > 0 and cur_p_for_div > 0:
+                fund_data['div_yield'] = round((float(fund_data['dps']) / cur_p_for_div) * 100.0, 2)
+            elif float(fund_data.get('dps') or 0) <= 0 and float(fund_data.get('div_yield') or 0) > 0 and cur_p_for_div > 0:
+                fund_data['dps'] = round(cur_p_for_div * float(fund_data['div_yield']) / 100.0, 0)
             top_dps = float(fund_data.get('dps') or 0)
-            top_eps = float(fund_data['eps']) if isinstance(fund_data.get('eps'), (int, float)) else 0.0
-            if top_dps > 0 and top_eps > 0:
-                pr_top = (top_dps / top_eps) * 100.0
-                if 0 < pr_top <= 300:
+            if top_dps > 0 and latest_ttm_eps > 0:
+                pr_top = (top_dps / latest_ttm_eps) * 100.0
+                if 0 < pr_top <= 200:
                     fund_data['payout_ratio'] = round(pr_top, 1)
             elif not isinstance(fund_data.get('payout_ratio'), (int, float)):
                 fund_data['payout_ratio'] = 0.0
