@@ -91,7 +91,8 @@ export default function TetrisScreenerView({
 
   const [marketFilter, setMarketFilter] = useState<'ALL' | 'KOSPI' | 'KOSDAQ'>('ALL');
   const [selectedSector, setSelectedSector] = useState<string>(initialSector || 'ALL');
-  const [sectorTaxonomyMode, setSectorTaxonomyMode] = useState<'MAJOR' | 'SUB_SECTOR'>('MAJOR');
+  const [sectorTaxonomyMode, setSectorTaxonomyMode] = useState<'MAJOR' | 'SUB_SECTOR' | 'THEME'>('MAJOR');
+  const [catalystThemes, setCatalystThemes] = useState<any[]>([]);
   const [bypassValuationFilters, setBypassValuationFilters] = useState<boolean>(false);
   const [stockSearchQuery, setStockSearchQuery] = useState<string>('');
   const [colorMode, setColorMode] = useState<'FOREIGN_5D' | 'SECTOR' | 'ROE_STATUS'>('FOREIGN_5D');
@@ -167,6 +168,15 @@ export default function TetrisScreenerView({
   const [hoveredStock, setHoveredStock] = useState<any | null>(null);
   const [showQoqTrajectory, setShowQoqTrajectory] = useState<boolean>(false);
   const [showTopLabelsOnly, setShowTopLabelsOnly] = useState<boolean>(true);
+
+  // 📄 종목랭킹 10개 단위 페이지네이션 & 좌측 고정열 연동 가로 스크롤 Ref
+  const RANKING_PAGE_SIZE = 10;
+  const [rankingPage, setRankingPage] = useState<number>(1);
+  const tableScrollRef = useRef<HTMLDivElement | null>(null);
+  const topScrollRef = useRef<HTMLDivElement | null>(null);
+  const tableElRef = useRef<HTMLTableElement | null>(null);
+  const [tableScrollWidth, setTableScrollWidth] = useState<number>(1850);
+  const syncingScrollRef = useRef<boolean>(false);
 
   // 🔍 산점도 클릭 기준 고정점(Anchor) & 배율(%) 확대 상태 (디폴트 100%)
   const [zoomPercent, setZoomPercent] = useState<number>(100);
@@ -537,7 +547,15 @@ export default function TetrisScreenerView({
       if (mounted) {
         fetchForeignSyncStatus();
         fetchFundSyncStatus();
-        // 전체 상장종목(2,526개) 유니버스를 백그라운드에서 함께 로드하여 64개 세부업종/31개 중분류 버튼과 전체 업종 종목수를 항상 누락 없이 표시
+        // 전체 상장종목(2,338개) 유니버스 및 16대 테마카드(밸류체인 종목코드 포함) 백그라운드 로드
+        fetch('/api/catalyst/radar', { cache: 'no-store' })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((cData) => {
+            if (mounted && cData?.success && Array.isArray(cData.themes)) {
+              setCatalystThemes(cData.themes);
+            }
+          })
+          .catch(() => {});
         fetch('/api/dart/screener', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -844,21 +862,80 @@ export default function TetrisScreenerView({
     return map;
   }, [sectorStats]);
 
+  // 16대 테마카드 메타 (고유 코드 T01~T16 + 소속 밸류체인 전체 종목코드 집합 + 필터통과/전체 종목수 집계)
+  const themeCardsMeta = useMemo(() => {
+    const matchedTickerSet = new Set(results.map((it: any) => String(it.ticker || '').replace('KRX:', '').trim()));
+    const universeTickerSet = new Set(
+      (universeResults.length > 0 ? universeResults : results).map((it: any) =>
+        String(it.ticker || '').replace('KRX:', '').trim()
+      )
+    );
+    return (catalystThemes || []).map((th: any, idx: number) => {
+      const code = String(th.theme_code || `T${String(idx + 1).padStart(2, '0')}`);
+      const rawTickers: string[] = Array.isArray(th.all_tickers) && th.all_tickers.length > 0
+        ? th.all_tickers
+        : [
+            ...(th.core_stocks || []).map((s: any) => s.ticker),
+            ...(th.related_stocks || []).map((s: any) => s.ticker),
+            ...(th.bearish_stocks || []).map((s: any) => s.ticker),
+          ];
+      const uniqueTickers = Array.from(
+        new Set(rawTickers.map((tk) => String(tk || '').replace('KRX:', '').trim()).filter(Boolean))
+      );
+      const tickerSet = new Set(uniqueTickers);
+      const totalCount = uniqueTickers.filter((tk) => universeTickerSet.has(tk)).length || uniqueTickers.length;
+      const matchedCount = uniqueTickers.filter((tk) => matchedTickerSet.has(tk)).length;
+      return {
+        id: th.id,
+        sectorKey: `THEME:${th.id}`,
+        themeCode: code,
+        icon: th.icon || '⚡',
+        name: th.name || th.id,
+        momentumScore: Number(th.momentum_score ?? 50),
+        etfAvgChangePct: Number(th.etf_avg_change_pct ?? 0),
+        tickerSet,
+        totalCount,
+        matchedCount,
+        color: getSectorColor(th.name || th.id, idx),
+      };
+    });
+  }, [catalystThemes, results, universeResults]);
+
+  const selectedThemeMeta = useMemo(() => {
+    if (!selectedSector || !selectedSector.startsWith('THEME:')) return null;
+    return themeCardsMeta.find((t) => t.sectorKey === selectedSector) || null;
+  }, [selectedSector, themeCardsMeta]);
+
+  const selectedSectorDisplay = useMemo(() => {
+    if (selectedSector === 'ALL') return '전체 섹터';
+    if (selectedThemeMeta) {
+      return `${selectedThemeMeta.themeCode} · ${selectedThemeMeta.icon} ${selectedThemeMeta.name}`;
+    }
+    return selectedSector;
+  }, [selectedSector, selectedThemeMeta]);
+
   const filteredResults = useMemo(() => {
-    // ★ 핵심: 특정 업종(예: 개인생활용품, 반도체 등)을 단독 선택했거나 '전종목 제한해제(bypassValuationFilters)'가 켜져 있을 때는
-    // 전체 2,473개 유니버스(universeResults)에서 해당 업종 전 종목(예: 개인생활용품 55종목 전체 - 한국콜마, 코스맥스, 아모레퍼시픽 등)을 빠짐없이 가져옵니다!
+    // ★ 핵심: 특정 업종 또는 16대 테마카드(THEME:*)를 단독 선택했거나 '전종목 제한해제'가 켜져 있을 때는
+    // 전체 활성 상장사 유니버스(universeResults)에서 해당 섹터/테마 소속 종목을 빠짐없이 가져옵니다!
     const isSpecificSectorSelected = Boolean(selectedSector && selectedSector !== 'ALL');
     let base =
       (bypassValuationFilters || isSpecificSectorSelected) && universeResults.length > 0
         ? [...universeResults]
         : [...results];
     if (isSpecificSectorSelected) {
-      base = base.filter(
-        (it: any) =>
-          getItemSectorLabel(it) === selectedSector ||
-          String(it.sector || '').trim() === selectedSector ||
-          String(it.sub_sector || '').trim() === selectedSector
-      );
+      if (selectedThemeMeta) {
+        base = base.filter((it: any) => {
+          const cleanTk = String(it.ticker || '').replace('KRX:', '').trim();
+          return selectedThemeMeta.tickerSet.has(cleanTk);
+        });
+      } else {
+        base = base.filter(
+          (it: any) =>
+            getItemSectorLabel(it) === selectedSector ||
+            String(it.sector || '').trim() === selectedSector ||
+            String(it.sub_sector || '').trim() === selectedSector
+        );
+      }
     }
     if (stockSearchQuery.trim()) {
       const q = stockSearchQuery.trim().toLowerCase();
@@ -1024,6 +1101,7 @@ export default function TetrisScreenerView({
     results,
     universeResults,
     selectedSector,
+    selectedThemeMeta,
     turnaroundFilter,
     onlyUpwardSlope,
     roeFilterMode,
@@ -1205,6 +1283,88 @@ export default function TetrisScreenerView({
     zoomPercent,
   ]);
 
+  // 📄 종목랭킹 10개 단위 페이지네이션 계산 및 조건 변경 시 1페이지 자동 초기화
+  const totalRankingItems = chartPlotState.visibleItems.length;
+  const totalRankingPages = Math.max(1, Math.ceil(totalRankingItems / RANKING_PAGE_SIZE));
+  const safeRankingPage = Math.min(Math.max(1, rankingPage), totalRankingPages);
+  const rankingStartIdx = (safeRankingPage - 1) * RANKING_PAGE_SIZE;
+  const paginatedRankingItems = useMemo(
+    () => chartPlotState.visibleItems.slice(rankingStartIdx, rankingStartIdx + RANKING_PAGE_SIZE),
+    [chartPlotState.visibleItems, rankingStartIdx]
+  );
+
+  useEffect(() => {
+    setRankingPage(1);
+  }, [
+    selectedSector,
+    tableSortKey,
+    tableSortDir,
+    stockSearchQuery,
+    cyclicalFilter,
+    turnaroundFilter,
+    bypassValuationFilters,
+    results.length,
+  ]);
+
+  useEffect(() => {
+    if (rankingPage > totalRankingPages) {
+      setRankingPage(totalRankingPages);
+    }
+  }, [rankingPage, totalRankingPages]);
+
+  useEffect(() => {
+    const syncWidth = () => {
+      if (tableElRef.current) {
+        const w = tableElRef.current.scrollWidth;
+        if (w > 400) setTableScrollWidth(w);
+      }
+    };
+    syncWidth();
+    const timer = setTimeout(syncWidth, 120);
+    window.addEventListener('resize', syncWidth);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener('resize', syncWidth);
+    };
+  }, [paginatedRankingItems.length, selectedSector, safeRankingPage]);
+
+  const handleTopScrollSync = () => {
+    if (syncingScrollRef.current) return;
+    if (!topScrollRef.current || !tableScrollRef.current) return;
+    syncingScrollRef.current = true;
+    tableScrollRef.current.scrollLeft = topScrollRef.current.scrollLeft;
+    requestAnimationFrame(() => {
+      syncingScrollRef.current = false;
+    });
+  };
+
+  const handleTableScrollSync = () => {
+    if (syncingScrollRef.current) return;
+    if (!topScrollRef.current || !tableScrollRef.current) return;
+    syncingScrollRef.current = true;
+    topScrollRef.current.scrollLeft = tableScrollRef.current.scrollLeft;
+    requestAnimationFrame(() => {
+      syncingScrollRef.current = false;
+    });
+  };
+
+  const scrollTableHorizontally = (deltaX: number) => {
+    if (!tableScrollRef.current) return;
+    tableScrollRef.current.scrollBy({ left: deltaX, behavior: 'smooth' });
+  };
+
+  const buildPageNumbers = (cur: number, total: number): Array<number | '...'> => {
+    if (total <= 9) return Array.from({ length: total }, (_, i) => i + 1);
+    const pages: Array<number | '...'> = [1];
+    const start = Math.max(2, cur - 2);
+    const end = Math.min(total - 1, cur + 2);
+    if (start > 2) pages.push('...');
+    for (let p = start; p <= end; p++) pages.push(p);
+    if (end < total - 1) pages.push('...');
+    pages.push(total);
+    return pages;
+  };
+
   const handleExportRankingExcel = async () => {
     const exportSource =
       chartPlotState.visibleItems.length > 0 ? chartPlotState.visibleItems : filteredResults;
@@ -1219,7 +1379,7 @@ export default function TetrisScreenerView({
       .toISOString()
       .replace(/[-:T]/g, '')
       .slice(0, 12);
-    const sectorTag = String(selectedSector === 'ALL' ? '전체' : selectedSector).replace(/[\\/:*?"<>|\s]/g, '_');
+    const sectorTag = String(selectedSector === 'ALL' ? '전체' : selectedSectorDisplay).replace(/[\\/:*?"<>|\s]/g, '_');
 
     const payloadRows = exportSource.map((it: any, idx: number) => ({
       ...it,
@@ -1237,7 +1397,7 @@ export default function TetrisScreenerView({
           rows: payloadRows,
           meta: {
             marketFilter,
-            selectedSector,
+            selectedSector: selectedSectorDisplay,
             sortLabel: `${tableSortKey} (${tableSortDir === 'desc' ? '내림차순' : '오름차순'})`,
             cyclicalFilter,
             macroRegime,
@@ -2312,7 +2472,12 @@ export default function TetrisScreenerView({
                 <h3 className="text-sm sm:text-base font-extrabold text-white flex flex-wrap items-center gap-2">
                   <span>🎯 [X축: PBR (배) · Y축: ROE (%)] 섹터별 &amp; 배율 축소·확대(40%~800%) 밸류에이션 산점도</span>
                   <span className="px-2.5 py-0.5 rounded-full bg-emerald-950 border border-emerald-500/40 text-emerald-300 text-xs font-mono">
-                    {selectedSector === 'ALL' ? `전체 섹터 (${filteredResults.length}종목)` : `[${selectedSector}] 섹터 단독 (${filteredResults.length}종목)`} · 배율 {safeZoomPct}% · 그래프크기 {chartSizePct}%
+                    {selectedSector === 'ALL'
+                      ? `전체 섹터 (${filteredResults.length}종목)`
+                      : selectedThemeMeta
+                        ? `[${selectedSectorDisplay}] 테마 단독 (${filteredResults.length}종목)`
+                        : `[${selectedSectorDisplay}] 섹터 단독 (${filteredResults.length}종목)`}{' '}
+                    · 배율 {safeZoomPct}% · 그래프크기 {chartSizePct}%
                   </span>
                 </h3>
                 <p className="text-xs text-gray-400 mt-0.5">
@@ -2642,6 +2807,20 @@ export default function TetrisScreenerView({
                     >
                       거래소/WICS 세부업종 (64개 · 개인생활용품/화장품 등)
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSectorTaxonomyMode('THEME');
+                        setSelectedSector('ALL');
+                      }}
+                      className={`px-2.5 py-1 rounded-md font-extrabold cursor-pointer transition ${
+                        sectorTaxonomyMode === 'THEME'
+                          ? 'bg-amber-600 text-white shadow'
+                          : 'text-amber-300/90 hover:text-white'
+                      }`}
+                    >
+                      ⚡ 16대 테마카드 (T01~T16)
+                    </button>
                   </div>
 
                   {/* ★ 핵심: ΔPBR·PER·가성비 부가필터 때문에 한국콜마·코스맥스 등이 가려지지 않도록 원클릭 전종목 해제 토글 */}
@@ -2709,12 +2888,12 @@ export default function TetrisScreenerView({
                       }}
                       className="text-amber-300 hover:underline font-bold cursor-pointer"
                     >
-                      ✕ 섹터 필터 해제 (전체 {results.length}종목)
+                      ✕ {selectedThemeMeta ? '테마' : '섹터'} 필터 해제 (전체 {results.length}종목)
                     </button>
                   )}
                 </div>
               </div>
-              <div className="flex flex-wrap items-center gap-1.5 max-h-28 overflow-y-auto pr-1">
+              <div className="flex flex-wrap items-center gap-1.5 max-h-32 overflow-y-auto pr-1">
                 <button
                   type="button"
                   onClick={() => {
@@ -2729,38 +2908,90 @@ export default function TetrisScreenerView({
                 >
                   전체 섹터 (필터통과 {results.length} / 전체 {universeResults.length || results.length}종목)
                 </button>
-                {sectorStats.map((sObj) => {
-                  const isSel = selectedSector === sObj.sector;
-                  return (
-                    <button
-                      key={sObj.sector}
-                      type="button"
-                      onClick={() => {
-                        const nextSec = isSel ? 'ALL' : sObj.sector;
-                        setSelectedSector(nextSec);
-                        setZoomPercent(100);
-                        setAnchorPoint(null);
-                      }}
-                      className={`px-2.5 py-1 rounded-lg text-xs font-bold cursor-pointer border transition flex items-center gap-1.5 ${isSel
-                        ? 'bg-indigo-950 text-white border-white shadow-md ring-1 ring-white/50'
-                        : sObj.count > 0
-                          ? 'bg-gray-950/90 text-gray-200 border-gray-800 hover:border-gray-600 hover:bg-gray-800/80'
-                          : 'bg-gray-950/40 text-gray-500 border-gray-800/60 hover:text-gray-300'
-                        }`}
-                      title={`${sObj.sector}: 현재 필터 통과 ${sObj.count}종목 / 업종 전체 ${sObj.totalCount}종목`}
-                    >
-                      <span
-                        className="inline-block w-2.5 h-2.5 rounded-full shrink-0"
-                        style={{ backgroundColor: sObj.color }}
-                      />
-                      <span>{sObj.sector}</span>
-                      <span className="text-[10px] font-mono text-gray-400">
-                        ({sObj.count}/{sObj.totalCount})
-                      </span>
-                    </button>
-                  );
-                })}
+                {sectorTaxonomyMode !== 'THEME' &&
+                  sectorStats.map((sObj) => {
+                    const isSel = selectedSector === sObj.sector;
+                    return (
+                      <button
+                        key={sObj.sector}
+                        type="button"
+                        onClick={() => {
+                          const nextSec = isSel ? 'ALL' : sObj.sector;
+                          setSelectedSector(nextSec);
+                          setZoomPercent(100);
+                          setAnchorPoint(null);
+                        }}
+                        className={`px-2.5 py-1 rounded-lg text-xs font-bold cursor-pointer border transition flex items-center gap-1.5 ${isSel
+                          ? 'bg-indigo-950 text-white border-white shadow-md ring-1 ring-white/50'
+                          : sObj.count > 0
+                            ? 'bg-gray-950/90 text-gray-200 border-gray-800 hover:border-gray-600 hover:bg-gray-800/80'
+                            : 'bg-gray-950/40 text-gray-500 border-gray-800/60 hover:text-gray-300'
+                          }`}
+                        title={`${sObj.sector}: 현재 필터 통과 ${sObj.count}종목 / 업종 전체 ${sObj.totalCount}종목`}
+                      >
+                        <span
+                          className="inline-block w-2.5 h-2.5 rounded-full shrink-0"
+                          style={{ backgroundColor: sObj.color }}
+                        />
+                        <span>{sObj.sector}</span>
+                        <span className="text-[10px] font-mono text-gray-400">
+                          ({sObj.count}/{sObj.totalCount})
+                        </span>
+                      </button>
+                    );
+                  })}
               </div>
+
+              {/* ⚡ 16대 테마카드 (고유 코드 T01~T16) 선택 바 — 선택 시 섹터와 동일하게 산점도(Plot)와 종목랭킹 산출 */}
+              {themeCardsMeta.length > 0 && (
+                <div className="pt-2 border-t border-gray-800/80 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="font-extrabold text-amber-300 flex items-center gap-1.5">
+                      <span>⚡ 16대 테마카드 선택 (코드 T01~T16)</span>
+                      <span className="text-gray-400 font-normal">
+                        — 테마카드 클릭 시 섹터 선택과 동일하게 밸류체인 종목들의 산점도(Plot)와 랭킹을 즉시 표시합니다
+                      </span>
+                    </span>
+                    {selectedThemeMeta && (
+                      <span className="font-mono text-amber-200 font-bold">
+                        선택됨: [{selectedThemeMeta.themeCode}] {selectedThemeMeta.icon} {selectedThemeMeta.name} (모멘텀 {selectedThemeMeta.momentumScore.toFixed(1)}점)
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 max-h-28 overflow-y-auto pr-1">
+                    {themeCardsMeta.map((th) => {
+                      const isSel = selectedSector === th.sectorKey;
+                      return (
+                        <button
+                          key={th.sectorKey}
+                          type="button"
+                          onClick={() => {
+                            const nextSec = isSel ? 'ALL' : th.sectorKey;
+                            setSelectedSector(nextSec);
+                            setZoomPercent(100);
+                            setAnchorPoint(null);
+                          }}
+                          className={`px-2.5 py-1 rounded-lg text-xs font-bold cursor-pointer border transition flex items-center gap-1.5 ${
+                            isSel
+                              ? 'bg-amber-600 text-white border-yellow-200 shadow-md ring-1 ring-amber-300'
+                              : 'bg-amber-950/25 text-amber-100 border-amber-500/35 hover:border-amber-400 hover:bg-amber-900/40'
+                          }`}
+                          title={`[${th.themeCode}] ${th.name} — 모멘텀 ${th.momentumScore.toFixed(1)}점 / 필터통과 ${th.matchedCount}종목 / 밸류체인 전체 ${th.totalCount}종목`}
+                        >
+                          <span className="px-1 py-0.2 rounded bg-black/40 border border-amber-400/40 font-mono text-[10px] text-amber-300 font-black">
+                            {th.themeCode}
+                          </span>
+                          <span>{th.icon}</span>
+                          <span>{th.name}</span>
+                          <span className="text-[10px] font-mono text-amber-200/80">
+                            ({th.matchedCount}/{th.totalCount})
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
 
             <div
@@ -3092,7 +3323,9 @@ export default function TetrisScreenerView({
                   {onlyUpwardSlope || roeFilterMode === 'GROWTH_UPWARD'
                     ? `📈 성장주 우상향 영역 (고PBR 시장프리미엄 허용 · 고ROE ≥ ${refRoe}% & 전분기비 기울기 ΔROE > 0 우상향만 채택)`
                     : '★ Sweet Spot (저PBR · 고ROE 핵심 발굴 영역)'}{' '}
-                  {selectedSector !== 'ALL' ? `— [${selectedSector}] 섹터` : ''}
+                  {selectedSector !== 'ALL'
+                    ? `— [${selectedSectorDisplay}] ${selectedThemeMeta ? '테마' : '섹터'}`
+                    : ''}
                 </text>
 
                 {/* 축 제목 */}
@@ -3341,9 +3574,12 @@ export default function TetrisScreenerView({
       <div className="bg-[#111] border border-gray-800 p-5 rounded-xl shadow-xl space-y-4 flex-1">
         <div className="flex flex-wrap justify-between items-center gap-2 border-b border-gray-800 pb-3">
           <h3 className="font-bold text-base text-white flex flex-wrap items-center gap-2">
-            <span>🏆 멀티팩터 투자순위 &amp; ROE/PBR 발굴 종목 리스트 {selectedSector !== 'ALL' ? `([${selectedSector}] 섹터)` : ''}</span>
+            <span>
+              🏆 멀티팩터 투자순위 &amp; ROE/PBR 발굴 종목 리스트{' '}
+              {selectedSector !== 'ALL' ? `([${selectedSectorDisplay}] ${selectedThemeMeta ? '테마' : '섹터'})` : ''}
+            </span>
             <span className="text-xs bg-emerald-900/80 border border-emerald-500/40 text-emerald-200 px-3 py-0.5 rounded-full font-mono">
-              차트 표기 {chartPlotState.visibleItems.length}개 종목 (1:1 동기화)
+              총 {totalRankingItems}종목 · {safeRankingPage}/{totalRankingPages}페이지 (페이지당 {RANKING_PAGE_SIZE}개)
             </span>
             {!bypassValuationFilters && (useMcapTier || useForeignIntensity) && (
               <span className="text-[11px] bg-amber-950/70 border border-amber-500/40 text-amber-200 px-2.5 py-0.5 rounded-full font-mono">
@@ -3593,30 +3829,115 @@ export default function TetrisScreenerView({
         )}
 
         {chartPlotState.visibleItems.length > 0 ? (
-          <div className="overflow-x-auto">
-            <table className="w-full text-xs text-left border-collapse whitespace-nowrap font-mono">
-              <thead>
-                <tr className="bg-gray-900/90 text-gray-300 border-b border-gray-800 select-none">
-                  <th
-                    onClick={() => handleTableSort('INVEST_SCORE')}
-                    title="클릭하여 7대 멀티팩터 투자순위 종합점수 정렬"
-                    className="p-2.5 font-sans text-amber-300 cursor-pointer hover:bg-gray-800/80 transition-colors"
-                  >
-                    🏆 투자순위 (점수·유형){' '}
-                    <span className={tableSortKey === 'INVEST_SCORE' ? 'text-amber-400 font-extrabold' : 'text-gray-600'}>
-                      {tableSortKey === 'INVEST_SCORE' ? (tableSortDir === 'asc' ? '▲' : '▼') : '⇅'}
+          <div className="space-y-2.5">
+            {/* 📄 상단 페이지네이션 + 가로 스크롤 퀵 컨트롤 바 */}
+            <div className="flex flex-wrap items-center justify-between gap-2 bg-gray-950/90 border border-gray-800 rounded-xl px-3 py-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-mono font-bold text-emerald-300">
+                  {rankingStartIdx + 1} ~ {Math.min(rankingStartIdx + RANKING_PAGE_SIZE, totalRankingItems)}위 / 총 {totalRankingItems}종목
+                </span>
+                <span className="text-[11px] text-gray-400">
+                  (맨 앞 <strong className="text-indigo-300">종목명·코드 고정</strong> · 아래 스크롤바로 우측 지표 확인)
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => scrollTableHorizontally(-360)}
+                  className="px-2 py-1 rounded-md bg-gray-900 hover:bg-gray-800 border border-gray-700 text-gray-200 font-bold text-[11px] cursor-pointer"
+                  title="테이블을 왼쪽으로 스크롤"
+                >
+                  ◀ 왼쪽
+                </button>
+                <button
+                  type="button"
+                  onClick={() => scrollTableHorizontally(360)}
+                  className="px-2 py-1 rounded-md bg-indigo-950/80 hover:bg-indigo-900 border border-indigo-500/50 text-indigo-200 font-bold text-[11px] cursor-pointer"
+                  title="테이블을 오른쪽으로 스크롤하여 나머지 컬럼 보기"
+                >
+                  오른쪽 컬럼 ▶
+                </button>
+                <span className="h-4 w-px bg-gray-800 mx-0.5" />
+                <button
+                  type="button"
+                  disabled={safeRankingPage <= 1}
+                  onClick={() => setRankingPage((p) => Math.max(1, p - 1))}
+                  className="px-2 py-1 rounded-md bg-gray-900 hover:bg-gray-800 disabled:opacity-40 border border-gray-700 text-gray-200 font-bold text-[11px] cursor-pointer"
+                >
+                  이전
+                </button>
+                {buildPageNumbers(safeRankingPage, totalRankingPages).map((pg, pIdx) =>
+                  pg === '...' ? (
+                    <span key={`top-dots-${pIdx}`} className="px-1 text-gray-500 font-mono">
+                      …
                     </span>
-                  </th>
-                  <th
-                    onClick={() => handleTableSort('NAME')}
-                    title="클릭하여 종목명 오름차순/내림차순 정렬"
-                    className="p-2.5 font-sans cursor-pointer hover:bg-gray-800/80 transition-colors"
-                  >
-                    종목명 (코드){' '}
-                    <span className={tableSortKey === 'NAME' ? 'text-amber-400 font-extrabold' : 'text-gray-600'}>
-                      {tableSortKey === 'NAME' ? (tableSortDir === 'asc' ? '▲' : '▼') : '⇅'}
-                    </span>
-                  </th>
+                  ) : (
+                    <button
+                      key={`top-pg-${pg}`}
+                      type="button"
+                      onClick={() => setRankingPage(pg)}
+                      className={`min-w-[28px] px-2 py-1 rounded-md font-mono font-extrabold text-[11px] border cursor-pointer transition ${
+                        safeRankingPage === pg
+                          ? 'bg-amber-500 text-slate-950 border-yellow-200 shadow'
+                          : 'bg-gray-900 text-gray-300 border-gray-700 hover:bg-gray-800'
+                      }`}
+                    >
+                      {pg}
+                    </button>
+                  )
+                )}
+                <button
+                  type="button"
+                  disabled={safeRankingPage >= totalRankingPages}
+                  onClick={() => setRankingPage((p) => Math.min(totalRankingPages, p + 1))}
+                  className="px-2 py-1 rounded-md bg-gray-900 hover:bg-gray-800 disabled:opacity-40 border border-gray-700 text-gray-200 font-bold text-[11px] cursor-pointer"
+                >
+                  다음
+                </button>
+              </div>
+            </div>
+
+            {/* ↔️ 상단 연동 가로 스크롤바 (테이블 위에서도 바로 우측 메뉴로 드래그 가능) */}
+            <div
+              ref={topScrollRef}
+              onScroll={handleTopScrollSync}
+              className="overflow-x-auto h-3.5 rounded-full bg-gray-950/80 border border-gray-800/80"
+              title="좌우로 드래그하여 우측 지표 컬럼들을 확인하세요"
+            >
+              <div style={{ width: `${tableScrollWidth}px`, height: '1px' }} />
+            </div>
+
+            <div
+              ref={tableScrollRef}
+              onScroll={handleTableScrollSync}
+              className="overflow-x-auto rounded-xl border border-gray-800/90"
+            >
+              <table
+                ref={tableElRef}
+                className="w-full text-xs text-left border-collapse whitespace-nowrap font-mono"
+              >
+                <thead>
+                  <tr className="bg-gray-900 text-gray-300 border-b border-gray-800 select-none">
+                    <th
+                      onClick={() => handleTableSort('NAME')}
+                      title="클릭하여 종목명 오름차순/내림차순 정렬 (좌측 고정 열)"
+                      className="sticky left-0 z-20 min-w-[165px] max-w-[200px] bg-[#0f1626] p-2.5 font-sans text-white cursor-pointer hover:bg-[#192338] transition-colors border-r-2 border-indigo-500/50 shadow-[6px_0_12px_-4px_rgba(0,0,0,0.85)]"
+                    >
+                      📌 종목명 (코드){' '}
+                      <span className={tableSortKey === 'NAME' ? 'text-amber-400 font-extrabold' : 'text-gray-500'}>
+                        {tableSortKey === 'NAME' ? (tableSortDir === 'asc' ? '▲' : '▼') : '⇅'}
+                      </span>
+                    </th>
+                    <th
+                      onClick={() => handleTableSort('INVEST_SCORE')}
+                      title="클릭하여 8대 멀티팩터 투자순위 종합점수 정렬"
+                      className="p-2.5 font-sans text-amber-300 cursor-pointer hover:bg-gray-800/80 transition-colors"
+                    >
+                      🏆 투자순위 (점수·유형){' '}
+                      <span className={tableSortKey === 'INVEST_SCORE' ? 'text-amber-400 font-extrabold' : 'text-gray-600'}>
+                        {tableSortKey === 'INVEST_SCORE' ? (tableSortDir === 'asc' ? '▲' : '▼') : '⇅'}
+                      </span>
+                    </th>
                   <th
                     onClick={() => handleTableSort('SECTOR')}
                     title="클릭하여 시장/업종 오름차순/내림차순 정렬"
@@ -3750,7 +4071,8 @@ export default function TetrisScreenerView({
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-800/80">
-                {chartPlotState.visibleItems.map((item: any, idx: number) => {
+                {paginatedRankingItems.map((item: any, idx: number) => {
+                  const globalRankIdx = rankingStartIdx + idx;
                   const roeUp = (item.qoq_roe_diff ?? 0) >= 0;
                   const prevRoe = Number(item.prev_q_roe ?? 0);
                   const curRoe = Number(item.roe ?? 0);
@@ -3765,6 +4087,13 @@ export default function TetrisScreenerView({
                   const liveGrade = String(item._liveGrade ?? item.invest_grade ?? 'B');
                   const bd = item._liveBreakdown || item.factor_scores || {};
                   const scoreTooltip = `괴리알파:${bd.divergence ?? '-'} | ROE:${bd.roe ?? '-'} | 목표가:${bd.target ?? '-'} | PBR:${bd.pbr ?? '-'} | 외국인:${bd.foreign ?? '-'} | 뉴스모멘텀:${bd.momentum ?? item.news_momentum_score ?? 50} | 시총:${bd.mcap ?? '-'} | 경기:${bd.macro ?? '-'}`;
+                  const stickyCellBg = isTurnaroundProfit
+                    ? 'bg-[#22190c] group-hover:bg-[#2a2218]'
+                    : isTurnaroundLoss
+                      ? 'bg-[#211026] group-hover:bg-[#2c1733]'
+                      : globalRankIdx < 3 && tableSortKey === 'INVEST_SCORE'
+                        ? 'bg-[#12182b] group-hover:bg-[#1b2440]'
+                        : 'bg-[#0e1118] group-hover:bg-[#171f33]';
                   return (
                     <tr
                       key={item.ticker}
@@ -3775,23 +4104,60 @@ export default function TetrisScreenerView({
                         ? 'bg-amber-950/20'
                         : isTurnaroundLoss
                           ? 'bg-fuchsia-950/20'
-                          : idx < 3 && tableSortKey === 'INVEST_SCORE'
+                          : globalRankIdx < 3 && tableSortKey === 'INVEST_SCORE'
                             ? 'bg-indigo-950/25'
                             : ''
                         }`}
                     >
+                      {/* 📌 좌측 고정 열: 종목명 + 종목코드만 고정 */}
+                      <td
+                        className={`sticky left-0 z-10 min-w-[165px] max-w-[200px] p-2.5 font-sans border-r-2 border-indigo-500/40 shadow-[6px_0_12px_-4px_rgba(0,0,0,0.85)] transition-colors ${stickyCellBg}`}
+                      >
+                        <div className="min-w-0">
+                          <div className="font-bold text-white group-hover:text-emerald-300 flex items-center gap-1.5 truncate">
+                            <span
+                              className={`px-1 py-0.2 rounded font-mono text-[10px] font-extrabold shrink-0 ${
+                                globalRankIdx === 0
+                                  ? 'bg-amber-400 text-slate-950'
+                                  : globalRankIdx === 1
+                                    ? 'bg-gray-300 text-slate-950'
+                                    : globalRankIdx === 2
+                                      ? 'bg-amber-700 text-amber-100'
+                                      : 'bg-gray-800 text-gray-400'
+                              }`}
+                            >
+                              #{globalRankIdx + 1}
+                            </span>
+                            <span className="truncate">{getStockName(item)}</span>
+                          </div>
+                          <div className="flex items-center gap-1.5 mt-0.5">
+                            <span className="text-[10px] text-gray-400 font-mono">{item.ticker}</span>
+                            {isTurnaroundProfit && (
+                              <span className="px-1 rounded bg-amber-400 text-slate-950 text-[9px] font-extrabold">
+                                🔥흑전
+                              </span>
+                            )}
+                            {isTurnaroundLoss && (
+                              <span className="px-1 rounded bg-fuchsia-600 text-white text-[9px] font-extrabold">
+                                ⚠️적전
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </td>
+
                       <td className="p-2.5 font-sans" title={scoreTooltip}>
                         <div className="flex items-center gap-1.5">
                           <span className={`px-1.5 py-0.5 rounded font-mono text-[11px] font-extrabold ${
-                            idx === 0
+                            globalRankIdx === 0
                               ? 'bg-amber-400 text-slate-950 shadow'
-                              : idx === 1
+                              : globalRankIdx === 1
                               ? 'bg-gray-300 text-slate-950'
-                              : idx === 2
+                              : globalRankIdx === 2
                               ? 'bg-amber-700 text-amber-100'
                               : 'bg-gray-800 text-gray-300'
                           }`}>
-                            #{idx + 1}
+                            #{globalRankIdx + 1}
                           </span>
                           <span className={`px-1.5 py-0.5 rounded font-mono text-[11px] font-extrabold border ${
                             liveGrade === 'S'
@@ -3816,25 +4182,6 @@ export default function TetrisScreenerView({
                             {item.alpha_priority_label}
                           </div>
                         )}
-                      </td>
-
-                      <td className="p-2.5 font-sans">
-                        <div>
-                          <div className="font-bold text-white group-hover:text-emerald-300 flex items-center gap-1.5">
-                            <span>{getStockName(item)}</span>
-                            {isTurnaroundProfit && (
-                              <span className="px-1.5 py-0.2 rounded bg-amber-400 text-slate-950 text-[10px] font-extrabold">
-                                🔥흑자전환
-                              </span>
-                            )}
-                            {isTurnaroundLoss && (
-                              <span className="px-1.5 py-0.2 rounded bg-fuchsia-600 text-white text-[10px] font-extrabold">
-                                ⚠️적자반전
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-[10px] text-gray-500 font-mono">{item.ticker}</div>
-                        </div>
                       </td>
 
                       <td className="p-2.5 font-sans">
@@ -4056,6 +4403,73 @@ export default function TetrisScreenerView({
                 })}
               </tbody>
             </table>
+          </div>
+
+          {/* 📄 하단 10개 단위 페이지네이션 바 (1페이지 · 2페이지 · 3페이지 ...) */}
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-gray-950/90 border border-gray-800 rounded-xl px-3.5 py-2.5 text-xs">
+            <div className="text-gray-400 font-mono">
+              표시 중:{' '}
+              <strong className="text-white">
+                {rankingStartIdx + 1} ~ {Math.min(rankingStartIdx + RANKING_PAGE_SIZE, totalRankingItems)}위
+              </strong>{' '}
+              (총 <strong className="text-emerald-300">{totalRankingItems}</strong>종목 ·{' '}
+              <strong className="text-amber-300">{safeRankingPage}</strong> / {totalRankingPages} 페이지)
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={safeRankingPage <= 1}
+                onClick={() => setRankingPage(1)}
+                className="px-2 py-1 rounded-md bg-gray-900 hover:bg-gray-800 disabled:opacity-40 border border-gray-700 text-gray-200 font-bold text-[11px] cursor-pointer"
+              >
+                ⏮ 처음
+              </button>
+              <button
+                type="button"
+                disabled={safeRankingPage <= 1}
+                onClick={() => setRankingPage((p) => Math.max(1, p - 1))}
+                className="px-2.5 py-1 rounded-md bg-gray-900 hover:bg-gray-800 disabled:opacity-40 border border-gray-700 text-gray-200 font-bold text-[11px] cursor-pointer"
+              >
+                ◀ 이전
+              </button>
+              {buildPageNumbers(safeRankingPage, totalRankingPages).map((pg, pIdx) =>
+                pg === '...' ? (
+                  <span key={`bot-dots-${pIdx}`} className="px-1.5 text-gray-500 font-mono">
+                    …
+                  </span>
+                ) : (
+                  <button
+                    key={`bot-pg-${pg}`}
+                    type="button"
+                    onClick={() => setRankingPage(pg)}
+                    className={`min-w-[32px] px-2.5 py-1 rounded-md font-mono font-extrabold text-xs border cursor-pointer transition ${
+                      safeRankingPage === pg
+                        ? 'bg-amber-500 text-slate-950 border-yellow-200 shadow-md'
+                        : 'bg-gray-900 text-gray-300 border-gray-700 hover:bg-gray-800'
+                    }`}
+                  >
+                    {pg}페이지
+                  </button>
+                )
+              )}
+              <button
+                type="button"
+                disabled={safeRankingPage >= totalRankingPages}
+                onClick={() => setRankingPage((p) => Math.min(totalRankingPages, p + 1))}
+                className="px-2.5 py-1 rounded-md bg-gray-900 hover:bg-gray-800 disabled:opacity-40 border border-gray-700 text-gray-200 font-bold text-[11px] cursor-pointer"
+              >
+                다음 ▶
+              </button>
+              <button
+                type="button"
+                disabled={safeRankingPage >= totalRankingPages}
+                onClick={() => setRankingPage(totalRankingPages)}
+                className="px-2 py-1 rounded-md bg-gray-900 hover:bg-gray-800 disabled:opacity-40 border border-gray-700 text-gray-200 font-bold text-[11px] cursor-pointer"
+              >
+                끝 ⏭
+              </button>
+            </div>
+          </div>
           </div>
         ) : (
           <div className="text-center py-16 text-gray-400 text-sm space-y-2">

@@ -970,14 +970,16 @@ def run_catalyst_momentum_scan(clean_delisted: bool = False) -> Dict[str, Any]:
         themes_board: List[Dict[str, Any]] = []
         all_theme_etfs_map: Dict[str, Dict[str, Any]] = {}
 
-        for t in THEME_DEFINITIONS:
+        for t_idx, t in enumerate(THEME_DEFINITIONS, start=1):
             tid = t["id"]
+            theme_code = f"T{t_idx:02d}"
             t_evs = theme_events.get(tid, [])
             t_etfs = _match_theme_etfs(etf_master, t)
             for ef in t_etfs:
                 all_theme_etfs_map[ef["code"]] = {
                     **ef,
                     "theme_id": tid,
+                    "theme_code": theme_code,
                     "theme_name": t["name"],
                     "theme_icon": t["icon"],
                 }
@@ -1027,8 +1029,11 @@ def run_catalyst_momentum_scan(clean_delisted: bool = False) -> Dict[str, Any]:
             related_stocks.sort(key=lambda x: (x["momentum_score"], x["market_cap_eok"]), reverse=True)
             bearish_stocks.sort(key=lambda x: x["momentum_score"])
 
+            all_theme_tickers = list(dict.fromkeys(mem["core"] + mem["related"] + mem["bearish"]))
+
             themes_board.append({
                 "id": tid,
+                "theme_code": theme_code,
                 "name": t["name"],
                 "icon": t["icon"],
                 "category": t["category"],
@@ -1040,6 +1045,7 @@ def run_catalyst_momentum_scan(clean_delisted: bool = False) -> Dict[str, Any]:
                 "confirmed_count": confirmed_cnt,
                 "headline": t_evs[0]["title"] if t_evs else f"{t['name']} 관련 실시간 모니터링 중",
                 "etfs": t_etfs,
+                "all_tickers": all_theme_tickers,
                 "core_stocks": core_stocks[:10],
                 "related_stocks": related_stocks[:12],
                 "bearish_stocks": bearish_stocks[:8],
