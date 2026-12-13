@@ -365,8 +365,12 @@ def cleanup_delisted_stocks() -> Dict[str, Any]:
     return {
         "success": True,
         "live_krx_active_count": len(active_codes),
+        "live_active_count": len(active_codes),
         "removed_count": len(removed_screener),
+        "removed_screener_count": len(removed_screener),
+        "removed_stocks_count": len(removed_stocks),
         "removed_sample": [{"ticker": t, "name": n} for t, n in removed_screener[:20]],
+        "removed_samples": [{"ticker": t, "name": n} for t, n in removed_screener[:20]],
         "remaining_screener_count": int(remaining_cnt),
         "cleaned_at_kst": (datetime.utcnow() + timedelta(hours=9)).strftime("%Y-%m-%d %H:%M:%S KST"),
     }
