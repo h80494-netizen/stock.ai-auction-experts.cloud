@@ -20,6 +20,34 @@ export default function StockDashboard({ stocks = [], globalStocks = [], globalS
   const [financialPeriod, setFinancialPeriod] = useState<'annual'|'quarterly'>('quarterly');
   const [livePrices, setLivePrices] = useState<Record<string, number>>({});
   const [liveQuotes, setLiveQuotes] = useState<Record<string, { price: number; change: number; changePct: number; volume?: number }>>({});
+  const [catalystDetail, setCatalystDetail] = useState<any>(null);
+  const [catalystLoading, setCatalystLoading] = useState<boolean>(false);
+
+  useEffect(() => {
+    const rawTk = String(stockDetails?.stock?.ticker || '').replace('KRX:', '').trim();
+    if (!rawTk) {
+      setCatalystDetail(null);
+      return;
+    }
+    let cancelled = false;
+    setCatalystLoading(true);
+    fetch(`/api/catalyst/stock/${encodeURIComponent(rawTk)}`, { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((json) => {
+        if (!cancelled && json && json.success) {
+          setCatalystDetail(json);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setCatalystDetail(null);
+      })
+      .finally(() => {
+        if (!cancelled) setCatalystLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [stockDetails?.stock?.ticker]);
 
   useEffect(() => {
     const combined = [...globalStocks, ...stocks];
@@ -727,6 +755,212 @@ export default function StockDashboard({ stocks = [], globalStocks = [], globalS
                 {businessSummary}
               </div>
             )}
+
+            {/* ⚡ 뉴스·리포트·밸류체인 모멘텀 심층 분석 카드 */}
+            <div className="bg-gradient-to-br from-[#101624] via-[#111827] to-[#0f172a] border border-amber-500/35 p-4 rounded-xl space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-800 pb-2">
+                <div className="flex items-center gap-2">
+                  <span className="text-base">⚡</span>
+                  <h3 className="text-white font-extrabold text-sm">
+                    뉴스 · 증권사 리포트 · 밸류체인 모멘텀 분석
+                  </h3>
+                  {catalystDetail?.updated_at_kst && (
+                    <span className="text-[10px] text-gray-400 font-mono">
+                      ({catalystDetail.updated_at_kst})
+                    </span>
+                  )}
+                </div>
+                {catalystLoading ? (
+                  <span className="text-xs text-amber-300 animate-pulse">모멘텀 분석 집계 중...</span>
+                ) : catalystDetail ? (
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`px-2.5 py-0.5 rounded-md text-xs font-black font-mono border ${
+                        Number(catalystDetail.score ?? 50) >= 70
+                          ? 'bg-rose-500/20 border-rose-400/60 text-rose-200'
+                          : Number(catalystDetail.score ?? 50) >= 58
+                            ? 'bg-amber-500/20 border-amber-400/60 text-amber-200'
+                            : Number(catalystDetail.score ?? 50) <= 42
+                              ? 'bg-sky-500/20 border-sky-400/60 text-sky-200'
+                              : 'bg-gray-800 border-gray-600 text-gray-200'
+                      }`}
+                    >
+                      모멘텀 지수 {Number(catalystDetail.score ?? 50).toFixed(1)} / 100
+                    </span>
+                    <span className="text-xs font-bold text-amber-300">
+                      {catalystDetail.direction_label || '➖ 중립'}
+                    </span>
+                  </div>
+                ) : null}
+              </div>
+
+              {catalystDetail && (
+                <>
+                  {/* 3대 세부 기여도 + 소속 테마 */}
+                  <div className="grid grid-cols-3 gap-2 text-xs">
+                    <div className="bg-black/40 border border-gray-800 rounded-lg px-2.5 py-2">
+                      <div className="text-[10px] text-gray-400">🏛️ 직접 공시·뉴스</div>
+                      <div
+                        className={`text-sm font-black font-mono mt-0.5 ${
+                          Number(catalystDetail.direct_score || 0) > 0
+                            ? 'text-rose-300'
+                            : Number(catalystDetail.direct_score || 0) < 0
+                              ? 'text-sky-300'
+                              : 'text-gray-300'
+                        }`}
+                      >
+                        {Number(catalystDetail.direct_score || 0) >= 0 ? '+' : ''}
+                        {Number(catalystDetail.direct_score || 0).toFixed(1)}
+                      </div>
+                    </div>
+                    <div className="bg-black/40 border border-gray-800 rounded-lg px-2.5 py-2">
+                      <div className="text-[10px] text-gray-400">📑 증권사 리포트</div>
+                      <div className="text-sm font-black font-mono text-indigo-300 mt-0.5">
+                        {Number(catalystDetail.report_score || 0) >= 0 ? '+' : ''}
+                        {Number(catalystDetail.report_score || 0).toFixed(1)}
+                      </div>
+                    </div>
+                    <div className="bg-black/40 border border-gray-800 rounded-lg px-2.5 py-2">
+                      <div className="text-[10px] text-gray-400">🔗 밸류체인 전파</div>
+                      <div
+                        className={`text-sm font-black font-mono mt-0.5 ${
+                          Number(catalystDetail.chain_score || 0) > 0
+                            ? 'text-amber-300'
+                            : Number(catalystDetail.chain_score || 0) < 0
+                              ? 'text-sky-300'
+                              : 'text-gray-300'
+                        }`}
+                      >
+                        {Number(catalystDetail.chain_score || 0) >= 0 ? '+' : ''}
+                        {Number(catalystDetail.chain_score || 0).toFixed(1)}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* 소속 밸류체인 테마 & 연동 테마 ETF */}
+                  {((catalystDetail.themes && catalystDetail.themes.length > 0) ||
+                    (catalystDetail.related_etfs && catalystDetail.related_etfs.length > 0)) && (
+                    <div className="space-y-2">
+                      {catalystDetail.themes && catalystDetail.themes.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[11px] text-gray-400 font-bold">소속 테마:</span>
+                          {catalystDetail.themes.map((th: any) => (
+                            <span
+                              key={th.id}
+                              className="px-2 py-0.5 rounded-md text-[11px] font-bold bg-indigo-950/70 border border-indigo-500/40 text-indigo-200"
+                            >
+                              {th.icon} {th.name} ({Number(th.momentum_score || 50).toFixed(0)}점)
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      {catalystDetail.related_etfs && catalystDetail.related_etfs.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[11px] text-gray-400 font-bold">📡 연동 테마 ETF:</span>
+                          {catalystDetail.related_etfs.map((ef: any) => (
+                            <a
+                              key={ef.code}
+                              href={`https://finance.naver.com/item/main.naver?code=${ef.code}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="px-2 py-0.5 rounded-md text-[11px] font-mono bg-black/50 border border-gray-700 hover:border-amber-400 text-gray-200 transition"
+                            >
+                              {ef.name}{' '}
+                              <span
+                                className={
+                                  Number(ef.change_pct || 0) >= 0
+                                    ? 'text-rose-400 font-bold'
+                                    : 'text-sky-400 font-bold'
+                                }
+                              >
+                                {Number(ef.change_pct || 0) >= 0 ? '+' : ''}
+                                {Number(ef.change_pct || 0).toFixed(2)}%
+                              </span>
+                            </a>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* 점수 산정 근거 뉴스/공시 + 증권사 리포트 2열 배치 */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+                    <div className="bg-black/35 border border-gray-800 rounded-lg p-2.5 space-y-1.5">
+                      <div className="text-[11px] font-extrabold text-amber-300">
+                        ⚡ 핵심 모멘텀 근거 (공시 · 뉴스 · 밸류체인)
+                      </div>
+                      {(catalystDetail.reasons || []).length === 0 ? (
+                        <div className="text-[11px] text-gray-500 py-2">
+                          최근 감지된 특이 뉴스/공시 촉매가 없습니다 (중립 50점).
+                        </div>
+                      ) : (
+                        <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+                          {(catalystDetail.reasons || []).slice(0, 6).map((rs: any, idx: number) => (
+                            <a
+                              key={idx}
+                              href={rs.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="block p-1.5 rounded bg-gray-900/70 hover:bg-gray-800 border border-gray-800 transition"
+                            >
+                              <div className="flex items-center justify-between gap-1 text-[10px]">
+                                <span className="text-amber-300 font-bold truncate">
+                                  [{rs.role}] {rs.stage_label}
+                                </span>
+                                <span
+                                  className={`font-mono font-black ${
+                                    Number(rs.points || 0) >= 0 ? 'text-rose-400' : 'text-sky-400'
+                                  }`}
+                                >
+                                  {Number(rs.points || 0) >= 0 ? '+' : ''}
+                                  {Number(rs.points || 0).toFixed(1)}
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-gray-200 line-clamp-1 mt-0.5">
+                                {rs.title} ↗
+                              </div>
+                            </a>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="bg-black/35 border border-gray-800 rounded-lg p-2.5 space-y-1.5">
+                      <div className="text-[11px] font-extrabold text-indigo-300">
+                        📑 최근 증권사 리포트 ({(catalystDetail.analyst_reports || []).length}건)
+                      </div>
+                      {(catalystDetail.analyst_reports || []).length === 0 ? (
+                        <div className="text-[11px] text-gray-500 py-2">
+                          최근 등록된 증권사 종목 리포트가 없습니다.
+                        </div>
+                      ) : (
+                        <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+                          {(catalystDetail.analyst_reports || []).map((rep: any, idx: number) => (
+                            <a
+                              key={idx}
+                              href={rep.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="block p-1.5 rounded bg-gray-900/70 hover:bg-gray-800 border border-gray-800 transition"
+                            >
+                              <div className="flex items-center justify-between text-[10px] text-indigo-300">
+                                <span className="font-bold">{rep.broker}</span>
+                                <span className="font-mono text-gray-400">{rep.date}</span>
+                              </div>
+                              <div className="text-[11px] text-gray-200 line-clamp-1 mt-0.5">
+                                {rep.title} ↗
+                              </div>
+                            </a>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+
             <FundamentalAnalysisView ticker={stockDetails.stock.ticker} />
           </div>
 

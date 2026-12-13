@@ -901,22 +901,24 @@ def _compute_tetris_investment_score(
     weights: Optional[dict] = None,
     macro_regime: str = "BALANCED",
     mcap_preference: str = "LARGE_PREF",
+    news_momentum_score: float = 50.0,
 ) -> dict:
     """
-    7대 멀티팩터 투자순위 정량 스코어링 (0~100점):
+    8대 멀티팩터 투자순위 정량 스코어링 (0~100점):
     - 1순위: ROE 상승(ΔROE>0)하는데 최근 주가가 하락(60D<0)한 저평가 종목
     - 2순위: 주가가 상승하지만 이익(ROE) 증가폭이 주가 상승률보다 더 큰 종목
-    - 목표가 대비 상승여력(잠재력), PBR 저평가, 외국인 20D·5D 순매수 강도, 대중소형주, 경기민감/둔감 반영
+    - 목표가 대비 상승여력(잠재력), PBR 저평가, 외국인 20D·5D 순매수 강도, 뉴스·리포트·밸류체인 모멘텀, 대중소형주, 경기민감/둔감 반영
     """
     w = weights or {}
-    w_div = float(w.get("divergence", 26.0))
-    w_roe = float(w.get("roe", 18.0))
-    w_target = float(w.get("target", 16.0))
-    w_pbr = float(w.get("pbr", 14.0))
-    w_foreign = float(w.get("foreign", 14.0))
+    w_div = float(w.get("divergence", 22.0))
+    w_roe = float(w.get("roe", 16.0))
+    w_target = float(w.get("target", 14.0))
+    w_pbr = float(w.get("pbr", 12.0))
+    w_foreign = float(w.get("foreign", 12.0))
+    w_momentum = float(w.get("momentum", 12.0))
     w_mcap = float(w.get("mcap", 6.0))
     w_macro = float(w.get("macro", 6.0))
-    w_sum = max(1.0, w_div + w_roe + w_target + w_pbr + w_foreign + w_mcap + w_macro)
+    w_sum = max(1.0, w_div + w_roe + w_target + w_pbr + w_foreign + w_momentum + w_mcap + w_macro)
 
     # ① 실적-주가 괴리 알파 (1순위: ROE↑ + 주가↓, 2순위: 주가↑이나 이익증가폭이 더 큼)
     # 이익(ROE) 상대 증가율(%) 추정: 전분기 대비 ROE 개선률
@@ -1005,12 +1007,16 @@ def _compute_tetris_investment_score(
     else:
         score_macro = 75.0
 
+    # ⑧ 뉴스·리포트·밸류체인 모멘텀 지수 (0~100, 중립 50)
+    score_momentum = _clamp(news_momentum_score if news_momentum_score is not None else 50.0)
+
     total_score = (
         score_div * w_div
         + score_roe * w_roe
         + score_target * w_target
         + score_pbr * w_pbr
         + score_foreign * w_foreign
+        + score_momentum * w_momentum
         + score_mcap * w_mcap
         + score_macro * w_macro
     ) / w_sum
@@ -1040,6 +1046,7 @@ def _compute_tetris_investment_score(
             "target": round(score_target, 1),
             "pbr": round(score_pbr, 1),
             "foreign": round(score_foreign, 1),
+            "momentum": round(score_momentum, 1),
             "mcap": round(score_mcap, 1),
             "macro": round(score_macro, 1),
         },
@@ -1158,6 +1165,15 @@ def get_dart_screener_results(conditions: dict):
 
     results = []
     for r in rows:
+        name_raw = str(r.get("name") or "").strip()
+        price_val = float(r.get("price") or 0.0)
+        mcap_eok = float(r.get("market_cap_eok") or 0.0)
+        # 상장폐지·비활성(가격/시총 0원)·스팩·정리매매 종목 자동 제외
+        if not name_raw or price_val <= 0 or mcap_eok <= 0:
+            continue
+        if any(bad_kw in name_raw for bad_kw in ("스팩", "SPAC", "정리매매", "상장폐지")):
+            continue
+
         roe = float(r.get("roe") or 0.0)
         prev_q_roe = float(r.get("prev_q_roe") or 0.0)
         qoq_roe_diff = float(r.get("qoq_roe_diff") or 0.0)
@@ -1167,7 +1183,6 @@ def get_dart_screener_results(conditions: dict):
         qoq_pbr_growth_pct = float(r.get("qoq_pbr_growth_pct") or 0.0)
         per = float(r.get("per") or 0.0)
         div_yield = float(r.get("div_yield") or 0.0)
-        price_val = float(r.get("price") or 0.0)
         eps_val = float(r.get("eps") or 0.0)
         dps_val = float(r.get("dps") or 0.0)
         if dps_val <= 0 and div_yield > 0 and price_val > 0:
@@ -1180,7 +1195,11 @@ def get_dart_screener_results(conditions: dict):
         roe_pbr_ratio = float(r.get("roe_pbr_ratio") or 0.0)
         qoq_price_g = float(r.get("qoq_price_growth_pct") or 0.0)
         yoy_price_g = float(r.get("yoy_price_growth_pct") or 0.0)
-        mcap_eok = float(r.get("market_cap_eok") or 0.0)
+        raw_mom_s = r.get("news_momentum_score")
+        news_momentum_score = float(raw_mom_s) if raw_mom_s is not None else 50.0
+        news_momentum_raw = float(r.get("news_momentum_raw") or 0.0)
+        catalyst_themes = str(r.get("catalyst_themes") or "").strip()
+        catalyst_summary = str(r.get("catalyst_summary") or "").strip()
         if mcap_eok >= 10000.0:
             mcap_tier = "LARGE"
             mcap_tier_label = "대형주"
@@ -1357,6 +1376,7 @@ def get_dart_screener_results(conditions: dict):
             weights=score_weights,
             macro_regime=macro_regime,
             mcap_preference=mcap_preference,
+            news_momentum_score=news_momentum_score,
         )
 
         # 선별 사유 태그 생성
@@ -1390,6 +1410,10 @@ def get_dart_screener_results(conditions: dict):
             tags.append(f"저PBR({pbr:.2f}배)")
         if div_yield >= 3.0:
             tags.append(f"💰고배당({div_yield:.1f}%)")
+        if news_momentum_score >= 65.0:
+            tags.append(f"⚡촉매모멘텀({news_momentum_score:.0f})")
+        elif news_momentum_score <= 38.0:
+            tags.append(f"⚠️역풍주의({news_momentum_score:.0f})")
 
         results.append({
             "ticker": r["ticker"],
@@ -1414,6 +1438,10 @@ def get_dart_screener_results(conditions: dict):
             "alpha_priority_code": score_info["alpha_priority_code"],
             "alpha_priority_label": score_info["alpha_priority_label"],
             "factor_scores": score_info["factor_scores"],
+            "news_momentum_score": round(news_momentum_score, 1),
+            "news_momentum_raw": round(news_momentum_raw, 1),
+            "catalyst_themes": catalyst_themes,
+            "catalyst_summary": catalyst_summary,
             "foreign_net_20d_eok": round(f_net_20d, 2),
             "foreign_net_5d_eok": round(f_net_5d, 2),
             "foreign_intensity_20d_pct": round(f_int_20d, 3),
@@ -1477,6 +1505,8 @@ def get_dart_screener_results(conditions: dict):
         results.sort(key=lambda x: (x["foreign_intensity_change_pct"], x["foreign_intensity_5d_pct"]), reverse=True)
     elif sort_by == "MARKET_CAP_DESC":
         results.sort(key=lambda x: x["market_cap_eok"], reverse=True)
+    elif sort_by == "NEWS_MOMENTUM":
+        results.sort(key=lambda x: (x["news_momentum_score"], x["invest_score"]), reverse=True)
     else:
         # 기본: 종목명 가나다순 정렬
         results.sort(key=lambda x: str(x.get("name") or ""))
@@ -2987,6 +3017,7 @@ GENERAL_MENU_ITEMS = [
     ("etf", "🗺️ ETF/ETN 맵"),
     ("sector_rs", "📈 섹터 상대강도"),
     ("tetris", "🧱 종목 필터링 (Tetris)"),
+    ("catalyst", "⚡ 뉴스·테마 모멘텀"),
     ("target", "🎯 AI 목표가/수익률"),
     ("dartlab", "📊 재무분석 (DartLab)"),
     ("reports", "📑 증권사 리포트 요약"),

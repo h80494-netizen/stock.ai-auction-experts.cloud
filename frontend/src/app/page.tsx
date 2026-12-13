@@ -18,6 +18,7 @@ import GlobalNewsRankingView from '@/components/GlobalNewsRankingView';
 import ETFStrategyView from '@/components/ETFStrategyView';
 import ETFSimulationHistoryView from '@/components/ETFSimulationHistoryView';
 import TetrisScreenerView from '@/components/TetrisScreenerView';
+import CatalystMomentumRadarView from '@/components/CatalystMomentumRadarView';
 import SectorRelativeStrengthView from '@/components/SectorRelativeStrengthView';
 import DartLabFinancialView from '@/components/DartLabFinancialView';
 import AnalystReportsView from '@/components/AnalystReportsView';
@@ -46,6 +47,7 @@ export default function Home() {
     'etf',
     'sector_rs',
     'tetris',
+    'catalyst',
     'target',
     'dartlab',
     'reports',
@@ -113,7 +115,7 @@ export default function Home() {
   const hasAnySpecialAccess =
     isAdmin || SPECIAL_MENU_IDS.some((id) => Boolean(menuPermissions[id]));
 
-  const [activeTab, setActiveTab] = useState<'integrated_pnl' | 'search' | 'price' | 'dartlab' | 'reports' | 'order' | 'competitor' | 'sector' | 'target' | 'heatmap' | 'global' | 'trending' | 'etf' | 'derivatives' | 'futures_sim' | 'scanner' | 'globalnews' | 'etf_strategy' | 'etf_history' | 'sector_rs' | 'tetris'>('integrated_pnl');
+  const [activeTab, setActiveTab] = useState<'integrated_pnl' | 'search' | 'price' | 'dartlab' | 'reports' | 'order' | 'competitor' | 'sector' | 'target' | 'heatmap' | 'global' | 'trending' | 'etf' | 'derivatives' | 'futures_sim' | 'scanner' | 'globalnews' | 'etf_strategy' | 'etf_history' | 'sector_rs' | 'tetris' | 'catalyst'>('integrated_pnl');
 
   // 권한 로드 후 현재 탭이 허용되지 않는 경우(예: 일반 승인 회원이 로그인 시), 허용된 첫 번째 일반화면으로 자동 이동
   useEffect(() => {
@@ -502,6 +504,7 @@ export default function Home() {
                 { id: 'etf', label: '🗺️ ETF/ETN 맵', accent: 'border-sky-500/50 text-sky-200', special: false },
                 { id: 'sector_rs', label: '📈 섹터 상대강도 (Sector RS)', accent: 'border-rose-500/60 text-rose-200', special: false },
                 { id: 'tetris', label: '🧱 종목 필터링 (Tetris)', accent: 'border-purple-500/50 text-purple-200', special: false },
+                { id: 'catalyst', label: '⚡ 뉴스·테마 모멘텀', accent: 'border-amber-500/60 text-amber-200', special: false },
                 { id: 'target', label: '🎯 AI 목표가/수익률', accent: 'border-rose-500/60 text-rose-200', special: false },
                 { id: 'dartlab', label: '📊 재무분석 (DartLab)', accent: 'border-indigo-500/60 text-indigo-200', special: false },
                 { id: 'reports', label: '📑 증권사 리포트 요약', accent: 'border-indigo-500/50 text-indigo-200', special: false },
@@ -638,6 +641,18 @@ export default function Home() {
               }`}
             >
               종목 필터링 (Tetris)
+            </button>
+          )}
+          {isMenuAllowed('catalyst') && (
+            <button
+              onClick={() => setActiveTab('catalyst')}
+              className={`px-3 py-1.5 rounded font-bold text-xs border whitespace-nowrap flex-shrink-0 ${
+                activeTab === 'catalyst'
+                  ? 'bg-amber-900/40 border-amber-500 text-amber-200 shadow-md shadow-amber-900/30'
+                  : 'bg-transparent border-transparent text-amber-300/90 hover:text-amber-200'
+              }`}
+            >
+              ⚡ 뉴스·테마 모멘텀
             </button>
           )}
           {isMenuAllowed('target') && (
@@ -922,6 +937,13 @@ export default function Home() {
             stocks={stocks}
             initialSector={selectedTetrisSector}
             onNavigateSectorRS={() => setActiveTab('sector_rs')}
+          />
+        ) : activeTab === 'catalyst' ? (
+          <CatalystMomentumRadarView
+            onSelectStock={(ticker: string) => {
+              setGlobalSearchTicker(ticker);
+              setActiveTab('search');
+            }}
           />
         ) : activeTab === 'dartlab' ? (
           <DartLabFinancialView initialTicker={globalSearchTicker || "005930"} onSelectTicker={(tk) => setGlobalSearchTicker(tk)} />

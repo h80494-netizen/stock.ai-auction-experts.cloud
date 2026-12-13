@@ -283,6 +283,13 @@ def start_scheduler():
             ensure_us_etf_auto_trader_worker()
         except Exception as etf_sched_err:
             print(f"US ETF Auto-Trader scheduler notice: {etf_sched_err}")
+
+        # 실시간 뉴스·리포트·밸류체인·테마ETF 모멘텀 백그라운드 워커 등록
+        try:
+            from catalyst_momentum_engine import ensure_catalyst_background_worker
+            ensure_catalyst_background_worker()
+        except Exception as cat_sched_err:
+            print(f"Catalyst Momentum worker notice: {cat_sched_err}")
         
         # 경쟁업체 차트 주기적 업데이트 (매일 아침 7시 30분)
         import subprocess
@@ -454,6 +461,8 @@ def api_export_tetris_screener_excel(req: ScreenerExcelExportRequest):
         "외국인 5D 순매수(억)",
         "외국인 5D 가속(%p)",
         "외국인 보유비율(%)",
+        "뉴스모멘텀 지수",
+        "핵심 촉매 테마",
         "60D 주가등락(%)",
         "20D 주가등락(%)",
         "핵심 포착 사유",
@@ -491,7 +500,7 @@ def api_export_tetris_screener_excel(req: ScreenerExcelExportRequest):
 
     int_cols = {1, 12, 13, 15, 23}
     pct2_cols = {14, 17, 18, 19, 20, 21, 22, 26, 28, 30}
-    pct1_cols = {3, 16, 24, 27, 29, 31, 32, 33}
+    pct1_cols = {3, 16, 24, 27, 29, 31, 32, 34, 35}
     center_cols = {1, 2, 6, 7, 10, 11, 25}
 
     for r_idx, item in enumerate(req.rows or [], start=1):
@@ -537,6 +546,8 @@ def api_export_tetris_screener_excel(req: ScreenerExcelExportRequest):
             round(_num(item.get("foreign_net_5d_eok"), 0.0), 1),
             round(_num(item.get("foreign_intensity_change_pct"), 0.0), 2),
             round(_num(item.get("foreign_hold_ratio"), 0.0), 1),
+            round(_num(item.get("news_momentum_score"), 50.0), 1),
+            str(item.get("catalyst_themes") or ""),
             round(_num(item.get("qoq_price_growth_pct"), 0.0), 1),
             round(_num(item.get("price_change_20d_pct"), 0.0), 1),
             tags_str,
@@ -575,7 +586,7 @@ def api_export_tetris_screener_excel(req: ScreenerExcelExportRequest):
         1: 9, 2: 9, 3: 10, 4: 26, 5: 18, 6: 11, 7: 9, 8: 15, 9: 18, 10: 11, 11: 10,
         12: 13, 13: 14, 14: 13, 15: 13, 16: 12, 17: 12, 18: 12, 19: 14, 20: 12, 21: 12,
         22: 11, 23: 13, 24: 15, 25: 11, 26: 15, 27: 16, 28: 14, 29: 15, 30: 15, 31: 14,
-        32: 14, 33: 14, 34: 34, 35: 40,
+        32: 14, 33: 24, 34: 14, 35: 14, 36: 34, 37: 40,
     }
     for col_idx, width in col_widths.items():
         ws.column_dimensions[get_column_letter(col_idx)].width = width
@@ -598,11 +609,12 @@ def api_export_tetris_screener_excel(req: ScreenerExcelExportRequest):
         ("경기구분 필터", str(meta.get("cyclicalFilter") or "ALL")),
         ("경기 가중치 모드", str(meta.get("macroRegime") or "BALANCED")),
         ("시총 선호 모드", str(meta.get("mcapPreference") or "LARGE_PREF")),
-        ("가중치 - 실적·주가괴리", f"{weights.get('divergence', 26)}%"),
-        ("가중치 - ROE·ΔROE", f"{weights.get('roe', 18)}%"),
-        ("가중치 - 목표가 잠재력", f"{weights.get('target', 16)}%"),
-        ("가중치 - PBR 저평가", f"{weights.get('pbr', 14)}%"),
-        ("가중치 - 외국인 강도", f"{weights.get('foreign', 14)}%"),
+        ("가중치 - 실적·주가괴리", f"{weights.get('divergence', 22)}%"),
+        ("가중치 - ROE·ΔROE", f"{weights.get('roe', 16)}%"),
+        ("가중치 - 목표가 잠재력", f"{weights.get('target', 14)}%"),
+        ("가중치 - PBR 저평가", f"{weights.get('pbr', 12)}%"),
+        ("가중치 - 외국인 강도", f"{weights.get('foreign', 12)}%"),
+        ("가중치 - 뉴스·리포트 모멘텀", f"{weights.get('momentum', 12)}%"),
         ("가중치 - 시총 규모", f"{weights.get('mcap', 6)}%"),
         ("가중치 - 경기민감/둔감", f"{weights.get('macro', 6)}%"),
     ]
@@ -640,6 +652,70 @@ def api_export_tetris_screener_excel(req: ScreenerExcelExportRequest):
             "Cache-Control": "no-store",
         },
     )
+
+
+# ==============================================================================
+# 실시간 뉴스·리포트·밸류체인·테마ETF 모멘텀 레이더 & 상장폐지 정리 API
+# ==============================================================================
+
+@app.get("/api/catalyst/radar")
+def api_get_catalyst_radar(force_refresh: bool = False):
+    """16대 밸류체인 테마 모멘텀 히트보드 + 실시간 테마 ETF 보드 + 뉴스·리포트·OpenDART 피드"""
+    try:
+        from catalyst_momentum_engine import get_catalyst_radar
+        data = get_catalyst_radar(force_refresh=force_refresh)
+        return {"success": True, **data}
+    except Exception as e:
+        return {"success": False, "error": str(e), "themes": [], "spot_theme_etfs": [], "recent_events": []}
+
+
+@app.post("/api/catalyst/refresh")
+def api_refresh_catalyst_radar(clean_delisted: bool = False):
+    """실시간 뉴스·리포트·OpenDART 공시·KRX 테마 ETF 즉시 재스캔 (선택적 상장폐지 정리 포함)"""
+    try:
+        from catalyst_momentum_engine import run_catalyst_momentum_scan
+        data = run_catalyst_momentum_scan(clean_delisted=clean_delisted)
+        return {"success": True, **data}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+@app.get("/api/catalyst/stock/{ticker}")
+def api_get_stock_catalyst_detail(ticker: str):
+    """개별 종목 뉴스·리포트·밸류체인 모멘텀 심층 분석 (종목조회 화면 연동)"""
+    try:
+        from catalyst_momentum_engine import get_stock_catalyst_detail
+        data = get_stock_catalyst_detail(ticker)
+        return {"success": True, **data}
+    except Exception as e:
+        return {
+            "success": False,
+            "error": str(e),
+            "ticker": ticker,
+            "score": 50.0,
+            "raw_score": 0.0,
+            "direction": "NEUTRAL",
+            "direction_label": "➖ 중립",
+            "direct_score": 0.0,
+            "report_score": 0.0,
+            "chain_score": 0.0,
+            "summary": "",
+            "themes": [],
+            "related_etfs": [],
+            "reasons": [],
+            "analyst_reports": [],
+        }
+
+
+@app.post("/api/dart/screener/cleanup-delisted")
+def api_cleanup_delisted_stocks():
+    """네이버 실시간 코스피/코스닥 상장사 마스터와 대조하여 상장폐지·스팩·정리매매 종목을 DB에서 삭제"""
+    try:
+        from catalyst_momentum_engine import cleanup_delisted_stocks
+        res = cleanup_delisted_stocks()
+        return res
+    except Exception as e:
+        return {"success": False, "error": str(e)}
 
 @app.get("/api/dart/fundamentals/{ticker}")
 def get_dart_fundamentals(ticker: str):

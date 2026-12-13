@@ -103,15 +103,16 @@ export default function TetrisScreenerView({
   >('ALL');
   const [chartSizePct, setChartSizePct] = useState<number>(75); // 그래프 박스 크기 축소/확대 비율 (50% ~ 100%, 디폴트 75%로 한눈에 표시)
 
-  // 🏆 7대 멀티팩터 투자순위 스코어링 가중치 & 매크로/시총 선호 설정
+  // 🏆 8대 멀티팩터 투자순위 스코어링 가중치 & 매크로/시총 선호 설정
   const [scoreWeights, setScoreWeights] = useState({
-    divergence: 26, // ① 실적-주가 괴리 알파 (1순위 ROE↑·주가↓, 2순위 이익증가>주가↑)
-    roe: 18,        // ② ROE 절대수준 & ΔROE 개선폭
-    target: 16,     // ③ 목표가 대비 잠재력 (상승여력)
-    pbr: 14,        // ④ PBR 저평가 (밸류에이션 갭)
-    foreign: 14,    // ⑤ 외국인 순매수 강도 (20D·5D·가속)
-    mcap: 6,        // ⑥ 시가총액 규모 (대·중·소형주)
-    macro: 6,       // ⑦ 경기민감 / 경기둔감 매크로 적합도
+    divergence: 22, // ① 실적-주가 괴리 알파 (1순위 ROE↑·주가↓, 2순위 이익증가>주가↑)
+    roe: 16,        // ② ROE 절대수준 & ΔROE 개선폭
+    target: 14,     // ③ 목표가 대비 잠재력 (상승여력)
+    pbr: 12,        // ④ PBR 저평가 (밸류에이션 갭)
+    foreign: 12,    // ⑤ 외국인 순매수 강도 (20D·5D·가속)
+    momentum: 12,   // ⑥ 뉴스·리포트·밸류체인 모멘텀 지수
+    mcap: 6,        // ⑦ 시가총액 규모 (대·중·소형주)
+    macro: 6,       // ⑧ 경기민감 / 경기둔감 매크로 적합도
   });
   const [macroRegime, setMacroRegime] = useState<'BALANCED' | 'CYCLICAL_PREF' | 'DEFENSIVE_PREF'>('BALANCED');
   const [mcapPreference, setMcapPreference] = useState<'LARGE_PREF' | 'BALANCED' | 'SMALL_MID_PREF'>('LARGE_PREF');
@@ -129,6 +130,7 @@ export default function TetrisScreenerView({
     | 'QOQ_ROE_DIFF'
     | 'PBR'
     | 'TARGET_UPSIDE'
+    | 'NEWS_MOMENTUM'
     | 'FOREIGN_20D'
     | 'FOREIGN_ACCEL'
     | 'PER'
@@ -228,6 +230,7 @@ export default function TetrisScreenerView({
     const sTarget = Number(fs.target ?? 45);
     const sPbr = Number(fs.pbr ?? 50);
     const sForeign = Number(fs.foreign ?? 50);
+    const sMomentum = Number(fs.momentum ?? it?.news_momentum_score ?? 50);
 
     const tier = it?.mcap_tier || (Number(it?.market_cap_eok || 0) >= 10000 ? 'LARGE' : Number(it?.market_cap_eok || 0) >= 2000 ? 'MID' : 'SMALL');
     const sMcap =
@@ -268,6 +271,7 @@ export default function TetrisScreenerView({
         scoreWeights.target +
         scoreWeights.pbr +
         scoreWeights.foreign +
+        scoreWeights.momentum +
         scoreWeights.mcap +
         scoreWeights.macro
     );
@@ -279,6 +283,7 @@ export default function TetrisScreenerView({
           sTarget * scoreWeights.target +
           sPbr * scoreWeights.pbr +
           sForeign * scoreWeights.foreign +
+          sMomentum * scoreWeights.momentum +
           sMcap * scoreWeights.mcap +
           sMacro * scoreWeights.macro) /
         wSum
@@ -307,6 +312,7 @@ export default function TetrisScreenerView({
         target: sTarget,
         pbr: sPbr,
         foreign: sForeign,
+        momentum: sMomentum,
         mcap: sMcap,
         macro: sMacro,
       },
@@ -966,6 +972,11 @@ export default function TetrisScreenerView({
           }
           case 'TARGET_UPSIDE':
             return (Number(a.target_upside_pct ?? -999) - Number(b.target_upside_pct ?? -999)) * dir;
+          case 'NEWS_MOMENTUM': {
+            const diff = Number(a.news_momentum_score ?? 50) - Number(b.news_momentum_score ?? 50);
+            if (Math.abs(diff) > 0.001) return diff * dir;
+            return (Number(a._liveScore ?? a.invest_score ?? 0) - Number(b._liveScore ?? b.invest_score ?? 0)) * dir;
+          }
           case 'NAME':
             return normalizeKoreanSortKey(getStockName(a)).localeCompare(normalizeKoreanSortKey(getStockName(b)), 'ko') * dir;
           case 'SECTOR': {
@@ -1420,6 +1431,9 @@ export default function TetrisScreenerView({
               } else if (s === 'TARGET_UPSIDE') {
                 setTableSortKey('TARGET_UPSIDE');
                 setTableSortDir('desc');
+              } else if (s === 'NEWS_MOMENTUM') {
+                setTableSortKey('NEWS_MOMENTUM');
+                setTableSortDir('desc');
               } else if (s === 'NAME_ASC') {
                 setTableSortKey('NAME');
                 setTableSortDir('asc');
@@ -1450,6 +1464,7 @@ export default function TetrisScreenerView({
             className="bg-gray-900 border border-gray-700 rounded-lg px-2.5 py-1.5 text-emerald-300 font-bold"
           >
             <option value="SCORE_DESC">🏆 정렬: 멀티팩터 투자순위 높은 순 (기본)</option>
+            <option value="NEWS_MOMENTUM">⚡ 정렬: 뉴스·리포트 모멘텀 지수 높은 순</option>
             <option value="DIV_YIELD_DESC">💰 정렬: 배당수익률 높은 순 (고배당 우선)</option>
             <option value="TARGET_UPSIDE">🎯 정렬: 목표가 대비 상승여력(잠재력) 큰 순</option>
             <option value="NAME_ASC">정렬: 종목명 가나다순</option>
@@ -3378,7 +3393,7 @@ export default function TetrisScreenerView({
           </div>
         </div>
 
-        {/* 🎛️ 7대 멀티팩터 비중 조정 & 경기민감/둔감·시총선호 실시간 스코어링 컨트롤러 */}
+        {/* 🎛️ 8대 멀티팩터 비중 조정 & 경기민감/둔감·시총선호 실시간 스코어링 컨트롤러 */}
         {showScoringPanel && (() => {
           const totalW =
             scoreWeights.divergence +
@@ -3386,6 +3401,7 @@ export default function TetrisScreenerView({
             scoreWeights.target +
             scoreWeights.pbr +
             scoreWeights.foreign +
+            scoreWeights.momentum +
             scoreWeights.mcap +
             scoreWeights.macro;
           return (
@@ -3396,7 +3412,7 @@ export default function TetrisScreenerView({
                   <button
                     type="button"
                     onClick={() => {
-                      setScoreWeights({ divergence: 26, roe: 18, target: 16, pbr: 14, foreign: 14, mcap: 6, macro: 6 });
+                      setScoreWeights({ divergence: 22, roe: 16, target: 14, pbr: 12, foreign: 12, momentum: 12, mcap: 6, macro: 6 });
                       setMacroRegime('BALANCED');
                       setMcapPreference('LARGE_PREF');
                       setCyclicalFilter('ALL');
@@ -3405,12 +3421,12 @@ export default function TetrisScreenerView({
                     }}
                     className="px-2.5 py-1 rounded-md bg-amber-900/60 hover:bg-amber-800/80 border border-amber-400/50 text-amber-100 font-bold cursor-pointer"
                   >
-                    🏆 기본 1·2순위 알파 (ROE↑주가↓+이익가속)
+                    🏆 기본 1·2순위 알파 (ROE↑주가↓+모멘텀)
                   </button>
                   <button
                     type="button"
                     onClick={() => {
-                      setScoreWeights({ divergence: 28, roe: 14, target: 18, pbr: 10, foreign: 14, mcap: 4, macro: 12 });
+                      setScoreWeights({ divergence: 24, roe: 12, target: 14, pbr: 10, foreign: 12, momentum: 12, mcap: 4, macro: 12 });
                       setMacroRegime('CYCLICAL_PREF');
                       setTableSortKey('INVEST_SCORE');
                       setTableSortDir('desc');
@@ -3422,7 +3438,7 @@ export default function TetrisScreenerView({
                   <button
                     type="button"
                     onClick={() => {
-                      setScoreWeights({ divergence: 20, roe: 20, target: 12, pbr: 20, foreign: 10, mcap: 6, macro: 12 });
+                      setScoreWeights({ divergence: 18, roe: 18, target: 12, pbr: 18, foreign: 10, momentum: 8, mcap: 6, macro: 10 });
                       setMacroRegime('DEFENSIVE_PREF');
                       setTableSortKey('INVEST_SCORE');
                       setTableSortDir('desc');
@@ -3434,7 +3450,19 @@ export default function TetrisScreenerView({
                   <button
                     type="button"
                     onClick={() => {
-                      setScoreWeights({ divergence: 20, roe: 12, target: 26, pbr: 10, foreign: 22, mcap: 5, macro: 5 });
+                      setScoreWeights({ divergence: 16, roe: 12, target: 16, pbr: 8, foreign: 14, momentum: 26, mcap: 4, macro: 4 });
+                      setMacroRegime('BALANCED');
+                      setTableSortKey('INVEST_SCORE');
+                      setTableSortDir('desc');
+                    }}
+                    className="px-2.5 py-1 rounded-md bg-orange-950/70 hover:bg-orange-900/80 border border-orange-500/50 text-orange-200 font-bold cursor-pointer"
+                  >
+                    ⚡ 뉴스·리포트 촉매 집중
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setScoreWeights({ divergence: 18, roe: 10, target: 24, pbr: 10, foreign: 20, momentum: 10, mcap: 4, macro: 4 });
                       setMacroRegime('BALANCED');
                       setTableSortKey('INVEST_SCORE');
                       setTableSortDir('desc');
@@ -3519,14 +3547,15 @@ export default function TetrisScreenerView({
                 </div>
               </div>
 
-              {/* 7대 팩터 비중 슬라이더 */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 pt-1">
+              {/* 8대 팩터 비중 슬라이더 */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2 pt-1">
                 {([
                   { key: 'divergence', label: '🥇 실적-주가괴리', desc: 'ROE↑주가↓·이익가속', color: 'accent-amber-400 text-amber-300' },
                   { key: 'roe', label: '📈 ROE·ΔROE', desc: '수익성 & 개선폭', color: 'accent-emerald-400 text-emerald-300' },
                   { key: 'target', label: '🎯 목표가 잠재력', desc: '컨센서스 상승여력', color: 'accent-cyan-400 text-cyan-300' },
                   { key: 'pbr', label: '💎 PBR 저평가', desc: '자산대비 저평가', color: 'accent-sky-400 text-sky-300' },
                   { key: 'foreign', label: '🔥 외국인 강도', desc: '20D·5D·가속', color: 'accent-rose-400 text-rose-300' },
+                  { key: 'momentum', label: '⚡ 뉴스·리포트', desc: '공시·밸류체인 촉매', color: 'accent-orange-400 text-orange-300' },
                   { key: 'mcap', label: '🏢 시총 규모', desc: '대·중·소형주', color: 'accent-yellow-400 text-yellow-300' },
                   { key: 'macro', label: '🌐 경기민감/둔감', desc: '매크로 적합도', color: 'accent-purple-400 text-purple-300' },
                 ] as const).map((f) => (
@@ -3689,6 +3718,16 @@ export default function TetrisScreenerView({
                     </span>
                   </th>
                   <th
+                    onClick={() => handleTableSort('NEWS_MOMENTUM')}
+                    title="클릭하여 실시간 뉴스·리포트·OpenDART·밸류체인 모멘텀 지수(0~100, 중립 50) 정렬"
+                    className="p-2.5 text-right text-orange-300 cursor-pointer hover:bg-gray-800/80 transition-colors"
+                  >
+                    ⚡ 모멘텀 (촉매){' '}
+                    <span className={tableSortKey === 'NEWS_MOMENTUM' ? 'text-amber-400 font-extrabold' : 'text-gray-600'}>
+                      {tableSortKey === 'NEWS_MOMENTUM' ? (tableSortDir === 'asc' ? '▲' : '▼') : '⇅'}
+                    </span>
+                  </th>
+                  <th
                     onClick={() => handleTableSort('PRICE_GROWTH')}
                     title="클릭하여 60일(분기) 주가등락률 정렬"
                     className="p-2.5 text-right cursor-pointer hover:bg-gray-800/80 transition-colors"
@@ -3725,7 +3764,7 @@ export default function TetrisScreenerView({
                   const liveScore = Number(item._liveScore ?? item.invest_score ?? 0);
                   const liveGrade = String(item._liveGrade ?? item.invest_grade ?? 'B');
                   const bd = item._liveBreakdown || item.factor_scores || {};
-                  const scoreTooltip = `괴리알파:${bd.divergence ?? '-'} | ROE:${bd.roe ?? '-'} | 목표가:${bd.target ?? '-'} | PBR:${bd.pbr ?? '-'} | 외국인:${bd.foreign ?? '-'} | 시총:${bd.mcap ?? '-'} | 경기:${bd.macro ?? '-'}`;
+                  const scoreTooltip = `괴리알파:${bd.divergence ?? '-'} | ROE:${bd.roe ?? '-'} | 목표가:${bd.target ?? '-'} | PBR:${bd.pbr ?? '-'} | 외국인:${bd.foreign ?? '-'} | 뉴스모멘텀:${bd.momentum ?? item.news_momentum_score ?? 50} | 시총:${bd.mcap ?? '-'} | 경기:${bd.macro ?? '-'}`;
                   return (
                     <tr
                       key={item.ticker}
@@ -3964,6 +4003,33 @@ export default function TetrisScreenerView({
                         )}
                       </td>
 
+                      <td
+                        className="p-2.5 text-right"
+                        title={item.catalyst_summary || item.catalyst_themes || '뉴스·리포트 중립(50)'}
+                      >
+                        {(() => {
+                          const ms = Number(item.news_momentum_score ?? 50);
+                          const badgeCls =
+                            ms >= 70
+                              ? 'text-rose-300 bg-rose-950/60 border-rose-500/50'
+                              : ms >= 58
+                                ? 'text-amber-300 bg-amber-950/50 border-amber-500/40'
+                                : ms <= 42
+                                  ? 'text-sky-300 bg-sky-950/60 border-sky-500/50'
+                                  : 'text-gray-400 bg-gray-900 border-gray-700';
+                          return (
+                            <>
+                              <span className={`inline-block px-1.5 py-0.5 rounded border font-mono font-extrabold text-xs ${badgeCls}`}>
+                                {ms.toFixed(1)}
+                              </span>
+                              <div className="text-[10px] text-gray-400 max-w-[115px] truncate ml-auto mt-0.5 font-sans">
+                                {item.catalyst_themes || (ms > 52 ? '촉매 감지' : ms < 48 ? '역풍 주의' : '중립')}
+                              </div>
+                            </>
+                          );
+                        })()}
+                      </td>
+
                       <td className="p-2.5 text-right">
                         <div className={`font-bold ${qPriceG >= 0 ? 'text-emerald-400' : 'text-sky-400'}`}>
                           60D {qPriceG >= 0 ? `+${qPriceG}%` : `${qPriceG}%`}
@@ -4015,6 +4081,7 @@ export default function TetrisScreenerView({
             scoreWeights.target +
             scoreWeights.pbr +
             scoreWeights.foreign +
+            scoreWeights.momentum +
             scoreWeights.mcap +
             scoreWeights.macro
         );
@@ -4035,7 +4102,7 @@ export default function TetrisScreenerView({
                     <span>멀티팩터 투자순위 스코어링 가중치 매뉴얼</span>
                   </h3>
                   <p className="text-[11px] text-gray-400 mt-1">
-                    종목필터링 하단 리스트의 투자순위(#1, #2, ...)와 종합점수(100점 만점)를 산출하는 7대 팩터 가중치·수식·등급 기준입니다.
+                    종목필터링 하단 리스트의 투자순위(#1, #2, ...)와 종합점수(100점 만점)를 산출하는 8대 팩터 가중치·수식·등급 기준입니다.
                   </p>
                 </div>
                 <button
@@ -4071,9 +4138,9 @@ export default function TetrisScreenerView({
                 </div>
               </div>
 
-              {/* 2. 7대 팩터별 가중치 & 구체적 산출 수식표 */}
+              {/* 2. 8대 팩터별 가중치 & 구체적 산출 수식표 */}
               <div className="space-y-2">
-                <div className="font-extrabold text-white text-sm">📊 7대 멀티팩터별 가중치 및 세부 점수 산출 기준</div>
+                <div className="font-extrabold text-white text-sm">📊 8대 멀티팩터별 가중치 및 세부 점수 산출 기준</div>
                 <div className="overflow-x-auto">
                   <table className="w-full text-left border-collapse border border-gray-800 text-[11px]">
                     <thead>
@@ -4124,15 +4191,24 @@ export default function TetrisScreenerView({
                       </tr>
                       <tr>
                         <td className="p-2 border border-gray-800 font-extrabold text-rose-300">⑤ 외국인 순매수 강도</td>
-                        <td className="p-2 border border-gray-800 text-center font-mono font-bold">14%</td>
+                        <td className="p-2 border border-gray-800 text-center font-mono font-bold">12%</td>
                         <td className="p-2 border border-gray-800 text-center font-mono font-extrabold text-rose-200">{scoreWeights.foreign}% ({effPct(scoreWeights.foreign)})</td>
                         <td className="p-2 border border-gray-800 leading-relaxed">
                           • 시총 대비 20일 누적 강도(<strong>40%</strong>) + 5일 누적 강도(<strong>35%</strong>) + 5일 강도 가속도(<strong>25%</strong>)<br />
                           • 20일(&gt;+0.05%) · 5일(&gt;+0.02%) <strong>동시 순매집 종목 +10점 보너스</strong>
                         </td>
                       </tr>
+                      <tr className="bg-orange-950/20">
+                        <td className="p-2 border border-gray-800 font-extrabold text-orange-300">⑥ 뉴스·리포트·밸류체인 모멘텀</td>
+                        <td className="p-2 border border-gray-800 text-center font-mono font-bold">12%</td>
+                        <td className="p-2 border border-gray-800 text-center font-mono font-extrabold text-orange-200">{scoreWeights.momentum}% ({effPct(scoreWeights.momentum)})</td>
+                        <td className="p-2 border border-gray-800 leading-relaxed">
+                          • <strong>OpenDART 대형계약·M&A 공시 + 증권사 리포트 + 스팟뉴스</strong>를 확정성(체결 1.0x / MOU 0.78x / 가능성 0.58x)·시간감쇠·방향성(+수혜/-역풍)으로 산출 (0~100점, 중립 50점)<br />
+                          • 16대 밸류체인(K-방산·반도체·전력·원전·조선·로봇·전고체·냉각·유가·K-푸드·K-뷰티·K-POP·K-약국·M&A 등) 대표주 이벤트 발생 시 1·2차 부품/소재주 전파 및 유가급등 역풍(항공·화학) 감점 자동 반영
+                        </td>
+                      </tr>
                       <tr>
-                        <td className="p-2 border border-gray-800 font-extrabold text-yellow-300">⑥ 시가총액 규모</td>
+                        <td className="p-2 border border-gray-800 font-extrabold text-yellow-300">⑦ 시가총액 규모</td>
                         <td className="p-2 border border-gray-800 text-center font-mono font-bold">6%</td>
                         <td className="p-2 border border-gray-800 text-center font-mono font-extrabold text-yellow-200">{scoreWeights.mcap}% ({effPct(scoreWeights.mcap)})</td>
                         <td className="p-2 border border-gray-800 leading-relaxed">
@@ -4141,7 +4217,7 @@ export default function TetrisScreenerView({
                         </td>
                       </tr>
                       <tr>
-                        <td className="p-2 border border-gray-800 font-extrabold text-purple-300">⑦ 경기민감 / 경기둔감</td>
+                        <td className="p-2 border border-gray-800 font-extrabold text-purple-300">⑧ 경기민감 / 경기둔감</td>
                         <td className="p-2 border border-gray-800 text-center font-mono font-bold">6%</td>
                         <td className="p-2 border border-gray-800 text-center font-mono font-extrabold text-purple-200">{scoreWeights.macro}% ({effPct(scoreWeights.macro)})</td>
                         <td className="p-2 border border-gray-800 leading-relaxed">
