@@ -160,6 +160,7 @@ export default function TetrisScreenerView({
   const [results, setResults] = useState<any[]>([]);
   const [universeResults, setUniverseResults] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
+  const [exportingExcel, setExportingExcel] = useState(false);
   const [error, setError] = useState('');
   const [hoveredStock, setHoveredStock] = useState<any | null>(null);
   const [showQoqTrajectory, setShowQoqTrajectory] = useState<boolean>(false);
@@ -1192,6 +1193,98 @@ export default function TetrisScreenerView({
     anchorPoint,
     zoomPercent,
   ]);
+
+  const handleExportRankingExcel = async () => {
+    const exportSource =
+      chartPlotState.visibleItems.length > 0 ? chartPlotState.visibleItems : filteredResults;
+    if (!exportSource || exportSource.length === 0) {
+      alert('저장할 종목랭킹 리스트가 없습니다.');
+      return;
+    }
+
+    setExportingExcel(true);
+    const nowKst = new Date(Date.now() + 9 * 3600 * 1000);
+    const tsTag = nowKst
+      .toISOString()
+      .replace(/[-:T]/g, '')
+      .slice(0, 12);
+    const sectorTag = String(selectedSector === 'ALL' ? '전체' : selectedSector).replace(/[\\/:*?"<>|\s]/g, '_');
+
+    const payloadRows = exportSource.map((it: any, idx: number) => ({
+      ...it,
+      rank: idx + 1,
+      name: getStockName(it),
+      invest_score: Number(it._liveScore ?? it.invest_score ?? 0),
+      invest_grade: String(it._liveGrade ?? it.invest_grade ?? 'B'),
+    }));
+
+    try {
+      const res = await fetch('/api/dart/screener/export-excel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          rows: payloadRows,
+          meta: {
+            marketFilter,
+            selectedSector,
+            sortLabel: `${tableSortKey} (${tableSortDir === 'desc' ? '내림차순' : '오름차순'})`,
+            cyclicalFilter,
+            macroRegime,
+            mcapPreference,
+            scoreWeights,
+          },
+        }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `종목랭킹_리스트_${sectorTag}_${tsTag}.xlsx`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(url);
+      setSaveMessage(`✅ 엑셀 저장 완료 (${payloadRows.length}종목 · .xlsx)`);
+      setTimeout(() => setSaveMessage(''), 4000);
+    } catch (err) {
+      console.error('Excel export fallback to CSV:', err);
+      const csvHeaders = [
+        '투자순위', '등급', '점수', '발굴유형', '종목명', '종목코드', '시장', '업종', '세부업종',
+        '경기성향', '규모', '현재가', '시총(억)', '배당수익률(%)', 'DPS(원)', '배당성향(%)',
+        '현재ROE(%)', '전분기ROE(%)', 'ΔROE(%p)', '현재PBR', '전분기PBR', 'PER',
+        '목표가', '상승여력(%)', '외국인20D(%)', '외국인5D(%)', '외국인가속(%p)', '60D등락(%)', '20D등락(%)', '포착사유',
+      ];
+      const esc = (v: any) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+      const csvLines = [
+        csvHeaders.map(esc).join(','),
+        ...payloadRows.map((r: any) =>
+          [
+            r.rank, r.invest_grade, r.invest_score, r.alpha_priority_label || '', r.name, `'${r.ticker}`,
+            r.market || '', r.sector || '', r.sub_sector || '', r.cyclical_label || '', r.mcap_tier_label || '',
+            r.price || 0, r.market_cap_eok || 0, r.div_yield || 0, r.dps || 0, r.payout_ratio || 0,
+            r.roe || 0, r.prev_q_roe || 0, r.qoq_roe_diff || 0, r.pbr || 0, r.prev_q_pbr || 0, r.per || '',
+            r.target_price || '', r.target_upside_pct ?? '', r.foreign_intensity_20d_pct || 0,
+            r.foreign_intensity_5d_pct || 0, r.foreign_intensity_change_pct || 0,
+            r.qoq_price_growth_pct || 0, r.price_change_20d_pct || 0, (r.selection_tags || []).join(' / '),
+          ]
+            .map(esc)
+            .join(',')
+        ),
+      ];
+      const csvBlob = new Blob(['\uFEFF' + csvLines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+      const url = window.URL.createObjectURL(csvBlob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `종목랭킹_리스트_${sectorTag}_${tsTag}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(url);
+    } finally {
+      setExportingExcel(false);
+    }
+  };
 
   return (
     <div className="flex flex-col h-full bg-[#0a0a0a] text-gray-200 p-4 sm:p-6 overflow-y-auto space-y-5">
@@ -3251,7 +3344,21 @@ export default function TetrisScreenerView({
               </span>
             )}
           </h3>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={exportingExcel || (chartPlotState.visibleItems.length === 0 && filteredResults.length === 0)}
+              onClick={handleExportRankingExcel}
+              className="px-3 py-1 rounded-lg text-xs font-extrabold bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white border border-emerald-400/70 cursor-pointer shadow flex items-center gap-1.5 transition"
+              title="현재 화면에 정렬·필터링된 종목랭킹 리스트(투자순위·점수·배당·ROE·PBR·외국인·목표가 + 적용 가중치 시트)를 정식 엑셀(.xlsx) 파일로 저장합니다"
+            >
+              <span>{exportingExcel ? '⏳' : '📥'}</span>
+              <span>
+                {exportingExcel
+                  ? '엑셀 생성 중...'
+                  : `엑셀(.xlsx) 저장 (${chartPlotState.visibleItems.length || filteredResults.length}종목)`}
+              </span>
+            </button>
             <button
               type="button"
               onClick={() => setShowScoringManualModal(true)}

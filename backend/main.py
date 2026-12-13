@@ -16,7 +16,9 @@ from fastapi import FastAPI, HTTPException, Request, BackgroundTasks
 # Global executor for yfinance to prevent OOM
 yf_executor = concurrent.futures.ThreadPoolExecutor(max_workers=20)
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+import io
+from urllib.parse import quote
 import shutil
 import traceback
 from pydantic import BaseModel
@@ -398,6 +400,246 @@ def api_sync_tetris_fundamentals():
     from tetris_fundamentals_sync import trigger_background_fundamentals_sync
     res = trigger_background_fundamentals_sync()
     return {"success": True, **res}
+
+
+class ScreenerExcelExportRequest(BaseModel):
+    rows: List[Dict[str, Any]] = []
+    meta: Optional[Dict[str, Any]] = None
+
+
+@app.post("/api/dart/screener/export-excel")
+def api_export_tetris_screener_excel(req: ScreenerExcelExportRequest):
+    """
+    종목필터링 멀티팩터 투자순위 랭킹 리스트를 정식 Excel(.xlsx) 파일로 생성하여 반환합니다.
+    - Sheet 1: 종목랭킹 리스트 (헤더 스타일, 틀 고정, 자동 필터, 숫자 서식, 종목코드 텍스트 보존)
+    - Sheet 2: 적용 필터·가중치 요약
+    """
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "종목랭킹 리스트"
+
+    headers = [
+        "투자순위",
+        "투자등급",
+        "투자점수",
+        "발굴유형",
+        "종목명",
+        "종목코드",
+        "시장",
+        "업종(중분류)",
+        "세부업종",
+        "경기성향",
+        "규모구분",
+        "현재가(원)",
+        "시가총액(억원)",
+        "배당수익률(%)",
+        "주당배당금(원)",
+        "배당성향(%)",
+        "현재 ROE(%)",
+        "전분기 ROE(%)",
+        "기울기 ΔROE(%p)",
+        "현재 PBR(배)",
+        "전분기 PBR(배)",
+        "PER(배)",
+        "목표가(원)",
+        "목표가 상승여력(%)",
+        "목표가 기준",
+        "외국인 20D 강도(%)",
+        "외국인 20D 순매수(억)",
+        "외국인 5D 강도(%)",
+        "외국인 5D 순매수(억)",
+        "외국인 5D 가속(%p)",
+        "외국인 보유비율(%)",
+        "60D 주가등락(%)",
+        "20D 주가등락(%)",
+        "핵심 포착 사유",
+        "주요 사업내용",
+    ]
+
+    header_fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
+    header_font = Font(name="맑은 고딕", size=10, bold=True, color="FFFFFF")
+    zebra_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+    top3_fill = PatternFill(start_color="FEF9C3", end_color="FEF9C3", fill_type="solid")
+    body_font = Font(name="맑은 고딕", size=10, color="0F172A")
+    bold_font = Font(name="맑은 고딕", size=10, bold=True, color="0F172A")
+    thin_side = Side(border_style="thin", color="CBD5E1")
+    cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+    ws.append(headers)
+    ws.row_dimensions[1].height = 26
+    for col_idx in range(1, len(headers) + 1):
+        cell = ws.cell(row=1, column=col_idx)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border = cell_border
+
+    def _num(v, default=0.0):
+        try:
+            if v is None or v == "":
+                return default
+            fv = float(v)
+            if fv != fv:  # NaN
+                return default
+            return fv
+        except Exception:
+            return default
+
+    int_cols = {1, 12, 13, 15, 23}
+    pct2_cols = {14, 17, 18, 19, 20, 21, 22, 26, 28, 30}
+    pct1_cols = {3, 16, 24, 27, 29, 31, 32, 33}
+    center_cols = {1, 2, 6, 7, 10, 11, 25}
+
+    for r_idx, item in enumerate(req.rows or [], start=1):
+        ticker_str = str(item.get("ticker") or "").replace("KRX:", "").strip()
+        if ticker_str.isdigit() and len(ticker_str) < 6:
+            ticker_str = ticker_str.zfill(6)
+
+        mcap_eok = _num(item.get("market_cap_eok"), 0.0)
+        mcap_label = item.get("mcap_tier_label") or ("대형주" if mcap_eok >= 10000 else ("중형주" if mcap_eok >= 2000 else "소형주"))
+        tags_raw = item.get("selection_tags") or []
+        tags_str = " / ".join([str(t) for t in tags_raw]) if isinstance(tags_raw, list) else str(tags_raw)
+        tp_src = "컨센서스" if item.get("target_price_source") == "CONSENSUS" else ("내재가치" if _num(item.get("target_price")) > 0 else "-")
+
+        row_vals = [
+            int(item.get("rank") or r_idx),
+            str(item.get("invest_grade") or item.get("_liveGrade") or "-"),
+            round(_num(item.get("invest_score", item.get("_liveScore")), 0.0), 1),
+            str(item.get("alpha_priority_label") or "-"),
+            str(item.get("name") or ticker_str),
+            ticker_str,
+            str(item.get("market") or "코스피"),
+            str(item.get("sector") or "-"),
+            str(item.get("sub_sector") or item.get("sector") or "-"),
+            str(item.get("cyclical_label") or "성장"),
+            str(mcap_label),
+            int(round(_num(item.get("price"), 0.0))),
+            int(round(mcap_eok)),
+            round(_num(item.get("div_yield"), 0.0), 2),
+            int(round(_num(item.get("dps"), 0.0))),
+            round(_num(item.get("payout_ratio"), 0.0), 1),
+            round(_num(item.get("roe"), 0.0), 2),
+            round(_num(item.get("prev_q_roe"), 0.0), 2),
+            round(_num(item.get("qoq_roe_diff"), 0.0), 2),
+            round(_num(item.get("pbr"), 0.0), 2),
+            round(_num(item.get("prev_q_pbr"), 0.0), 2),
+            round(_num(item.get("per"), 0.0), 2) if _num(item.get("per"), 0.0) > 0 else None,
+            int(round(_num(item.get("target_price"), 0.0))) if _num(item.get("target_price"), 0.0) > 0 else None,
+            round(_num(item.get("target_upside_pct"), 0.0), 1) if _num(item.get("target_price"), 0.0) > 0 else None,
+            tp_src,
+            round(_num(item.get("foreign_intensity_20d_pct"), 0.0), 2),
+            round(_num(item.get("foreign_net_20d_eok"), 0.0), 1),
+            round(_num(item.get("foreign_intensity_5d_pct"), 0.0), 2),
+            round(_num(item.get("foreign_net_5d_eok"), 0.0), 1),
+            round(_num(item.get("foreign_intensity_change_pct"), 0.0), 2),
+            round(_num(item.get("foreign_hold_ratio"), 0.0), 1),
+            round(_num(item.get("qoq_price_growth_pct"), 0.0), 1),
+            round(_num(item.get("price_change_20d_pct"), 0.0), 1),
+            tags_str,
+            str(item.get("business_desc") or ""),
+        ]
+        ws.append(row_vals)
+        excel_row = r_idx + 1
+        ws.row_dimensions[excel_row].height = 20
+        is_top3 = r_idx <= 3
+        row_fill = top3_fill if is_top3 else (zebra_fill if r_idx % 2 == 0 else None)
+
+        for col_idx in range(1, len(headers) + 1):
+            c = ws.cell(row=excel_row, column=col_idx)
+            c.font = bold_font if (is_top3 or col_idx in (1, 2, 3, 5)) else body_font
+            c.border = cell_border
+            if row_fill is not None:
+                c.fill = row_fill
+            if col_idx == 6:
+                c.number_format = "@"
+            elif col_idx in int_cols:
+                c.number_format = "#,##0"
+            elif col_idx in pct2_cols:
+                c.number_format = "0.00"
+            elif col_idx in pct1_cols:
+                c.number_format = "0.0"
+
+            if col_idx in center_cols:
+                c.alignment = Alignment(horizontal="center", vertical="center")
+            elif col_idx in int_cols or col_idx in pct2_cols or col_idx in pct1_cols:
+                c.alignment = Alignment(horizontal="right", vertical="center")
+            else:
+                c.alignment = Alignment(horizontal="left", vertical="center")
+
+    # 열 너비 자동 설정 + 틀 고정 + 자동 필터
+    col_widths = {
+        1: 9, 2: 9, 3: 10, 4: 26, 5: 18, 6: 11, 7: 9, 8: 15, 9: 18, 10: 11, 11: 10,
+        12: 13, 13: 14, 14: 13, 15: 13, 16: 12, 17: 12, 18: 12, 19: 14, 20: 12, 21: 12,
+        22: 11, 23: 13, 24: 15, 25: 11, 26: 15, 27: 16, 28: 14, 29: 15, 30: 15, 31: 14,
+        32: 14, 33: 14, 34: 34, 35: 40,
+    }
+    for col_idx, width in col_widths.items():
+        ws.column_dimensions[get_column_letter(col_idx)].width = width
+    ws.freeze_panes = "F2"
+    last_col_letter = get_column_letter(len(headers))
+    ws.auto_filter.ref = f"A1:{last_col_letter}{max(2, len(req.rows or []) + 1)}"
+
+    # Sheet 2: 적용 필터·가중치 요약
+    ws_meta = wb.create_sheet(title="적용 필터·가중치 요약")
+    now_kst = (datetime.utcnow() + timedelta(hours=9)).strftime("%Y-%m-%d %H:%M:%S KST")
+    meta = req.meta or {}
+    weights = meta.get("scoreWeights") or {}
+    summary_rows = [
+        ("항목", "적용 내용"),
+        ("추출 일시 (KST)", now_kst),
+        ("추출 종목 수", f"{len(req.rows or [])}개"),
+        ("선택 시장", str(meta.get("marketFilter") or "ALL")),
+        ("선택 업종/섹터", str(meta.get("selectedSector") or "ALL")),
+        ("정렬 기준", str(meta.get("sortLabel") or "투자순위 높은 순")),
+        ("경기구분 필터", str(meta.get("cyclicalFilter") or "ALL")),
+        ("경기 가중치 모드", str(meta.get("macroRegime") or "BALANCED")),
+        ("시총 선호 모드", str(meta.get("mcapPreference") or "LARGE_PREF")),
+        ("가중치 - 실적·주가괴리", f"{weights.get('divergence', 26)}%"),
+        ("가중치 - ROE·ΔROE", f"{weights.get('roe', 18)}%"),
+        ("가중치 - 목표가 잠재력", f"{weights.get('target', 16)}%"),
+        ("가중치 - PBR 저평가", f"{weights.get('pbr', 14)}%"),
+        ("가중치 - 외국인 강도", f"{weights.get('foreign', 14)}%"),
+        ("가중치 - 시총 규모", f"{weights.get('mcap', 6)}%"),
+        ("가중치 - 경기민감/둔감", f"{weights.get('macro', 6)}%"),
+    ]
+    for s_idx, (k_lbl, v_lbl) in enumerate(summary_rows, start=1):
+        ws_meta.append([k_lbl, v_lbl])
+        c1 = ws_meta.cell(row=s_idx, column=1)
+        c2 = ws_meta.cell(row=s_idx, column=2)
+        c1.border = cell_border
+        c2.border = cell_border
+        if s_idx == 1:
+            c1.fill = header_fill
+            c2.fill = header_fill
+            c1.font = header_font
+            c2.font = header_font
+        else:
+            c1.font = bold_font
+            c2.font = body_font
+    ws_meta.column_dimensions["A"].width = 26
+    ws_meta.column_dimensions["B"].width = 42
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+
+    ts_file = (datetime.utcnow() + timedelta(hours=9)).strftime("%Y%m%d_%H%M")
+    sector_tag = str(meta.get("selectedSector") or "전체").replace("/", "_").replace(" ", "")
+    filename_kr = f"종목랭킹_리스트_{sector_tag}_{ts_file}.xlsx"
+    encoded_fn = quote(filename_kr)
+
+    return StreamingResponse(
+        buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f"attachment; filename=\"stock_ranking_{ts_file}.xlsx\"; filename*=UTF-8''{encoded_fn}",
+            "Cache-Control": "no-store",
+        },
+    )
 
 @app.get("/api/dart/fundamentals/{ticker}")
 def get_dart_fundamentals(ticker: str):
