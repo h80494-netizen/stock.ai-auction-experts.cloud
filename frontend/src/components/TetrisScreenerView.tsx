@@ -154,6 +154,9 @@ export default function TetrisScreenerView({
 
   useEffect(() => {
     if (initialSector) {
+      if (String(initialSector).startsWith('THEME:')) {
+        setSectorTaxonomyMode('THEME');
+      }
       setSelectedSector(initialSector);
       setZoomPercent(100);
       setAnchorPoint(null);

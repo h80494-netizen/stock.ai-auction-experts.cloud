@@ -49,8 +49,11 @@ export default function SectorRelativeStrengthView({
   onExploreSectorInTetris,
   onSelectStockTicker,
 }: SectorRelativeStrengthViewProps) {
+  const [groupMode, setGroupMode] = useState<"SECTOR" | "THEME">("SECTOR");
   const [periodDays, setPeriodDays] = useState<number>(20);
   const [marketFilter, setMarketFilter] = useState<"ALL" | "KOSPI" | "KOSDAQ">("ALL");
+  const isThemeMode = groupMode === "THEME";
+  const unitLabel = isThemeMode ? "테마" : "업종";
   // 기본 모드를 RS_SPREAD(KOSPI 상승률 = 0 기준 상대강도 + 68%/95%/99% 신뢰구간)로 설정
   const [chartDisplayMode, setChartDisplayMode] = useState<"RS_SPREAD" | "RETURN_PCT" | "INDEX_100">("RS_SPREAD");
   const [chartGroupFilter, setChartGroupFilter] = useState<
@@ -63,24 +66,30 @@ export default function SectorRelativeStrengthView({
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string>("");
 
-  const fetchSectorRS = async (pDays = periodDays, mkt = marketFilter) => {
+  const fetchSectorRS = async (pDays = periodDays, mkt = marketFilter, gMode = groupMode) => {
     setLoading(true);
     setError("");
     try {
-      const res = await fetch(`/api/sector/relative-strength?period_days=${pDays}&market=${mkt}`);
+      const res = await fetch(`/api/sector/relative-strength?period_days=${pDays}&market=${mkt}&group_mode=${gMode}`, {
+        cache: "no-store",
+      });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json = await res.json();
       if (json && json.success) {
         setData(json);
-        if (!customSelectedSectors.length && Array.isArray(json.strongest_top5)) {
+        if (Array.isArray(json.strongest_top5)) {
           const initSectors = [
             ...(json.strongest_top5 || []).slice(0, 3).map((s: any) => s.sector),
             ...(json.weakest_bottom5 || []).slice(0, 2).map((s: any) => s.sector),
           ];
-          setCustomSelectedSectors(initSectors);
+          setCustomSelectedSectors((prev) => {
+            const validNames = new Set((json.sectors || []).map((s: any) => s.sector));
+            const kept = prev.filter((nm) => validNames.has(nm));
+            return kept.length > 0 ? kept : initSectors;
+          });
         }
       } else {
-        setError("섹터 상대강도 데이터를 불러오지 못했습니다.");
+        setError("섹터/테마 상대강도 데이터를 불러오지 못했습니다.");
       }
     } catch (e: any) {
       setError(e?.message || "네트워크 오류");
@@ -90,8 +99,8 @@ export default function SectorRelativeStrengthView({
   };
 
   useEffect(() => {
-    fetchSectorRS(periodDays, marketFilter);
-  }, [periodDays, marketFilter]);
+    fetchSectorRS(periodDays, marketFilter, groupMode);
+  }, [periodDays, marketFilter, groupMode]);
 
   const activeChartSectors = useMemo(() => {
     if (!data || !Array.isArray(data.sectors)) return [];
@@ -228,28 +237,69 @@ export default function SectorRelativeStrengthView({
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <span className="px-2.5 py-0.5 rounded-full bg-indigo-500/20 border border-indigo-400/50 text-indigo-200 text-[11px] font-extrabold">
-                📈 KOSPI 상승률(=0 기준) & 68%·95%·99% 신뢰구간 기반 섹터 상대강도(RS) 판별
+                📈 KOSPI 상승률(=0 기준) & 68%·95%·99% 신뢰구간 기반 {isThemeMode ? "16대 뉴스·테마 상대강도(RS)" : "섹터 상대강도(RS)"} 판별
               </span>
               {data && (
                 <span className="text-xs font-mono text-slate-300">
                   분석 구간: {data.start_date} ~ {data.latest_date} ({periodLabel}) ·{" "}
-                  <strong className="text-rose-400">KOSPI 상회 {data.outperform_sector_count}개 업종</strong> vs{" "}
-                  <strong className="text-sky-400">KOSPI 하회 {data.underperform_sector_count}개 업종</strong>
+                  <strong className="text-rose-400">KOSPI 상회 {data.outperform_sector_count}개 {unitLabel}</strong> vs{" "}
+                  <strong className="text-sky-400">KOSPI 하회 {data.underperform_sector_count}개 {unitLabel}</strong>
                 </span>
               )}
             </div>
             <h1 className="text-lg sm:text-xl font-black text-white mt-1">
-              KOSPI 지수 상승률(=0 기준선) & 68%·95%·99% 신뢰구간 섹터 상대강도 →{" "}
+              KOSPI 지수 상승률(=0 기준선) & 68%·95%·99% 신뢰구간 {isThemeMode ? "⚡ 16대 뉴스·테마 상대강도" : "섹터 상대강도"} →{" "}
               <span className="text-purple-300">종목 필터링(Tetris) 연동 탐색</span>
             </h1>
             <p className="text-xs text-slate-300 mt-0.5">
-              시가총액 가중치(<strong className="text-amber-300">Σ 시총비중 × 섹터수익률 = KOSPI 상승률</strong>) 정합성을 적용하여, 비중이 큰 반도체가 시장보다 더 하락하면 다른 업종들은 자연스럽게 KOSPI 대비 아웃퍼폼(+RS)으로 판별됩니다.{" "}
-              <strong className="text-emerald-300">±68%(1σ) · ±95%(2σ) · ±99%(2.58σ) 신뢰구간 라인</strong>을 돌파한 강세/약세 업종을 찾고 즉시{" "}
-              <strong className="text-purple-300">🧱 종목 필터링(Tetris)</strong>으로 이동하세요.
+              {isThemeMode ? (
+                <>
+                  뉴스·리포트·OpenDART 공시 기반 <strong className="text-amber-300">16대 밸류체인 테마(T01~T16)</strong>의 종목 시총가중·테마 ETF 등락률을 KOSPI 지수 대비 상대강도(+RS 강세 테마 / -RS 약세 테마)와{" "}
+                  <strong className="text-emerald-300">±68% · ±95% · ±99% 신뢰구간</strong>으로 판별하고 즉시{" "}
+                  <strong className="text-purple-300">🧱 종목 필터링(Tetris)</strong>으로 이동하세요.
+                </>
+              ) : (
+                <>
+                  시가총액 가중치(<strong className="text-amber-300">Σ 시총비중 × 섹터수익률 = KOSPI 상승률</strong>) 정합성을 적용하여, 비중이 큰 반도체가 시장보다 더 하락하면 다른 업종들은 자연스럽게 KOSPI 대비 아웃퍼폼(+RS)으로 판별됩니다.{" "}
+                  <strong className="text-emerald-300">±68%(1σ) · ±95%(2σ) · ±99%(2.58σ) 신뢰구간 라인</strong>을 돌파한 강세/약세 업종을 찾고 즉시{" "}
+                  <strong className="text-purple-300">🧱 종목 필터링(Tetris)</strong>으로 이동하세요.
+                </>
+              )}
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-xs">
+            {/* 🏭 KRX 섹터 (30개) vs ⚡ 16대 뉴스·테마 (T01~T16) 모드 전환 스위치 */}
+            <div className="flex items-center bg-slate-950 border border-amber-500/50 rounded-xl p-1 gap-1 shadow-lg">
+              <button
+                type="button"
+                onClick={() => {
+                  setGroupMode("SECTOR");
+                  setFocusedSector(null);
+                }}
+                className={`px-3 py-1.5 rounded-lg font-extrabold cursor-pointer transition ${
+                  !isThemeMode
+                    ? "bg-indigo-600 text-white shadow"
+                    : "text-slate-400 hover:text-white"
+                }`}
+              >
+                🏭 KRX 섹터 (30개)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setGroupMode("THEME");
+                  setFocusedSector(null);
+                }}
+                className={`px-3 py-1.5 rounded-lg font-extrabold cursor-pointer transition ${
+                  isThemeMode
+                    ? "bg-amber-500 text-slate-950 shadow"
+                    : "text-amber-300 hover:text-white"
+                }`}
+              >
+                ⚡ 16대 뉴스·테마 (T01~T16)
+              </button>
+            </div>
             {/* 기간 선택 (당일 · 1주 · 1개월 · 3개월 · 6개월 · 1년) */}
             <div className="flex flex-wrap items-center bg-slate-950 border border-slate-800 rounded-xl p-1 gap-1">
               {[
@@ -302,7 +352,7 @@ export default function SectorRelativeStrengthView({
             <div className="bg-slate-950/90 border border-rose-500/40 rounded-xl p-3.5 space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="px-2 py-0.5 rounded bg-rose-500/20 border border-rose-400/50 text-rose-300 text-xs font-extrabold">
-                  🔥 최근 최강 강세업종 TOP 5 (+68%·+95%·+99% 신뢰구간 상회)
+                  🔥 최근 최강 강세{unitLabel} TOP 5 (+68%·+95%·+99% 신뢰구간 상회)
                 </span>
                 <span className="text-[11px] text-slate-300 font-mono">
                   KOSPI 지수 상승률:{" "}
@@ -335,12 +385,22 @@ export default function SectorRelativeStrengthView({
                         {sec.ci_zone}
                       </div>
                       <div className="text-[10px] font-mono text-slate-400 mt-0.5">
-                        시총비중 {sec.market_cap_weight_pct}% · 우상향 {sec.tetris_upward_10_count}종목
+                        {isThemeMode && sec.catalyst_momentum_score != null ? (
+                          <>
+                            ⚡모멘텀 <strong className="text-amber-300">{sec.catalyst_momentum_score}</strong> · ETF{" "}
+                            <strong className={Number(sec.etf_avg_change_pct || 0) >= 0 ? "text-rose-400" : "text-sky-400"}>
+                              {Number(sec.etf_avg_change_pct || 0) >= 0 ? "+" : ""}
+                              {sec.etf_avg_change_pct}%
+                            </strong>
+                          </>
+                        ) : (
+                          <>시총비중 {sec.market_cap_weight_pct}% · 우상향 {sec.tetris_upward_10_count}종목</>
+                        )}
                       </div>
                     </div>
                     <button
                       type="button"
-                      onClick={() => onExploreSectorInTetris && onExploreSectorInTetris(sec.sector)}
+                      onClick={() => onExploreSectorInTetris && onExploreSectorInTetris(sec.tetris_key || sec.sector)}
                       className="mt-2 w-full py-1 px-2 rounded-lg bg-purple-600/90 hover:bg-purple-500 text-white text-[10px] font-extrabold cursor-pointer transition shadow"
                     >
                       🧱 종목 필터링 탐색 →
@@ -354,7 +414,7 @@ export default function SectorRelativeStrengthView({
             <div className="bg-slate-950/90 border border-sky-500/40 rounded-xl p-3.5 space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="px-2 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-sky-300 text-xs font-extrabold">
-                  ❄️ 최근 약세/소외업종 TOP 5 (-68%·-95%·-99% 신뢰구간 하회)
+                  ❄️ 최근 약세/소외{unitLabel} TOP 5 (-68%·-95%·-99% 신뢰구간 하회)
                 </span>
                 <span className="text-[11px] text-slate-300 font-mono">
                   신뢰구간: ±68%({ciInfo.ci68}%p) · ±95%({ciInfo.ci95}%p) · ±99%({ciInfo.ci99}%p)
@@ -383,12 +443,22 @@ export default function SectorRelativeStrengthView({
                         {sec.ci_zone}
                       </div>
                       <div className="text-[10px] font-mono text-slate-400 mt-0.5">
-                        시총비중 {sec.market_cap_weight_pct}% · 우상향 {sec.tetris_upward_10_count}종목
+                        {isThemeMode && sec.catalyst_momentum_score != null ? (
+                          <>
+                            ⚡모멘텀 <strong className="text-amber-300">{sec.catalyst_momentum_score}</strong> · ETF{" "}
+                            <strong className={Number(sec.etf_avg_change_pct || 0) >= 0 ? "text-rose-400" : "text-sky-400"}>
+                              {Number(sec.etf_avg_change_pct || 0) >= 0 ? "+" : ""}
+                              {sec.etf_avg_change_pct}%
+                            </strong>
+                          </>
+                        ) : (
+                          <>시총비중 {sec.market_cap_weight_pct}% · 우상향 {sec.tetris_upward_10_count}종목</>
+                        )}
                       </div>
                     </div>
                     <button
                       type="button"
-                      onClick={() => onExploreSectorInTetris && onExploreSectorInTetris(sec.sector)}
+                      onClick={() => onExploreSectorInTetris && onExploreSectorInTetris(sec.tetris_key || sec.sector)}
                       className="mt-2 w-full py-1 px-2 rounded-lg bg-slate-800 hover:bg-purple-600 border border-slate-700 text-slate-200 hover:text-white text-[10px] font-extrabold cursor-pointer transition"
                     >
                       🧱 종목 필터링 탐색 →
@@ -406,7 +476,7 @@ export default function SectorRelativeStrengthView({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="px-2.5 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/60 text-amber-300 text-xs font-extrabold">
-                  🚀 [한달(20일) 하위 → 1주(5일) → 당일(1일)] 상대강도 랭킹 연속 상승·턴어라운드 포착 섹터
+                  🚀 [한달(20일) 하위 → 1주(5일) → 당일(1일)] 상대강도 랭킹 연속 상승·턴어라운드 포착 {unitLabel}
                 </span>
                 <span className="text-[11px] text-slate-300">
                   1개월 기준 랭킹은 낮았으나 최근 1주일과 당일 기준으로 상대강도 순위가 가파르게 올라오는 신규 수급 유입 업종입니다.
@@ -481,7 +551,7 @@ export default function SectorRelativeStrengthView({
 
                   <button
                     type="button"
-                    onClick={() => onExploreSectorInTetris && onExploreSectorInTetris(sec.sector)}
+                    onClick={() => onExploreSectorInTetris && onExploreSectorInTetris(sec.tetris_key || sec.sector)}
                     className="mt-2 w-full py-1 px-2 rounded-lg bg-purple-600/90 hover:bg-purple-500 text-white text-[10px] font-extrabold cursor-pointer transition shadow"
                   >
                     🧱 {sec.sector} 종목 탐색 →
@@ -502,7 +572,7 @@ export default function SectorRelativeStrengthView({
               <div>
                 <h2 className="text-sm sm:text-base font-extrabold text-white flex items-center gap-2">
                   <span>
-                    📊 KOSPI 상승률(=0 기준선) & 68%·95%·99% 신뢰구간 라인 대비 섹터지수 상대강도 추이
+                    📊 KOSPI 상승률(=0 기준선) & 68%·95%·99% 신뢰구간 라인 대비 {isThemeMode ? "16대 테마지수" : "섹터지수"} 상대강도 추이
                   </span>
                 </h2>
                 <p className="text-xs text-slate-400 mt-0.5">
@@ -519,9 +589,9 @@ export default function SectorRelativeStrengthView({
               <div className="flex flex-wrap items-center bg-slate-950 border border-slate-800 rounded-xl p-1 gap-1">
                 {[
                   { id: "BOTH_EXTREMES", label: "🔥강세 TOP3 vs ❄️약세 TOP3" },
-                  { id: "RISING_RANK", label: "🚀1개월→1주→당일 랭킹상승 섹터" },
-                  { id: "LEADERS_TOP5", label: "🔥강세업종 TOP 5" },
-                  { id: "WEAK_BOTTOM5", label: "❄️약세업종 TOP 5" },
+                  { id: "RISING_RANK", label: `🚀1개월→1주→당일 랭킹상승 ${unitLabel}` },
+                  { id: "LEADERS_TOP5", label: `🔥강세${unitLabel} TOP 5` },
+                  { id: "WEAK_BOTTOM5", label: `❄️약세${unitLabel} TOP 5` },
                   { id: "CUSTOM", label: `☑️ 직접 선택 (${customSelectedSectors.length})` },
                 ].map((g) => (
                   <button
@@ -856,8 +926,8 @@ export default function SectorRelativeStrengthView({
                     name="KOSPI 대비 상대강도(%p)"
                     cursor="pointer"
                     onClick={(barData: any) => {
-                      if (barData && barData.sector && onExploreSectorInTetris) {
-                        onExploreSectorInTetris(barData.sector);
+                      if (barData && (barData.tetris_key || barData.sector) && onExploreSectorInTetris) {
+                        onExploreSectorInTetris(barData.tetris_key || barData.sector);
                       }
                     }}
                   >
@@ -891,7 +961,7 @@ export default function SectorRelativeStrengthView({
           <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
             <div>
               <h3 className="text-sm sm:text-base font-extrabold text-white">
-                🧱 섹터별 [1개월(20일) → 1주일(5일) → 당일(1일)] 상대강도 랭킹 변화 추적 &amp; ROE 우상향 종목 요약표
+                🧱 {isThemeMode ? "16대 뉴스·테마별" : "섹터별"} [1개월(20일) → 1주일(5일) → 당일(1일)] 상대강도 랭킹 변화 추적 &amp; ROE 우상향 종목 요약표
               </h3>
               <p className="text-xs text-slate-400 mt-0.5">
                 한 달(1M) 기준으로는 하위권이었으나 1주일(1W), 당일(1D) 기준으로 랭킹이 연속 상승하는 업종을 추적하고 우측{" "}
@@ -935,7 +1005,7 @@ export default function SectorRelativeStrengthView({
               <thead className="sticky top-0 bg-slate-950 text-slate-400 border-b border-slate-800 z-10">
                 <tr>
                   <th className="py-2.5 px-2.5">선택기간 순위</th>
-                  <th className="py-2.5 px-2.5">섹터명 (종목수 · 시총비중)</th>
+                  <th className="py-2.5 px-2.5">{isThemeMode ? "테마명 (종목수 · 촉매모멘텀 · ETF)" : "섹터명 (종목수 · 시총비중)"}</th>
                   <th className="py-2.5 px-2.5 text-center bg-amber-950/25 border-x border-amber-500/20 text-amber-300">
                     🚀 1개월(1M) → 1주(1W) → 당일(1D) 랭킹 변화
                   </th>
@@ -990,6 +1060,16 @@ export default function SectorRelativeStrengthView({
                       </div>
                       <div className="text-[11px] text-slate-400 font-mono">
                         {sec.stock_count}종목 · 시총비중 <strong className="text-amber-300">{sec.market_cap_weight_pct}%</strong>
+                        {isThemeMode && sec.catalyst_momentum_score != null && (
+                          <>
+                            {" "}· ⚡모멘텀 <strong className="text-orange-300">{sec.catalyst_momentum_score}</strong>
+                            {" "}· ETF{" "}
+                            <strong className={Number(sec.etf_avg_change_pct || 0) >= 0 ? "text-rose-400" : "text-sky-400"}>
+                              {Number(sec.etf_avg_change_pct || 0) >= 0 ? "+" : ""}
+                              {sec.etf_avg_change_pct}%
+                            </strong>
+                          </>
+                        )}
                       </div>
                     </td>
 
@@ -1129,7 +1209,7 @@ export default function SectorRelativeStrengthView({
                     <td className="py-2.5 px-2.5 text-right font-sans">
                       <button
                         type="button"
-                        onClick={() => onExploreSectorInTetris && onExploreSectorInTetris(sec.sector)}
+                        onClick={() => onExploreSectorInTetris && onExploreSectorInTetris(sec.tetris_key || sec.sector)}
                         className="px-3 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-500 text-white text-xs font-extrabold cursor-pointer transition shadow whitespace-nowrap"
                       >
                         🧱 종목 필터링 탐색 →

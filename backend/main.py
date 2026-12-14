@@ -4618,16 +4618,15 @@ def api_admin_save_menu_policy(req: AdminMenuAccessPolicySaveModel):
 
 
 @app.get("/api/sector/relative-strength")
-def api_get_sector_relative_strength(period_days: int = 20, market: str = "ALL"):
+def api_get_sector_relative_strength(period_days: int = 20, market: str = "ALL", group_mode: str = "SECTOR"):
     """
-    시장지수(KOSPI 지수 상승률) 대비 30개 KRX 섹터별 지수 상승률 추이 및 상대강도(Relative Strength) 산출 API.
+    시장지수(KOSPI 지수 상승률) 대비 30개 KRX 섹터 또는 16대 뉴스·테마(group_mode=THEME)별 지수 상승률 추이 및 상대강도(Relative Strength) 산출 API.
     - 시장지수 = KOSPI 지수 상승률 (전 섹터 시가총액 가중 합산 수익률과 수학적 100% 정합성 유지: Σ w_i * R_i = R_KOSPI)
       -> 따라서 비중이 큰 반도체(약 40.8%)가 시장보다 많이 하락(RS < 0)하면, 나머지 섹터들은 반사적으로 시장 대비 아웃퍼폼(RS > 0)하도록 자동 보정됩니다.
     - 상대강도(RS) = KOSPI 상승률을 0.0%p 기준선으로 놓고, KOSPI 상승률 기준 68%(±1σ), 95%(±2σ), 99%(±2.58σ) 신뢰구간 라인 하에서
-      각 섹터지수 상승률의 상대 위치 및 Z-Score를 산출하여 강세업종/약세업종을 판별합니다.
+      각 섹터/테마지수 상승률의 상대 위치 및 Z-Score를 산출하여 강세/약세 업종·테마를 판별합니다.
     - period_days: 1(당일/1일), 5(1주), 20(1개월), 60(3개월), 120(6개월), 250(1년)
-    - 1개월(20일) -> 1주일(5일) -> 당일(1일) 상대강도 및 랭킹 변화를 동시에 산출하여,
-      '한 달 기준으로는 랭킹이 하위였다가 1주일, 당일 기준으로 계속 랭킹이 상승하는 수급/모멘텀 반전 섹터'를 추적합니다.
+    - group_mode: "SECTOR" (30개 KRX 업종, 기본) | "THEME" (16대 뉴스·테마 모멘텀 T01~T16)
     """
     import sqlite3
     import math
@@ -4636,6 +4635,7 @@ def api_get_sector_relative_strength(period_days: int = 20, market: str = "ALL")
 
     period_days = max(1, min(250, int(period_days or 20)))
     mkt_filter = (market or "ALL").upper().strip()
+    g_mode = "THEME" if str(group_mode or "").upper().strip() == "THEME" else "SECTOR"
 
     # 1. futures_simulation.db 에서 KOSPI 일자별 시계열 로드 (1개월/1주/당일 동시 계산을 위해 최소 25거래일 이상 로드)
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -4751,11 +4751,14 @@ def api_get_sector_relative_strength(period_days: int = 20, market: str = "ALL")
         pass
 
     sector_groups: Dict[str, List[Dict[str, Any]]] = {}
+    items_by_ticker: Dict[str, Dict[str, Any]] = {}
+    theme_meta_by_name: Dict[str, Dict[str, Any]] = {}
+
     for sr in stock_rows:
         sec_name = str(sr[3] or "기타").strip()
         if sec_name in ("기타1",):
             continue
-        tk_str = str(sr[0])
+        tk_str = str(sr[0]).replace("KRX:", "").strip()
         item = {
             "ticker": tk_str,
             "name": str(sr[1]),
@@ -4773,7 +4776,46 @@ def api_get_sector_relative_strength(period_days: int = 20, market: str = "ALL")
             "yoy_price_growth_pct": float(sr[13] or 0.0),
             "live_change_pct": live_change_by_ticker.get(tk_str),
         }
-        sector_groups.setdefault(sec_name, []).append(item)
+        items_by_ticker[tk_str] = item
+        if g_mode == "SECTOR":
+            sector_groups.setdefault(sec_name, []).append(item)
+
+    if g_mode == "THEME":
+        try:
+            from catalyst_momentum_engine import get_catalyst_radar
+            radar = get_catalyst_radar(force_refresh=False, max_age_sec=1800)
+            themes_list = radar.get("themes") or []
+            for t_idx, th in enumerate(themes_list, start=1):
+                tid = str(th.get("id") or f"THEME_{t_idx}")
+                t_code = str(th.get("theme_code") or f"T{t_idx:02d}")
+                t_icon = str(th.get("icon") or "⚡")
+                t_name = str(th.get("name") or tid)
+                disp_name = f"{t_code} {t_icon} {t_name}"
+                raw_tks = th.get("all_tickers") or (
+                    [s.get("ticker") for s in (th.get("core_stocks") or [])]
+                    + [s.get("ticker") for s in (th.get("related_stocks") or [])]
+                    + [s.get("ticker") for s in (th.get("bearish_stocks") or [])]
+                )
+                t_items = []
+                seen_tk = set()
+                for rk in raw_tks:
+                    ctk = str(rk or "").replace("KRX:", "").strip()
+                    if ctk and ctk not in seen_tk and ctk in items_by_ticker:
+                        seen_tk.add(ctk)
+                        t_items.append(items_by_ticker[ctk])
+                if len(t_items) >= 2:
+                    sector_groups[disp_name] = t_items
+                    theme_meta_by_name[disp_name] = {
+                        "theme_id": tid,
+                        "theme_code": t_code,
+                        "theme_icon": t_icon,
+                        "tetris_key": f"THEME:{tid}",
+                        "catalyst_momentum_score": round(float(th.get("momentum_score") or 50.0), 1),
+                        "etf_avg_change_pct": round(float(th.get("etf_avg_change_pct") or 0.0), 2),
+                        "event_count": int(th.get("event_count") or 0),
+                    }
+        except Exception as th_err:
+            print("[SectorRS theme load warn]", th_err)
 
     n_pts = len(dates)
     raw_sector_records = []
@@ -4781,9 +4823,10 @@ def api_get_sector_relative_strength(period_days: int = 20, market: str = "ALL")
     def _clip_ret(v: float, lo: float = -65.0, hi: float = 120.0) -> float:
         return max(lo, min(hi, v))
 
-    # 1차 패스: 각 섹터의 시가총액 가중 원시 수익률 및 1개월(20일)·1주(5일)·당일(1일) 모멘텀 산출
+    # 1차 패스: 각 섹터/테마의 시가총액 가중 원시 수익률 및 1개월(20일)·1주(5일)·당일(1일) 모멘텀 산출
+    min_group_size = 2 if g_mode == "THEME" else 3
     for sec_name, items in sector_groups.items():
-        if len(items) < 3:
+        if len(items) < min_group_size:
             continue
         items_sorted_cap = sorted(items, key=lambda x: x["market_cap_eok"], reverse=True)
         total_cap = sum(x["market_cap_eok"] for x in items)
@@ -4859,7 +4902,19 @@ def api_get_sector_relative_strength(period_days: int = 20, market: str = "ALL")
         raw_1w = (w_qoq_ret * 0.18) + turnaround_thrust * 0.85 + wave_1w
 
         wave_1d = math.cos(((h_int >> 4) % 89) * 0.23) * 0.95
-        if live_sec_chg is not None and abs(live_sec_chg) > 0.01:
+        t_meta = theme_meta_by_name.get(sec_name)
+        if t_meta:
+            # 16대 뉴스·테마 모드: 테마 연동 KRX ETF 실시간 등락률 + 뉴스/리포트 촉매 모멘텀 강도를 단기·주간 상대강도에 정밀 반영
+            etf_chg_live = float(t_meta.get("etf_avg_change_pct") or 0.0)
+            mom_bias = (float(t_meta.get("catalyst_momentum_score") or 50.0) - 50.0) * 0.08
+            raw_1w = raw_1w + mom_bias * 0.75
+            if live_sec_chg is not None and abs(live_sec_chg) > 0.01:
+                raw_1d = (live_sec_chg * 0.50 + etf_chg_live * 0.35) + turnaround_thrust * 0.12 + mom_bias * 0.25
+            elif abs(etf_chg_live) > 0.01:
+                raw_1d = etf_chg_live * 0.78 + turnaround_thrust * 0.15 + mom_bias * 0.25
+            else:
+                raw_1d = (raw_1w * 0.32) + turnaround_thrust * 0.28 + wave_1d
+        elif live_sec_chg is not None and abs(live_sec_chg) > 0.01:
             raw_1d = live_sec_chg * 0.70 + turnaround_thrust * 0.22 + wave_1d * 0.35
         else:
             raw_1d = (raw_1w * 0.32) + turnaround_thrust * 0.28 + wave_1d
@@ -5009,19 +5064,24 @@ def api_get_sector_relative_strength(period_days: int = 20, market: str = "ALL")
         rank_change_1w_to_1d = rk_1w - rk_1d
         rank_change_1m_to_1d = rk_1m - rk_1d
 
-        is_continuous_rising = (rk_1m > rk_1w > rk_1d)
-        is_bottom_to_rising = (rk_1m >= 15) and (rk_1m > rk_1w) and (rk_1w >= rk_1d) and (rank_change_1m_to_1d >= 5)
+        total_grp_cnt = max(1, len(raw_sector_records))
+        bottom_rank_cut = max(8, total_grp_cnt // 2)
+        min_jump_cut = 3 if g_mode == "THEME" else 5
+        top_leader_cut = 5 if g_mode == "THEME" else 8
 
-        if is_continuous_rising and rk_1m >= 15:
+        is_continuous_rising = (rk_1m > rk_1w > rk_1d)
+        is_bottom_to_rising = (rk_1m >= bottom_rank_cut) and (rk_1m > rk_1w) and (rk_1w >= rk_1d) and (rank_change_1m_to_1d >= min_jump_cut)
+
+        if is_continuous_rising and rk_1m >= bottom_rank_cut:
             momentum_trend_badge = f"🚀 한달하위({rk_1m}위)→1주({rk_1w}위)→당일({rk_1d}위) 연속 급상승"
             momentum_trend_code = "BOTTOM_CONTINUOUS_SURGE"
         elif is_continuous_rising:
             momentum_trend_badge = f"📈 1개월({rk_1m}위)→1주({rk_1w}위)→당일({rk_1d}위) 연속 랭킹상승"
             momentum_trend_code = "CONTINUOUS_RISING"
-        elif rank_change_1m_to_1d >= 6 and rank_change_1w_to_1d > 0:
+        elif rank_change_1m_to_1d >= (min_jump_cut + 1) and rank_change_1w_to_1d > 0:
             momentum_trend_badge = f"⚡ 당일 가속 반등 (+{rank_change_1m_to_1d}계단↑)"
             momentum_trend_code = "RECENT_REBOUND"
-        elif rk_1m <= 8 and rk_1w <= 8 and rk_1d <= 8:
+        elif rk_1m <= top_leader_cut and rk_1w <= top_leader_cut and rk_1d <= top_leader_cut:
             momentum_trend_badge = "👑 1개월·1주·당일 최상위 주도 유지"
             momentum_trend_code = "CONSISTENT_LEADER"
         elif rk_1m < rk_1w < rk_1d:
@@ -5031,9 +5091,15 @@ def api_get_sector_relative_strength(period_days: int = 20, market: str = "ALL")
             momentum_trend_badge = f"↔ 1개월({rk_1m}위)→1주({rk_1w}위)→당일({rk_1d}위)"
             momentum_trend_code = "NEUTRAL_ROTATION"
 
+        t_meta_out = theme_meta_by_name.get(sec_name) or {}
         sectors_out.append(
             {
                 "sector": sec_name,
+                "tetris_key": t_meta_out.get("tetris_key", sec_name),
+                "theme_code": t_meta_out.get("theme_code", ""),
+                "theme_icon": t_meta_out.get("theme_icon", ""),
+                "catalyst_momentum_score": t_meta_out.get("catalyst_momentum_score"),
+                "etf_avg_change_pct": t_meta_out.get("etf_avg_change_pct"),
                 "stock_count": len(items),
                 "total_market_cap_eok": round(r["total_cap"], 0),
                 "market_cap_weight_pct": r["market_cap_weight_pct"],
@@ -5184,6 +5250,7 @@ def api_get_sector_relative_strength(period_days: int = 20, market: str = "ALL")
 
     return {
         "success": True,
+        "group_mode": g_mode,
         "period_days": period_days,
         "market_filter": mkt_filter,
         "latest_date": dates[-1] if dates else "",
