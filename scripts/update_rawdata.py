@@ -194,14 +194,27 @@ def fetch_recent_naver_series(start_date_str: str = "2026-09-17") -> Dict[str, D
     # 6. yfinance 보조 지표 (원/달러 환율, KODEX 레버리지 122630.KS, KOSPI200 거래량)
     try:
         end_dt = (datetime.date.today() + datetime.timedelta(days=2)).strftime("%Y-%m-%d")
-        fx_df = yf.Ticker("USDKRW=X").history(start=start_date_str, end=end_dt)
+        fx_df = pd.DataFrame()
+        for fx_sym in ("KRW=X", "USDKRW=X"):
+            try:
+                tmp_df = yf.Ticker(fx_sym).history(start=start_date_str, end=end_dt)
+                if tmp_df is not None and not tmp_df.empty:
+                    fx_df = tmp_df
+                    break
+            except Exception:
+                continue
         for idx, row in fx_df.iterrows():
             dt = pd.to_datetime(idx).strftime("%Y-%m-%d")
             if dt in recent:
-                recent[dt]["fx_open"] = round(float(row["Open"]), 2)
-                recent[dt]["fx_high"] = round(float(row["High"]), 2)
-                recent[dt]["fx_low"] = round(float(row["Low"]), 2)
-                recent[dt]["fx_close"] = round(float(row["Close"]), 2)
+                o_v = float(row["Open"]) if pd.notna(row["Open"]) else 0.0
+                h_v = float(row["High"]) if pd.notna(row["High"]) else 0.0
+                l_v = float(row["Low"]) if pd.notna(row["Low"]) else 0.0
+                c_v = float(row["Close"]) if pd.notna(row["Close"]) else 0.0
+                if c_v > 500:
+                    recent[dt]["fx_open"] = round(o_v if o_v > 500 else c_v, 2)
+                    recent[dt]["fx_high"] = round(h_v if h_v > 500 else c_v, 2)
+                    recent[dt]["fx_low"] = round(l_v if l_v > 500 else c_v, 2)
+                    recent[dt]["fx_close"] = round(c_v, 2)
     except Exception as e:
         print(f"[Warn] yfinance FX fetch: {e}")
 
@@ -882,6 +895,156 @@ def _repair_2026_11_09_if_corrupted(conn: sqlite3.Connection) -> None:
         print(f"[Warn] 2026-11-09 repair check notice: {e}")
 
 
+_TODAY_FX_CACHE: Dict[str, Any] = {"date": "", "ts": 0.0, "ohlc": None}
+_LAST_FX_REPAIR_TS: float = 0.0
+
+
+def _get_cached_today_fx_ohlc(target_date: str):
+    """당일(또는 최근 영업일) 원/달러 환율(KRW=X) 시고저종을 10분 캐시로 조회합니다."""
+    import time as _t
+    now_ts = _t.time()
+    if (
+        _TODAY_FX_CACHE.get("date") == target_date
+        and _TODAY_FX_CACHE.get("ohlc") is not None
+        and (now_ts - float(_TODAY_FX_CACHE.get("ts") or 0.0)) < 600.0
+    ):
+        return _TODAY_FX_CACHE["ohlc"]
+    try:
+        for sym in ("KRW=X", "USDKRW=X"):
+            hist = yf.Ticker(sym).history(period="5d")
+            if hist is not None and not hist.empty:
+                matched = None
+                for idx, r in hist.iterrows():
+                    if pd.to_datetime(idx).strftime("%Y-%m-%d") == target_date:
+                        matched = r
+                if matched is None:
+                    matched = hist.iloc[-1]
+                c_v = float(matched["Close"]) if pd.notna(matched["Close"]) else 0.0
+                if c_v > 500:
+                    o_v = float(matched["Open"]) if pd.notna(matched["Open"]) and float(matched["Open"]) > 500 else c_v
+                    h_v = float(matched["High"]) if pd.notna(matched["High"]) and float(matched["High"]) > 500 else max(o_v, c_v)
+                    l_v = float(matched["Low"]) if pd.notna(matched["Low"]) and float(matched["Low"]) > 500 else min(o_v, c_v)
+                    ohlc = (round(o_v, 2), round(h_v, 2), round(l_v, 2), round(c_v, 2))
+                    _TODAY_FX_CACHE.update({"date": target_date, "ts": now_ts, "ohlc": ohlc})
+                    return ohlc
+    except Exception:
+        pass
+    return _TODAY_FX_CACHE.get("ohlc")
+
+
+def repair_frozen_fx_history(
+    conn: Optional[sqlite3.Connection] = None,
+    lookback_days: int = 120,
+    force: bool = False,
+) -> Dict[str, Any]:
+    """
+    futures_daily_data에서 최근 N일 중 fx_close가 연속 2거래일 이상 동일 값으로 고정(flat)되었거나
+    비정상(<=500)인 구간을 자동 감지하여 yfinance KRW=X 실제 일별 시고저종으로 복구합니다.
+    """
+    global _LAST_FX_REPAIR_TS
+    import time as _t
+
+    now_ts = _t.time()
+    if not force and (now_ts - _LAST_FX_REPAIR_TS) < 21600.0:  # 6시간 쿨다운
+        return {"checked": False, "updated_rows": 0}
+    _LAST_FX_REPAIR_TS = now_ts
+
+    own_conn = conn is None
+    if own_conn:
+        if not os.path.exists(DB_PATH):
+            return {"checked": False, "updated_rows": 0}
+        conn = sqlite3.connect(DB_PATH, timeout=30.0)
+
+    updated_dates: List[str] = []
+    try:
+        cur = conn.cursor()
+        rows = cur.execute(
+            "SELECT date, fx_close FROM futures_daily_data ORDER BY date DESC LIMIT ?",
+            (int(lookback_days),),
+        ).fetchall()
+        if not rows:
+            return {"checked": True, "updated_rows": 0}
+
+        rows_asc = list(reversed(rows))
+        stale_dates = set()
+        for i, (dt_s, fx_c) in enumerate(rows_asc):
+            v = float(fx_c or 0.0)
+            if v <= 500:
+                stale_dates.add(dt_s)
+            elif i > 0:
+                prev_v = float(rows_asc[i - 1][1] or 0.0)
+                if abs(v - prev_v) < 1e-6:
+                    stale_dates.add(rows_asc[i - 1][0])
+                    stale_dates.add(dt_s)
+
+        if not stale_dates and not force:
+            return {"checked": True, "updated_rows": 0}
+
+        start_dt = min(stale_dates) if stale_dates else rows_asc[0][0]
+        # 주말/공휴일 경계 보정을 위해 5일 전부터 조회
+        start_query = (datetime.datetime.strptime(start_dt, "%Y-%m-%d").date() - datetime.timedelta(days=5)).strftime("%Y-%m-%d")
+        end_query = (datetime.date.today() + datetime.timedelta(days=2)).strftime("%Y-%m-%d")
+
+        fx_df = pd.DataFrame()
+        for sym in ("KRW=X", "USDKRW=X"):
+            try:
+                tmp = yf.Ticker(sym).history(start=start_query, end=end_query)
+                if tmp is not None and not tmp.empty:
+                    fx_df = tmp
+                    break
+            except Exception:
+                continue
+
+        if fx_df.empty:
+            return {"checked": True, "updated_rows": 0, "reason": "yf_empty"}
+
+        fx_map: Dict[str, tuple] = {}
+        for idx, r in fx_df.iterrows():
+            dt_k = pd.to_datetime(idx).strftime("%Y-%m-%d")
+            c_v = float(r["Close"]) if pd.notna(r["Close"]) else 0.0
+            if c_v <= 500:
+                continue
+            o_v = float(r["Open"]) if pd.notna(r["Open"]) and float(r["Open"]) > 500 else c_v
+            h_v = float(r["High"]) if pd.notna(r["High"]) and float(r["High"]) > 500 else max(o_v, c_v)
+            l_v = float(r["Low"]) if pd.notna(r["Low"]) and float(r["Low"]) > 500 else min(o_v, c_v)
+            fx_map[dt_k] = (round(o_v, 2), round(h_v, 2), round(l_v, 2), round(c_v, 2))
+
+        target_dates = sorted(stale_dates) if not force else [r[0] for r in rows_asc]
+        sorted_fx_keys = sorted(fx_map.keys())
+        for dt_s in target_dates:
+            ohlc = fx_map.get(dt_s)
+            if ohlc is None:
+                # 해당 한국 영업일에 정확히 일치하는 키가 없으면 직전 가장 가까운 환율일 사용
+                prev_keys = [k for k in sorted_fx_keys if k <= dt_s]
+                if prev_keys:
+                    ohlc = fx_map[prev_keys[-1]]
+            if ohlc:
+                cur.execute(
+                    """
+                    UPDATE futures_daily_data
+                    SET fx_open = ?, fx_high = ?, fx_low = ?, fx_close = ?
+                    WHERE date = ?
+                    """,
+                    (ohlc[0], ohlc[1], ohlc[2], ohlc[3], dt_s),
+                )
+                updated_dates.append(dt_s)
+
+        if updated_dates:
+            conn.commit()
+    except Exception as e:
+        print(f"[Warn] repair_frozen_fx_history notice: {e}")
+    finally:
+        if own_conn and conn is not None:
+            conn.close()
+
+    return {
+        "checked": True,
+        "updated_rows": len(updated_dates),
+        "first_date": updated_dates[0] if updated_dates else "",
+        "last_date": updated_dates[-1] if updated_dates else "",
+    }
+
+
 def sync_intraday_realtime_tick(write_excel: bool = True, force_excel: bool = False) -> Dict[str, Any]:
     """
     당일 장중(09:00 ~ 15:30) 실시간 시장 데이터를 한국투자증권(KIS) Open API(0초 실시간) 및
@@ -901,6 +1064,7 @@ def sync_intraday_realtime_tick(write_excel: bool = True, force_excel: bool = Fa
 
     conn = sqlite3.connect(DB_PATH, timeout=30.0)
     _repair_2026_11_09_if_corrupted(conn)
+    repair_frozen_fx_history(conn=conn, lookback_days=120, force=False)
 
     df_prev = pd.read_sql_query(
         "SELECT * FROM futures_daily_data ORDER BY date DESC LIMIT 25", conn
@@ -1103,6 +1267,37 @@ def sync_intraday_realtime_tick(write_excel: bool = True, force_excel: bool = Fa
     fx_l = float(seed_row.get("fx_low") or 1380.0)
     fx_c = float(seed_row.get("fx_close") or 1386.0)
     fx_v = float(seed_row.get("fx_volume") or 0.0)
+
+    # 당일 실시간 원/달러 환율(USD/KRW) 조회 (1순위: 네이버 금융 FX_USDKRW 실시간 + 2순위: yfinance KRW=X 당일 시고저종)
+    live_fx_c = None
+    try:
+        r_fx = session.get("https://api.stock.naver.com/marketindex/exchange/FX_USDKRW", timeout=2.5)
+        if r_fx.status_code == 200:
+            ei = (r_fx.json() or {}).get("exchangeInfo") or {}
+            px = parse_num(ei.get("calcPrice") or ei.get("closePrice"))
+            if px and px > 500:
+                live_fx_c = round(float(px), 2)
+    except Exception:
+        pass
+
+    yf_fx_ohlc = _get_cached_today_fx_ohlc(rt_date)
+    if yf_fx_ohlc:
+        fx_o, fx_h, fx_l, yf_c = yf_fx_ohlc
+        fx_c = live_fx_c if live_fx_c else yf_c
+        fx_h = round(max(fx_h, fx_c), 2)
+        fx_l = round(min(fx_l, fx_c), 2)
+    elif live_fx_c:
+        is_same_day_seed = str(seed_row.get("date") or "") == rt_date
+        if is_same_day_seed and fx_o > 500:
+            fx_c = live_fx_c
+            fx_h = round(max(fx_h, live_fx_c), 2)
+            fx_l = round(min(fx_l, live_fx_c), 2)
+        else:
+            fx_o = live_fx_c
+            fx_h = live_fx_c
+            fx_l = live_fx_c
+            fx_c = live_fx_c
+
     kodex_c = float(seed_row.get("kodex_leverage") or 18000.0)
     try:
         r_kdx = session.get("https://m.stock.naver.com/api/stock/122630/basic", timeout=2.5)
