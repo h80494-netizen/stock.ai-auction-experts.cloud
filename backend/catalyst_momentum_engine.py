@@ -379,6 +379,41 @@ def cleanup_delisted_stocks() -> Dict[str, Any]:
 # ==============================================================================
 # 3. 실시간 데이터 수집 (KRX 테마 ETF + 네이버 주요뉴스 + 구글 테마 RSS + OpenDART 공시)
 # ==============================================================================
+def _fetch_naver_bulk_realtime_quotes(tickers: List[str]) -> Dict[str, Dict[str, float]]:
+    """네이버 금융 실시간 벌크 polling API로 최대 수백 종목의 현재가(price) 및 전일대비 등락률(change_pct)을 초고속 조회합니다."""
+    clean_list = [str(tk or "").replace("KRX:", "").strip() for tk in tickers]
+    clean_list = [tk for tk in dict.fromkeys(clean_list) if tk.isdigit() and len(tk) == 6]
+    if not clean_list:
+        return {}
+    out: Dict[str, Dict[str, float]] = {}
+    for i in range(0, len(clean_list), 80):
+        chunk = clean_list[i : i + 80]
+        try:
+            url = f"https://polling.finance.naver.com/api/realtime?query=SERVICE_ITEM:{','.join(chunk)}"
+            r = requests.get(url, headers=_HEADERS, timeout=5)
+            if r.status_code != 200:
+                continue
+            areas = ((r.json() or {}).get("result") or {}).get("areas") or []
+            for area in areas:
+                for d in area.get("datas") or []:
+                    cd = str(d.get("cd") or "").strip()
+                    nv = float(d.get("nv") or 0.0)
+                    cr = abs(float(d.get("cr") or 0.0))
+                    rf = str(d.get("rf") or "3")
+                    if not cd or nv <= 0:
+                        continue
+                    if rf in ("1", "2"):
+                        signed_cr = round(cr, 2)
+                    elif rf in ("4", "5"):
+                        signed_cr = round(-cr, 2)
+                    else:
+                        signed_cr = 0.0
+                    out[cd] = {"price": int(round(nv)), "change_pct": signed_cr}
+        except Exception:
+            continue
+    return out
+
+
 def fetch_live_krx_etf_master() -> List[Dict[str, Any]]:
     """네이버 금융 전체 KRX 상장 ETF(약 1,200개)의 실시간 시세·등락률·거래량·거래대금을 조회합니다."""
     try:
@@ -970,6 +1005,15 @@ def run_catalyst_momentum_scan(clean_delisted: bool = False) -> Dict[str, Any]:
         themes_board: List[Dict[str, Any]] = []
         all_theme_etfs_map: Dict[str, Dict[str, Any]] = {}
 
+        # 테마 소속 전체 종목 실시간 현재가·전일대비 등락률 일괄 조회 (네이버 벌크 실시간 API)
+        all_needed_tickers: List[str] = []
+        for t in THEME_DEFINITIONS:
+            mem_t = memberships.get(t["id"], {"core": [], "related": [], "bearish": []})
+            all_needed_tickers.extend(mem_t["core"])
+            all_needed_tickers.extend(mem_t["related"][:14])
+            all_needed_tickers.extend(mem_t["bearish"][:10])
+        live_quote_map = _fetch_naver_bulk_realtime_quotes(list(dict.fromkeys(all_needed_tickers)))
+
         for t_idx, t in enumerate(THEME_DEFINITIONS, start=1):
             tid = t["id"]
             theme_code = f"T{t_idx:02d}"
@@ -1003,12 +1047,16 @@ def run_catalyst_momentum_scan(clean_delisted: bool = False) -> Dict[str, Any]:
                 if not st:
                     return None
                 mm = stock_momentum_map.get(tk)
+                lq = live_quote_map.get(tk)
+                eff_price = int(lq["price"]) if (lq and lq.get("price", 0) > 0) else int(round(float(st.get("price") or 0)))
+                eff_chg_pct = round(float(lq["change_pct"]), 2) if lq is not None else None
                 return {
                     "ticker": tk,
                     "name": st["name"],
                     "market": st.get("market") or "코스피",
                     "sector": st.get("sub_sector") or st.get("sector") or "",
-                    "price": int(round(float(st.get("price") or 0))),
+                    "price": eff_price,
+                    "change_pct": eff_chg_pct,
                     "market_cap_eok": int(round(float(st.get("market_cap_eok") or 0))),
                     "roe": round(float(st.get("roe") or 0), 1),
                     "pbr": round(float(st.get("pbr") or 0), 2),

@@ -22,6 +22,7 @@ interface CatalystStockItem {
   market: string;
   sector: string;
   price: number;
+  change_pct?: number | null;
   market_cap_eok?: number;
   roe?: number;
   pbr?: number;
@@ -115,6 +116,8 @@ export default function CatalystMomentumRadarView({ onSelectStock }: Props) {
   const [eventFilter, setEventFilter] = useState<"ALL" | "DART" | "REPORT" | "NEWS">("ALL");
   const [onlySelectedThemeEvents, setOnlySelectedThemeEvents] = useState<boolean>(false);
   const [etfTab, setEtfTab] = useState<"ALL_SPOT" | "THEME">("ALL_SPOT");
+  const [liveQuotes, setLiveQuotes] = useState<Record<string, { price: number; changePct: number }>>({});
+  const [coreSortBy, setCoreSortBy] = useState<"MOMENTUM" | "CHANGE_PCT">("MOMENTUM");
 
   const loadRadar = async (forceRefresh = false) => {
     try {
@@ -194,6 +197,77 @@ export default function CatalystMomentumRadarView({ onSelectStock }: Props) {
     if (list.length === 0) return null;
     return list.find((t) => t.id === selectedThemeId) || filteredThemes[0] || list[0];
   }, [data, selectedThemeId, filteredThemes]);
+
+  // 선택된 테마 종목들의 실시간 현재가 및 전일대비 등락률(%) 조회 (테마 전환 시 즉시 + 15초 자동 갱신)
+  useEffect(() => {
+    if (!selectedTheme) return;
+    const tickers = Array.from(
+      new Set(
+        [
+          ...(selectedTheme.core_stocks || []),
+          ...(selectedTheme.related_stocks || []),
+          ...(selectedTheme.bearish_stocks || []),
+        ]
+          .map((s) => String(s.ticker || "").replace("KRX:", "").trim())
+          .filter(Boolean)
+      )
+    );
+    if (tickers.length === 0) return;
+    let cancelled = false;
+    const fetchQuotes = async () => {
+      try {
+        const res = await fetch(
+          `/api/realtime-quotes?tickers=${encodeURIComponent(tickers.map((t) => `KRX:${t}`).join(","))}`,
+          { cache: "no-store" }
+        );
+        if (!res.ok) return;
+        const json = await res.json();
+        if (cancelled || !json || typeof json !== "object") return;
+        const nextMap: Record<string, { price: number; changePct: number }> = {};
+        Object.entries(json).forEach(([k, v]: [string, any]) => {
+          const cleanTk = String(k || "").replace("KRX:", "").trim();
+          if (cleanTk && v && typeof v === "object" && Number(v.price) > 0) {
+            nextMap[cleanTk] = {
+              price: Number(v.price),
+              changePct: Number(v.changePct ?? 0),
+            };
+          }
+        });
+        if (Object.keys(nextMap).length > 0) {
+          setLiveQuotes((prev) => ({ ...prev, ...nextMap }));
+        }
+      } catch {
+        // ignore transient errors
+      }
+    };
+    fetchQuotes();
+    const timer = setInterval(fetchQuotes, 15000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [selectedTheme?.id]);
+
+  const getLivePrice = (st: CatalystStockItem) => {
+    const cleanTk = String(st.ticker || "").replace("KRX:", "").trim();
+    return liveQuotes[cleanTk]?.price ?? st.price ?? 0;
+  };
+
+  const getLiveChangePct = (st: CatalystStockItem): number | null => {
+    const cleanTk = String(st.ticker || "").replace("KRX:", "").trim();
+    if (liveQuotes[cleanTk] !== undefined) {
+      return liveQuotes[cleanTk].changePct;
+    }
+    return st.change_pct !== undefined && st.change_pct !== null ? Number(st.change_pct) : null;
+  };
+
+  const sortedCoreStocks = useMemo(() => {
+    const list = [...(selectedTheme?.core_stocks || [])];
+    if (coreSortBy === "CHANGE_PCT") {
+      return list.sort((a, b) => (getLiveChangePct(b) ?? -999) - (getLiveChangePct(a) ?? -999));
+    }
+    return list;
+  }, [selectedTheme, coreSortBy, liveQuotes]);
 
   const displayedEvents = useMemo(() => {
     const base = onlySelectedThemeEvents && selectedTheme
@@ -429,56 +503,82 @@ export default function CatalystMomentumRadarView({ onSelectStock }: Props) {
                     <div className="overflow-x-auto">
                       <table className="w-full text-xs border-collapse">
                         <thead>
-                          <tr className="text-[10px] text-slate-400 border-b border-slate-800 bg-[#0b101b]">
+                          <tr className="text-[10px] text-slate-400 border-b border-slate-800 bg-[#0b101b] select-none">
                             <th className="py-1.5 px-2 text-left">종목명(코드)</th>
                             <th className="py-1.5 px-2 text-right">현재가</th>
+                            <th
+                              onClick={() => setCoreSortBy(coreSortBy === "CHANGE_PCT" ? "MOMENTUM" : "CHANGE_PCT")}
+                              title="클릭하여 전일대비 등락률 높은 순 / 모멘텀 순 전환"
+                              className="py-1.5 px-2 text-right cursor-pointer hover:text-white transition"
+                            >
+                              전일대비 {coreSortBy === "CHANGE_PCT" ? "▼" : "⇅"}
+                            </th>
                             <th className="py-1.5 px-2 text-right">ROE / PBR</th>
                             <th className="py-1.5 px-2 text-right">외국인20D</th>
-                            <th className="py-1.5 px-2 text-center">⚡모멘텀</th>
+                            <th
+                              onClick={() => setCoreSortBy("MOMENTUM")}
+                              title="클릭하여 모멘텀 지수 높은 순 정렬"
+                              className="py-1.5 px-2 text-center cursor-pointer hover:text-white transition"
+                            >
+                              ⚡모멘텀 {coreSortBy === "MOMENTUM" ? "▼" : "⇅"}
+                            </th>
                             <th className="py-1.5 px-2 text-left">최신 촉매 근거</th>
                           </tr>
                         </thead>
                         <tbody>
-                          {selectedTheme.core_stocks.map((st) => (
-                            <tr
-                              key={st.ticker}
-                              onClick={() => handleJumpStock(st.ticker)}
-                              className="border-b border-slate-800/60 hover:bg-indigo-950/40 cursor-pointer transition"
-                            >
-                              <td className="py-2 px-2">
-                                <div className="font-bold text-white">{st.name}</div>
-                                <div className="text-[10px] text-slate-400 font-mono">
-                                  {st.ticker} · {st.sector}
-                                </div>
-                              </td>
-                              <td className="py-2 px-2 text-right font-mono text-slate-200">
-                                {(st.price || 0).toLocaleString()}원
-                              </td>
-                              <td className="py-2 px-2 text-right font-mono text-[11px]">
-                                <span className="text-emerald-300">{(st.roe ?? 0).toFixed(1)}%</span>
-                                <span className="text-slate-500"> / </span>
-                                <span className="text-sky-300">{(st.pbr ?? 0).toFixed(2)}x</span>
-                              </td>
-                              <td
-                                className={`py-2 px-2 text-right font-mono ${pctColor(st.foreign_20d ?? 0)}`}
+                          {sortedCoreStocks.map((st) => {
+                            const liveP = getLivePrice(st);
+                            const chgPct = getLiveChangePct(st);
+                            return (
+                              <tr
+                                key={st.ticker}
+                                onClick={() => handleJumpStock(st.ticker)}
+                                className="border-b border-slate-800/60 hover:bg-indigo-950/40 cursor-pointer transition"
                               >
-                                {(st.foreign_20d ?? 0) >= 0 ? "+" : ""}
-                                {(st.foreign_20d ?? 0).toFixed(2)}%
-                              </td>
-                              <td className="py-2 px-2 text-center">
-                                <span
-                                  className={`px-2 py-0.5 rounded font-mono font-black text-[11px] border ${scoreBadgeClass(
-                                    st.momentum_score ?? 50
-                                  )}`}
+                                <td className="py-2 px-2">
+                                  <div className="font-bold text-white">{st.name}</div>
+                                  <div className="text-[10px] text-slate-400 font-mono">
+                                    {st.ticker} · {st.sector}
+                                  </div>
+                                </td>
+                                <td className="py-2 px-2 text-right font-mono text-slate-200 whitespace-nowrap">
+                                  {liveP.toLocaleString()}원
+                                </td>
+                                <td
+                                  className={`py-2 px-2 text-right font-mono font-extrabold whitespace-nowrap ${
+                                    chgPct === null ? "text-slate-500" : pctColor(chgPct)
+                                  }`}
                                 >
-                                  {(st.momentum_score ?? 50).toFixed(1)}
-                                </span>
-                              </td>
-                              <td className="py-2 px-2 text-[11px] text-slate-300 max-w-[220px] truncate">
-                                {st.top_catalyst || "-"}
-                              </td>
-                            </tr>
-                          ))}
+                                  {chgPct === null
+                                    ? "-"
+                                    : `${chgPct > 0 ? "+" : ""}${chgPct.toFixed(2)}%`}
+                                </td>
+                                <td className="py-2 px-2 text-right font-mono text-[11px] whitespace-nowrap">
+                                  <span className="text-emerald-300">{(st.roe ?? 0).toFixed(1)}%</span>
+                                  <span className="text-slate-500"> / </span>
+                                  <span className="text-sky-300">{(st.pbr ?? 0).toFixed(2)}x</span>
+                                </td>
+                                <td
+                                  className={`py-2 px-2 text-right font-mono whitespace-nowrap ${pctColor(st.foreign_20d ?? 0)}`}
+                                >
+                                  {(st.foreign_20d ?? 0) >= 0 ? "+" : ""}
+                                  {(st.foreign_20d ?? 0).toFixed(2)}%
+                                </td>
+                                <td className="py-2 px-2 text-center">
+                                  <span
+                                    className={`px-2 py-0.5 rounded font-mono font-black text-[11px] border ${scoreBadgeClass(
+                                      st.momentum_score ?? 50
+                                    )}`}
+                                  >
+                                    {(st.momentum_score ?? 50).toFixed(1)}
+                                  </span>
+                                </td>
+                                <td className="py-2 px-2 text-[11px] text-slate-300 max-w-[200px] truncate">
+                                  {st.top_catalyst || "-"}
+                                </td>
+                              </tr>
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>
@@ -492,31 +592,41 @@ export default function CatalystMomentumRadarView({ onSelectStock }: Props) {
                         <span className="text-[10px] text-slate-400 font-normal">대표주 이벤트 발생 시 동반 모멘텀 전파</span>
                       </div>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                        {selectedTheme.related_stocks.slice(0, 10).map((st) => (
-                          <button
-                            key={st.ticker}
-                            onClick={() => handleJumpStock(st.ticker)}
-                            className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-[#0b101b] border border-slate-800 hover:border-amber-500/50 hover:bg-amber-950/20 text-left transition"
-                          >
-                            <div className="min-w-0">
-                              <div className="text-xs font-bold text-slate-100 truncate">
-                                {st.name}{" "}
-                                <span className="text-[10px] font-mono text-slate-400">{st.ticker}</span>
-                              </div>
-                              <div className="text-[10px] text-slate-400 truncate">
-                                {(st.price || 0).toLocaleString()}원 · ROE {(st.roe ?? 0).toFixed(1)}% · PBR{" "}
-                                {(st.pbr ?? 0).toFixed(2)}x
-                              </div>
-                            </div>
-                            <span
-                              className={`px-2 py-0.5 rounded font-mono font-black text-[11px] border flex-shrink-0 ${scoreBadgeClass(
-                                st.momentum_score ?? 50
-                              )}`}
+                        {selectedTheme.related_stocks.slice(0, 10).map((st) => {
+                          const liveP = getLivePrice(st);
+                          const chgPct = getLiveChangePct(st);
+                          return (
+                            <button
+                              key={st.ticker}
+                              onClick={() => handleJumpStock(st.ticker)}
+                              className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-[#0b101b] border border-slate-800 hover:border-amber-500/50 hover:bg-amber-950/20 text-left transition"
                             >
-                              {(st.momentum_score ?? 50).toFixed(1)}
-                            </span>
-                          </button>
-                        ))}
+                              <div className="min-w-0">
+                                <div className="text-xs font-bold text-slate-100 truncate">
+                                  {st.name}{" "}
+                                  <span className="text-[10px] font-mono text-slate-400">{st.ticker}</span>
+                                </div>
+                                <div className="text-[10px] text-slate-400 truncate font-mono">
+                                  {liveP.toLocaleString()}원{" "}
+                                  {chgPct !== null && (
+                                    <span className={`font-extrabold ${pctColor(chgPct)}`}>
+                                      ({chgPct > 0 ? "+" : ""}
+                                      {chgPct.toFixed(2)}%)
+                                    </span>
+                                  )}{" "}
+                                  · ROE {(st.roe ?? 0).toFixed(1)}% · PBR {(st.pbr ?? 0).toFixed(2)}x
+                                </div>
+                              </div>
+                              <span
+                                className={`px-2 py-0.5 rounded font-mono font-black text-[11px] border flex-shrink-0 ${scoreBadgeClass(
+                                  st.momentum_score ?? 50
+                                )}`}
+                              >
+                                {(st.momentum_score ?? 50).toFixed(1)}
+                              </span>
+                            </button>
+                          );
+                        })}
                       </div>
                     </div>
                   )}
@@ -528,21 +638,33 @@ export default function CatalystMomentumRadarView({ onSelectStock }: Props) {
                         ⚠️ 역풍 / 원가부담 피해주 ({selectedTheme.bearish_stocks.length}) — 유가·원자재 급등 시 마진 압박 주의
                       </div>
                       <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
-                        {selectedTheme.bearish_stocks.map((st) => (
-                          <button
-                            key={st.ticker}
-                            onClick={() => handleJumpStock(st.ticker)}
-                            className="px-2.5 py-1.5 rounded-lg bg-[#0a1220] border border-sky-700/40 hover:border-sky-400 text-left transition"
-                          >
-                            <div className="text-xs font-bold text-sky-100 truncate">{st.name}</div>
-                            <div className="flex items-center justify-between text-[10px] font-mono mt-0.5">
-                              <span className="text-slate-400">{(st.price || 0).toLocaleString()}원</span>
-                              <span className="text-sky-300 font-black">
-                                {(st.momentum_score ?? 50).toFixed(1)}
-                              </span>
-                            </div>
-                          </button>
-                        ))}
+                        {selectedTheme.bearish_stocks.map((st) => {
+                          const liveP = getLivePrice(st);
+                          const chgPct = getLiveChangePct(st);
+                          return (
+                            <button
+                              key={st.ticker}
+                              onClick={() => handleJumpStock(st.ticker)}
+                              className="px-2.5 py-1.5 rounded-lg bg-[#0a1220] border border-sky-700/40 hover:border-sky-400 text-left transition"
+                            >
+                              <div className="text-xs font-bold text-sky-100 truncate">{st.name}</div>
+                              <div className="flex items-center justify-between text-[10px] font-mono mt-0.5 gap-1">
+                                <span className="text-slate-400 truncate">
+                                  {liveP.toLocaleString()}원{" "}
+                                  {chgPct !== null && (
+                                    <span className={`font-extrabold ${pctColor(chgPct)}`}>
+                                      {chgPct > 0 ? "+" : ""}
+                                      {chgPct.toFixed(1)}%
+                                    </span>
+                                  )}
+                                </span>
+                                <span className="text-sky-300 font-black flex-shrink-0">
+                                  {(st.momentum_score ?? 50).toFixed(1)}
+                                </span>
+                              </div>
+                            </button>
+                          );
+                        })}
                       </div>
                     </div>
                   )}
