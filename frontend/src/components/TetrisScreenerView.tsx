@@ -4621,7 +4621,7 @@ export default function TetrisScreenerView({
                         <td className="p-2 border border-gray-800 text-center font-mono font-extrabold text-orange-200">{scoreWeights.momentum}% ({effPct(scoreWeights.momentum)})</td>
                         <td className="p-2 border border-gray-800 leading-relaxed">
                           • <strong>OpenDART 대형계약·M&A 공시 + 증권사 리포트 + 스팟뉴스</strong>를 확정성(체결 1.0x / MOU 0.78x / 가능성 0.58x)·시간감쇠·방향성(+수혜/-역풍)으로 산출 (0~100점, 중립 50점)<br />
-                          • 16대 밸류체인(K-방산·반도체·전력·원전·조선·로봇·전고체·냉각·유가·K-푸드·K-뷰티·K-POP·K-약국·M&A 등) 대표주 이벤트 발생 시 1·2차 부품/소재주 전파 및 유가급등 역풍(항공·화학) 감점 자동 반영
+                          • 16대 밸류체인(K-방산·반도체·전력·원전·조선·로봇·전고체·양자내성암호·냉각·유가·K-푸드·K-뷰티·K-POP·K-약국 등) 대표주 이벤트 발생 시 1·2차 부품/소재주 전파 및 유가급등 역풍(항공·화학) 감점 자동 반영
                         </td>
                       </tr>
                       <tr>

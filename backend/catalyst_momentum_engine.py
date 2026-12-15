@@ -3,7 +3,7 @@
 ---------------------------------------------------------------------------------
 1) 16대 핵심 밸류체인(K-반도체/AI데이터센터, 전력기기, 원전/SMR, K-방산, K-조선, 로봇/액추에이터,
    전고체/2차전지소재, 냉각/공조, 유가[정유+/항공-], K-푸드, K-뷰티, K-POP/엔터, K-약국/바이오,
-   M&A/지배구조, 항공/해운, 자동차/자율주행) 실시간 스팟뉴스·증권사 리포트·OpenDART 공시 수집
+   양자내성암호(PQC)/양자보안, 항공/해운, 자동차/자율주행) 실시간 스팟뉴스·증권사 리포트·OpenDART 공시 수집
 2) 이벤트 중요도 × 방향성(수혜+/피해-) × 확정성(체결/우선협상/가능성) × 밸류체인 연관도 × 시간감쇠(Time-Decay) 산출
 3) 스팟뉴스 연동 국내 상장 테마 ETF(KRX 전체 1,195개 실시간 API) 동시 관찰
 4) 네이버 실시간 KOSPI/KOSDAQ 활성 상장 목록 기반 상장폐지·정리매매·스팩·시총0 종목 자동 삭제
@@ -230,17 +230,28 @@ THEME_DEFINITIONS: List[Dict[str, Any]] = [
         "rss_query": "K바이오 기술수출 OR 비만치료제 FDA 승인 OR K약국 일반의약품",
     },
     {
-        "id": "MA_VALUEUP",
-        "name": "M&A · 경영권 · 자사주 소각",
-        "icon": "🤝",
-        "category": "EVENT",
-        "news_keywords": ["인수합병", "M&A", "공개매수", "경영권 분쟁", "지분 인수", "자사주 소각", "밸류업", "타법인주식", "합병 결정", "지배구조 개편", "주주환원"],
-        "stock_keywords": ["지주", "홀딩스", "투자", "금융지주"],
-        "core_tickers": ["000810", "105560", "055550", "086790", "006800", "071050", "010130", "003550", "034730"],
-        "etf_keywords": ["밸류업", "주주가치"],
-        "etf_priority_codes": ["496080", "495850", "494330"],
+        "id": "QUANTUM_PQC",
+        "name": "양자내성암호(PQC) · 양자보안 · 양자컴퓨팅",
+        "icon": "🔐",
+        "category": "TECH",
+        "news_keywords": [
+            "양자내성암호", "PQC", "양자암호", "양자보안", "양자컴퓨터", "양자컴퓨팅",
+            "QKD", "QRNG", "양자난수", "물리적 복제방지", "PUF", "NIST 표준",
+            "국정원 검증", "양자통신", "아이온큐", "디웨이브", "리게티", "사이버보안"
+        ],
+        "stock_keywords": [
+            "양자", "암호", "보안", "인증", "VPN", "방화벽", "망연계",
+            "제로트러스트", "정보보호", "광전송", "광통신", "사이버보안"
+        ],
+        "core_tickers": [
+            "456010", "115500", "203650", "042510", "356680", "046970",
+            "056360", "053300", "158430", "430690", "263860", "053800",
+            "115440", "123010", "192250", "232830", "017670", "032640"
+        ],
+        "etf_keywords": ["양자", "퀀텀", "사이버보안", "보안"],
+        "etf_priority_codes": ["0023A0", "498270", "418670", "0020H0", "0023B0"],
         "negative_themes": [],
-        "rss_query": "인수합병 M&A 공개매수 OR 경영권 분쟁 자사주 소각 밸류업",
+        "rss_query": "양자내성암호 PQC OR 양자암호 양자보안 OR 양자컴퓨팅 아이씨티케이 케이씨에스 드림시큐리티",
     },
     {
         "id": "AIRLINE_SHIPPING",
@@ -656,7 +667,7 @@ def _fetch_opendart_major_disclosures() -> List[Dict[str, Any]]:
                     "published_at": _format_kst_time(rcept_dt),
                     "hours_ago": _parse_pub_time_hours_ago(rcept_dt),
                     "tier_mult": 1.50,
-                    "hint_theme": "MA_VALUEUP" if is_corp_specific_cap else None,
+                    "hint_theme": None,
                     "direct_only_propagation": is_corp_specific_cap,
                     "direct_ticker": stock_code,
                     "direct_corp_name": corp_nm,

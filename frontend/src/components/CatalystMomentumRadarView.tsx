@@ -101,9 +101,9 @@ interface Props {
 const CATEGORY_TABS = [
   { id: "ALL", label: "전체 (16대 테마)" },
   { id: "K_WAVE", label: "🇰🇷 K-웨이브 (푸드·뷰티·방산·POP·약국·조선)" },
-  { id: "TECH", label: "🧠 테크·AI·반도체·로봇·전고체" },
+  { id: "TECH", label: "🧠 테크·AI·반도체·로봇·전고체·양자보안" },
   { id: "INFRA", label: "⚡ 인프라 (전력·원전·냉각)" },
-  { id: "MACRO", label: "🛢️ 매크로·유가·M&A" },
+  { id: "MACRO", label: "🛢️ 매크로·유가·항공·해운" },
 ];
 
 export default function CatalystMomentumRadarView({ onSelectStock }: Props) {
