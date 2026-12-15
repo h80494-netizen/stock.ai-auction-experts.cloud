@@ -801,13 +801,18 @@ def _classify_event_item(
     mentioned: List[str] = []
     if ev.get("direct_ticker") and ev["direct_ticker"] in stocks_by_tk:
         mentioned.append(ev["direct_ticker"])
+    # 리포트 제목 말미의 발행 증권사명("- 대신증권", "- 키움증권" 등)이 추천 종목으로 오매칭되지 않도록 분리
+    title_for_match = title.rsplit(" - ", 1)[0].strip() if (" - " in title) else title
     # 시총 상위 및 이름 길이 2자 이상 기업명 제목 매칭 (일반 명사 오매칭 방지)
     ignore_short_names = {"대상", "미래", "신세계", "현대", "삼성", "한화", "대한", "한국", "유진", "동양", "성우", "태양", "제일", "중앙", "남선"}
     for nm, tk in name_to_tk.items():
         if tk in mentioned:
             continue
+        # 리포트 기사에서 증권사명이 발행사 인용으로만 등장하는 오매칭 방지
+        if ev.get("source_type") == "REPORT" and nm.endswith("증권") and f"- {nm}" in title:
+            continue
         if len(nm) >= 3 or (len(nm) == 2 and nm not in ignore_short_names):
-            if nm in title:
+            if nm in title_for_match:
                 mentioned.append(tk)
                 if len(mentioned) >= 4:
                     break
@@ -828,9 +833,14 @@ def _classify_event_item(
     if not matched_themes and ev.get("hint_theme"):
         matched_themes.append(ev["hint_theme"])
 
-    # 유가 급등 → 역풍 전파 여부 판정
+    # 유가 급등(정유+ / 항공-) vs 유가 급락·최저(정유- / 항공+) 방향 분기 판정
+    is_oil_drop_tailwind = (
+        any(k in text for k in ("국제유가", "유가", "WTI", "브렌트", "원유"))
+        and any(k in text for k in ("하락", "최저", "급락", "내리막", "뚝", "약세", "안정"))
+    )
     is_oil_spike_headwind = (
-        "OIL_ENERGY_MACRO" in matched_themes
+        not is_oil_drop_tailwind
+        and "OIL_ENERGY_MACRO" in matched_themes
         and any(k in text for k in THEME_BY_ID["OIL_ENERGY_MACRO"].get("bearish_keywords_trigger", []))
     )
 
@@ -849,6 +859,7 @@ def _classify_event_item(
         "stage_mult": stage_mult,
         "polarity": polarity,
         "is_oil_spike_headwind": is_oil_spike_headwind,
+        "is_oil_drop_tailwind": is_oil_drop_tailwind,
         "impact_score": raw_impact,
         "signed_impact": round(raw_impact * polarity, 2),
     }
@@ -969,11 +980,19 @@ def run_catalyst_momentum_scan(clean_delisted: bool = False) -> Dict[str, Any]:
                 t_name = THEME_BY_ID[tid]["name"]
                 mem = memberships.get(tid, {"core": [], "related": [], "bearish": []})
 
+                # 유가 하락 뉴스 시: 정유 테마는 역풍(-), 항공·운송 테마는 원가절감 수혜(+)로 정확히 반전
+                eff_signed = ev["signed_impact"]
+                if ev.get("is_oil_drop_tailwind"):
+                    if tid == "OIL_ENERGY_MACRO":
+                        eff_signed = -abs(ev["impact_score"])
+                    elif tid == "AIRLINE_SHIPPING":
+                        eff_signed = abs(ev["impact_score"])
+
                 # 핵심 대표주 (0.45x 전파)
                 for tk in mem["core"]:
                     if tk in ev["mentioned_tickers"]:
                         continue
-                    pts = ev["signed_impact"] * 0.45
+                    pts = eff_signed * 0.45
                     stock_chain_pts[tk] = stock_chain_pts.get(tk, 0.0) + pts
                     if t_name not in stock_themes_map.setdefault(tk, []):
                         stock_themes_map[tk].append(t_name)
@@ -984,7 +1003,7 @@ def run_catalyst_momentum_scan(clean_delisted: bool = False) -> Dict[str, Any]:
                 for tk in mem["related"]:
                     if tk in ev["mentioned_tickers"]:
                         continue
-                    pts = ev["signed_impact"] * 0.28
+                    pts = eff_signed * 0.28
                     stock_chain_pts[tk] = stock_chain_pts.get(tk, 0.0) + pts
                     if t_name not in stock_themes_map.setdefault(tk, []):
                         stock_themes_map[tk].append(t_name)

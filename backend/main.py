@@ -717,6 +717,52 @@ def api_cleanup_delisted_stocks():
     except Exception as e:
         return {"success": False, "error": str(e)}
 
+
+class CatalystPortfolioExecuteRequest(BaseModel):
+    mode: str = "AUTO_RECOMMENDED"
+    sell_ticker: Optional[str] = None
+    buy_ticker: Optional[str] = None
+    custom_reason: str = ""
+
+
+class CatalystPortfolioConfigRequest(BaseModel):
+    config: Dict[str, Any] = {}
+
+
+@app.get("/api/catalyst/portfolio")
+def api_get_catalyst_portfolio(force_refresh: bool = False):
+    """모멘텀 TOP × 5/20MA 갭-홀드 & 파격 교체 포트폴리오 실시간 진단 및 매매 원장 조회"""
+    try:
+        from catalyst_portfolio_strategy import evaluate_catalyst_portfolio
+        return evaluate_catalyst_portfolio(force_refresh_radar=force_refresh)
+    except Exception as e:
+        return {"success": False, "error": str(e), "positions": [], "candidates": [], "recommended_actions": [], "ledger": []}
+
+
+@app.post("/api/catalyst/portfolio/execute")
+def api_execute_catalyst_portfolio(req: CatalystPortfolioExecuteRequest):
+    """초기 TOP5 구성, 권고 시그널(이탈 청산·파격 교체·빈 슬롯 편입) 일괄 실행, 수동 매도/매수/교체 및 원장 기록"""
+    try:
+        from catalyst_portfolio_strategy import execute_catalyst_portfolio_action
+        return execute_catalyst_portfolio_action(
+            mode=req.mode,
+            sell_ticker=req.sell_ticker,
+            buy_ticker=req.buy_ticker,
+            custom_reason=req.custom_reason,
+        )
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+@app.post("/api/catalyst/portfolio/config")
+def api_update_catalyst_portfolio_config(req: CatalystPortfolioConfigRequest):
+    """5/20MA 갭-홀드 & 파격 교체 전략 파라미터 수정 및 영속 저장"""
+    try:
+        from catalyst_portfolio_strategy import update_catalyst_portfolio_config
+        return update_catalyst_portfolio_config(req.config or {})
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
 @app.get("/api/dart/fundamentals/{ticker}")
 def get_dart_fundamentals(ticker: str):
     clean_ticker = to_pure_ticker(ticker)

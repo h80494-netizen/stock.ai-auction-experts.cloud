@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useMemo, useState } from "react";
+import CatalystPortfolioPanel from "./CatalystPortfolioPanel";
 
 interface CatalystEtfItem {
   code: string;
@@ -119,6 +120,7 @@ export default function CatalystMomentumRadarView({ onSelectStock }: Props) {
   const [liveQuotes, setLiveQuotes] = useState<Record<string, { price: number; changePct: number }>>({});
   const [coreSortBy, setCoreSortBy] = useState<"MOMENTUM" | "CHANGE_PCT">("MOMENTUM");
   const [showManualModal, setShowManualModal] = useState<boolean>(false);
+  const [activeSubView, setActiveSubView] = useState<"RADAR" | "STRATEGY">("RADAR");
 
   const loadRadar = async (forceRefresh = false) => {
     try {
@@ -385,9 +387,37 @@ export default function CatalystMomentumRadarView({ onSelectStock }: Props) {
             {statusMsg}
           </div>
         )}
+
+        {/* 상단 서브탭: 실시간 테마·ETF 레이더 vs 모멘텀 TOP × 5/20MA 갭-홀드 운용전략 */}
+        <div className="flex flex-wrap items-center gap-2 mt-3.5 pt-3 border-t border-slate-800/80">
+          <button
+            type="button"
+            onClick={() => setActiveSubView("RADAR")}
+            className={`px-4 py-2 rounded-xl text-xs font-black border cursor-pointer transition ${
+              activeSubView === "RADAR"
+                ? "bg-indigo-600 text-white border-indigo-400 shadow-lg"
+                : "bg-[#0b101d] text-slate-300 border-slate-700 hover:text-white"
+            }`}
+          >
+            📡 실시간 16대 테마 · 밸류체인 · 테마 ETF 레이더
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveSubView("STRATEGY")}
+            className={`px-4 py-2 rounded-xl text-xs font-black border cursor-pointer transition flex items-center gap-1.5 ${
+              activeSubView === "STRATEGY"
+                ? "bg-emerald-600 text-white border-emerald-300 shadow-lg"
+                : "bg-emerald-950/40 text-emerald-300 border-emerald-500/50 hover:bg-emerald-900/50"
+            }`}
+          >
+            <span>🎯 모멘텀 TOP × 5/20MA 갭-홀드 실전 운용전략 (홀드·파격교체 보드)</span>
+          </button>
+        </div>
       </div>
 
-      {loading && !data ? (
+      {activeSubView === "STRATEGY" ? (
+        <CatalystPortfolioPanel onSelectStock={onSelectStock} />
+      ) : loading && !data ? (
         <div className="bg-[#111827] border border-slate-800 rounded-2xl p-12 text-center">
           <div className="text-2xl animate-pulse mb-2">⚡</div>
           <div className="text-sm font-bold text-slate-200">
