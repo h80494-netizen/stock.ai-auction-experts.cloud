@@ -37,6 +37,7 @@ export default function Home() {
   const [userId, setUserId] = useState<string>('admin');
   const [inspectingUser, setInspectingUser] = useState<{ userId: string; userName: string } | null>(null);
   const [showAdminModal, setShowAdminModal] = useState<boolean>(false);
+  const [showAdminDropdown, setShowAdminDropdown] = useState<boolean>(false);
   const [showChangePasswordModal, setShowChangePasswordModal] = useState<boolean>(false);
   const [showAccountModal, setShowAccountModal] = useState<boolean>(false);
   const [showMobileMenuDrawer, setShowMobileMenuDrawer] = useState<boolean>(false);
@@ -378,41 +379,29 @@ export default function Home() {
         </div>
       </div>
 
-      {/* Main Navbar */}
-      <nav className="h-auto min-h-14 bg-[#0a0a0a] border-b border-gray-800 flex flex-col md:flex-row items-start md:items-center justify-between px-3 md:px-4 py-2 relative z-30">
-        <div className="flex items-center justify-between w-full md:w-auto mb-2 md:mb-0 shrink-0 gap-1.5 flex-wrap">
-          <h1 className="text-base sm:text-xl font-black tracking-tighter mr-1">
-            STOCK<span className="text-red-600">CODING</span> <span className="hidden xs:inline">TERMINAL</span>
-          </h1>
-
-          <div className="flex items-center gap-1.5 flex-wrap">
-            {/* 오직 관리자(주인장)에게만 노출되는 통합 관제 센터 버튼 */}
-            {isAdmin && (
-              <button
-                onClick={() => setShowAdminModal(true)}
-                title="관리자 전용 통합 관제 센터 (메뉴 이용권한 3단계 제어 · 회원 승인 · 계좌 감독)"
-                className="px-2.5 py-1 text-[11px] bg-amber-950/90 hover:bg-amber-900 border border-amber-400 text-amber-200 hover:text-white rounded-lg transition-all flex items-center gap-1 shadow cursor-pointer font-extrabold"
-              >
-                <span>👑</span>
-                <span className="hidden sm:inline">관리자 전용 통합 관제 센터</span>
-                <span className="sm:hidden">관리자센터</span>
-              </button>
-            )}
+      {/* Main Navbar: 상단 슬림 브랜드+관리자 드롭다운 / 하단 2단(특별화면 + 일반 기능메뉴) 전체 폭 중심 배치 */}
+      <nav className="bg-[#0a0a0a] border-b border-gray-800 flex flex-col px-3 md:px-4 py-2 gap-1.5 relative z-30">
+        {/* 1행: 좌측 로고 & 우측 관리자 화면 드롭다운 */}
+        <div className="flex items-center justify-between w-full gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <h1 className="text-base sm:text-lg font-black tracking-tighter whitespace-nowrap">
+              STOCK<span className="text-red-600">CODING</span> <span className="hidden sm:inline text-gray-300">TERMINAL</span>
+            </h1>
 
             {/* 관리자가 특정 회원 계좌를 열람 중일 때 복귀 버튼 */}
             {isAdmin && inspectingUser && (
               <button
                 onClick={() => setInspectingUser(null)}
-                className="px-2 py-1 text-[11px] bg-amber-600 hover:bg-amber-500 border border-amber-300 text-slate-950 rounded-lg font-extrabold flex items-center gap-1 shadow cursor-pointer"
+                className="px-2 py-0.5 text-[11px] bg-amber-600 hover:bg-amber-500 border border-amber-300 text-slate-950 rounded-lg font-extrabold flex items-center gap-1 shadow cursor-pointer"
               >
-                <span>🔍 {inspectingUser.userName} 계좌 열람중 (내 계좌로 복귀 ✕)</span>
+                <span>🔍 {inspectingUser.userName} 계좌 열람중 (복귀 ✕)</span>
               </button>
             )}
 
             {/* 회원 등급 표시 배지 (비관리자 로그인 시) */}
             {!isAdmin && permissionsLoaded && (
               <span
-                className={`px-2 py-1 text-[11px] rounded-lg border font-extrabold flex items-center gap-1 ${
+                className={`px-2 py-0.5 text-[11px] rounded-lg border font-extrabold flex items-center gap-1 ${
                   hasAnySpecialAccess
                     ? 'bg-amber-950/80 border-amber-500/70 text-amber-200'
                     : 'bg-sky-950/80 border-sky-500/60 text-sky-200'
@@ -425,52 +414,110 @@ export default function Home() {
                 </span>
               </span>
             )}
+          </div>
 
-            {/* 증권사 계좌 연결 버튼 (관리자 또는 특별화면 권한 회원만 노출) */}
-            {(isAdmin || hasAnySpecialAccess) && (
+          <div className="flex items-center gap-1.5 shrink-0">
+            {/* 관리자화면 / 계정관리 드롭다운 */}
+            <div className="relative">
               <button
-                onClick={() => setShowAccountModal(true)}
-                title="내 증권사 계좌 연결 및 개인별 독립 트레이딩 설정"
-                className="px-2 py-1 text-[11px] bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-500/70 text-emerald-200 hover:text-white rounded-lg transition-all flex items-center gap-1 shadow-sm cursor-pointer font-bold"
+                type="button"
+                onClick={() => setShowAdminDropdown((v) => !v)}
+                className={`px-3 py-1 text-xs rounded-lg border font-extrabold flex items-center gap-1.5 shadow cursor-pointer transition ${
+                  isAdmin
+                    ? 'bg-amber-950/90 hover:bg-amber-900 border-amber-400/80 text-amber-200 hover:text-white'
+                    : 'bg-gray-900 hover:bg-gray-800 border-gray-600 text-gray-200 hover:text-white'
+                }`}
               >
-                <span>🏦</span>
-                <span className="hidden sm:inline">내 증권사 계좌 연결</span>
-                <span className="sm:hidden">계좌연결</span>
+                <span>{isAdmin ? '👑' : '⚙️'}</span>
+                <span>{isAdmin ? '관리자 화면' : '계정 관리'}</span>
+                <span className="text-[10px] opacity-80">{showAdminDropdown ? '▲' : '▼'}</span>
               </button>
-            )}
 
-            {/* 모든 사용자 비밀번호 변경 버튼 */}
-            <button
-              onClick={() => setShowChangePasswordModal(true)}
-              title="비밀번호 변경"
-              className="px-2 py-1 text-[11px] bg-cyan-950/60 hover:bg-cyan-900 border border-cyan-700/60 text-cyan-200 hover:text-white rounded-lg transition-all flex items-center gap-1 shadow-sm cursor-pointer font-semibold"
-            >
-              <span>🔑</span>
-              <span className="hidden sm:inline">비밀번호 변경</span>
-              <span className="sm:hidden">비번변경</span>
-            </button>
+              {showAdminDropdown && (
+                <>
+                  <div
+                    className="fixed inset-0 z-40"
+                    onClick={() => setShowAdminDropdown(false)}
+                  />
+                  <div className="absolute right-0 mt-1.5 w-60 bg-[#0f1523] border border-amber-500/50 rounded-xl shadow-2xl py-1.5 z-50 space-y-0.5">
+                    <div className="px-3 py-1.5 border-b border-gray-800 text-[10px] text-gray-400 flex items-center justify-between">
+                      <span>접속 계정</span>
+                      <span className="font-bold text-amber-300">{isAdmin ? '👑 관리자 (admin)' : (userName || userId)}</span>
+                    </div>
 
-            {/* 로그아웃 버튼 */}
-            <button
-              onClick={() => {
-                if (typeof window !== 'undefined') {
-                  sessionStorage.removeItem('stock_terminal_auth');
-                  sessionStorage.removeItem('stock_terminal_is_admin');
-                  sessionStorage.removeItem('stock_terminal_admin_token');
-                  sessionStorage.removeItem('stock_terminal_user_name');
-                  sessionStorage.removeItem('stock_terminal_user_id');
-                  localStorage.removeItem('stock_terminal_auth');
-                }
-                setIsAdmin(false);
-                setInspectingUser(null);
-                setIsAuthenticated(false);
-              }}
-              title="세션 종료 및 비밀번호 재인증"
-              className="px-2 py-1 text-[11px] bg-gray-900 hover:bg-red-950/80 border border-gray-700 hover:border-red-700/60 text-gray-300 hover:text-red-200 rounded-lg transition-all flex items-center gap-1 shadow-sm cursor-pointer"
-            >
-              <span>🔒</span>
-              <span className="font-semibold">로그아웃</span>
-            </button>
+                    {isAdmin && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowAdminDropdown(false);
+                          setShowAdminModal(true);
+                        }}
+                        className="w-full px-3 py-2 text-left text-xs font-extrabold text-amber-200 hover:bg-amber-950/70 flex items-center gap-2 cursor-pointer transition"
+                      >
+                        <span>👑</span>
+                        <div>
+                          <div>관리자 전용 통합 관제 센터</div>
+                          <div className="text-[10px] font-normal text-gray-400">회원 승인 · 화면권한 · 계좌 감독</div>
+                        </div>
+                      </button>
+                    )}
+
+                    {(isAdmin || hasAnySpecialAccess) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowAdminDropdown(false);
+                          setShowAccountModal(true);
+                        }}
+                        className="w-full px-3 py-2 text-left text-xs font-bold text-emerald-200 hover:bg-emerald-950/60 flex items-center gap-2 cursor-pointer transition"
+                      >
+                        <span>🏦</span>
+                        <div>
+                          <div>내 증권사 계좌 연결</div>
+                          <div className="text-[10px] font-normal text-gray-400">KIS API 및 개인 트레이딩 설정</div>
+                        </div>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowAdminDropdown(false);
+                        setShowChangePasswordModal(true);
+                      }}
+                      className="w-full px-3 py-2 text-left text-xs font-bold text-cyan-200 hover:bg-cyan-950/60 flex items-center gap-2 cursor-pointer transition"
+                    >
+                      <span>🔑</span>
+                      <span>비밀번호 변경</span>
+                    </button>
+
+                    <div className="border-t border-gray-800 my-1" />
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowAdminDropdown(false);
+                        if (typeof window !== 'undefined') {
+                          sessionStorage.removeItem('stock_terminal_auth');
+                          sessionStorage.removeItem('stock_terminal_is_admin');
+                          sessionStorage.removeItem('stock_terminal_admin_token');
+                          sessionStorage.removeItem('stock_terminal_user_name');
+                          sessionStorage.removeItem('stock_terminal_user_id');
+                          localStorage.removeItem('stock_terminal_auth');
+                        }
+                        setIsAdmin(false);
+                        setInspectingUser(null);
+                        setIsAuthenticated(false);
+                      }}
+                      className="w-full px-3 py-2 text-left text-xs font-bold text-red-300 hover:bg-red-950/70 flex items-center gap-2 cursor-pointer transition"
+                    >
+                      <span>🔒</span>
+                      <span>로그아웃 / 보안 잠금</span>
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
 
             {/* 모바일 전체 메뉴 그리드 토글 버튼 */}
             <button
@@ -540,77 +587,80 @@ export default function Home() {
           </div>
         )}
 
-        <div className="flex items-center gap-1 w-full md:flex-1 md:min-w-0 overflow-x-auto top-nav-scroll pb-2">
-          {/* ⭐ 특별화면 5개: 관리자 및 별도 지정된 특별 회원에게만 표시 */}
-          {hasAnySpecialAccess && (
-            <span className="px-2 py-1 rounded bg-amber-950/80 border border-amber-500/50 text-amber-300 text-[10px] font-black whitespace-nowrap flex-shrink-0 mr-0.5">
+        {/* 2행(위): ⭐ 특별화면 5개 전용 바 (권한 보유자만 표시, 화면 폭 100%) */}
+        {hasAnySpecialAccess && (
+          <div className="flex items-center gap-1.5 w-full overflow-x-auto md:flex-wrap border-t border-gray-800/70 pt-1.5">
+            <span className="px-2 py-1 rounded bg-amber-950/80 border border-amber-500/50 text-amber-300 text-[10px] font-black whitespace-nowrap flex-shrink-0">
               ⭐ 특별화면
             </span>
-          )}
-          {isMenuAllowed('integrated_pnl') && (
-            <button
-              onClick={() => setActiveTab('integrated_pnl')}
-              className={`px-3 py-1.5 rounded font-extrabold text-xs border whitespace-nowrap flex-shrink-0 flex items-center gap-1 ${
-                activeTab === 'integrated_pnl'
-                  ? 'bg-amber-900/50 border-amber-400 text-amber-200 shadow-md shadow-amber-900/40'
-                  : 'bg-amber-950/35 border-amber-700/60 text-amber-300 hover:text-amber-100'
-              }`}
-            >
-              <span>📋 통합관리</span>
-            </button>
-          )}
-          {isMenuAllowed('futures_sim') && (
-            <button
-              onClick={() => setActiveTab('futures_sim')}
-              className={`px-3 py-1.5 rounded font-bold text-xs border whitespace-nowrap flex-shrink-0 flex items-center gap-1 ${
-                activeTab === 'futures_sim'
-                  ? 'bg-emerald-900/50 border-emerald-500 text-emerald-200 shadow-md shadow-emerald-900/40'
-                  : 'bg-emerald-950/30 border-emerald-800/60 text-emerald-400 hover:text-emerald-200'
-              }`}
-            >
-              <span>🚀 선물오버나잇</span>
-            </button>
-          )}
-          {isMenuAllowed('order') && (
-            <button
-              onClick={() => setActiveTab('order')}
-              className={`px-3 py-1.5 rounded font-bold text-xs border whitespace-nowrap flex-shrink-0 flex items-center gap-1 ${
-                activeTab === 'order'
-                  ? 'bg-red-900/40 border-red-600 text-red-300 shadow-md shadow-red-900/30'
-                  : 'bg-red-950/25 border-red-800/50 text-red-300 hover:text-red-200'
-              }`}
-            >
-              <span>🚨 매수주문</span>
-            </button>
-          )}
-          {isMenuAllowed('etf_strategy') && (
-            <button
-              onClick={() => setActiveTab('etf_strategy')}
-              className={`px-3 py-1.5 rounded font-bold text-xs border transition-colors whitespace-nowrap flex-shrink-0 flex items-center gap-1 ${
-                activeTab === 'etf_strategy'
-                  ? 'bg-indigo-900/50 border-indigo-400 text-white shadow-md shadow-indigo-900/30'
-                  : 'bg-indigo-950/25 border-indigo-800/50 text-indigo-300 hover:text-white'
-              }`}
-            >
-              <span>⚡ ETF 로테이션</span>
-            </button>
-          )}
-          {isMenuAllowed('etf_history') && (
-            <button
-              onClick={() => setActiveTab('etf_history')}
-              className={`px-3 py-1.5 rounded font-bold text-xs border transition-colors whitespace-nowrap flex-shrink-0 flex items-center gap-1 ${
-                activeTab === 'etf_history'
-                  ? 'bg-indigo-900/40 border-indigo-300 text-white'
-                  : 'bg-indigo-950/20 border-indigo-800/40 text-gray-300 hover:text-white'
-              }`}
-            >
-              <span>📜 시뮬레이션 히스토리</span>
-            </button>
-          )}
-          {hasAnySpecialAccess && (
-            <span className="mx-1 h-5 w-px bg-gray-700 flex-shrink-0" />
-          )}
-          {/* 📊 일반화면 16개: 관리자 승인을 받은 일반 신청자 전용 */}
+            {isMenuAllowed('integrated_pnl') && (
+              <button
+                onClick={() => setActiveTab('integrated_pnl')}
+                className={`px-3 py-1 rounded font-extrabold text-xs border whitespace-nowrap flex-shrink-0 flex items-center gap-1 cursor-pointer ${
+                  activeTab === 'integrated_pnl'
+                    ? 'bg-amber-900/60 border-amber-400 text-amber-200 shadow-md shadow-amber-900/40'
+                    : 'bg-amber-950/35 border-amber-700/60 text-amber-300 hover:text-amber-100'
+                }`}
+              >
+                <span>📋 통합관리</span>
+              </button>
+            )}
+            {isMenuAllowed('futures_sim') && (
+              <button
+                onClick={() => setActiveTab('futures_sim')}
+                className={`px-3 py-1 rounded font-bold text-xs border whitespace-nowrap flex-shrink-0 flex items-center gap-1 cursor-pointer ${
+                  activeTab === 'futures_sim'
+                    ? 'bg-emerald-900/50 border-emerald-500 text-emerald-200 shadow-md shadow-emerald-900/40'
+                    : 'bg-emerald-950/30 border-emerald-800/60 text-emerald-400 hover:text-emerald-200'
+                }`}
+              >
+                <span>🚀 선물오버나잇</span>
+              </button>
+            )}
+            {isMenuAllowed('order') && (
+              <button
+                onClick={() => setActiveTab('order')}
+                className={`px-3 py-1 rounded font-bold text-xs border whitespace-nowrap flex-shrink-0 flex items-center gap-1 cursor-pointer ${
+                  activeTab === 'order'
+                    ? 'bg-red-900/40 border-red-600 text-red-300 shadow-md shadow-red-900/30'
+                    : 'bg-red-950/25 border-red-800/50 text-red-300 hover:text-red-200'
+                }`}
+              >
+                <span>🚨 매수주문</span>
+              </button>
+            )}
+            {isMenuAllowed('etf_strategy') && (
+              <button
+                onClick={() => setActiveTab('etf_strategy')}
+                className={`px-3 py-1 rounded font-bold text-xs border transition-colors whitespace-nowrap flex-shrink-0 flex items-center gap-1 cursor-pointer ${
+                  activeTab === 'etf_strategy'
+                    ? 'bg-indigo-900/50 border-indigo-400 text-white shadow-md shadow-indigo-900/30'
+                    : 'bg-indigo-950/25 border-indigo-800/50 text-indigo-300 hover:text-white'
+                }`}
+              >
+                <span>⚡ ETF 로테이션</span>
+              </button>
+            )}
+            {isMenuAllowed('etf_history') && (
+              <button
+                onClick={() => setActiveTab('etf_history')}
+                className={`px-3 py-1 rounded font-bold text-xs border transition-colors whitespace-nowrap flex-shrink-0 flex items-center gap-1 cursor-pointer ${
+                  activeTab === 'etf_history'
+                    ? 'bg-indigo-900/40 border-indigo-300 text-white'
+                    : 'bg-indigo-950/20 border-indigo-800/40 text-gray-300 hover:text-white'
+                }`}
+              >
+                <span>📜 시뮬레이션 히스토리</span>
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* 3행(아래): 📊 핵심 기능 메뉴 전체 바 (화면 폭 100%, 가로 스크롤 없이 한눈에 선택) */}
+        <div className="flex items-center gap-1 w-full overflow-x-auto md:flex-wrap border-t border-gray-800/70 pt-1.5">
+          <span className="px-2 py-1 rounded bg-indigo-950/80 border border-indigo-500/40 text-indigo-300 text-[10px] font-black whitespace-nowrap flex-shrink-0 mr-0.5">
+            📊 기능메뉴
+          </span>
           {isMenuAllowed('etf') && (
             <button
               onClick={() => setActiveTab('etf')}
@@ -782,7 +832,7 @@ export default function Home() {
           {isMenuAllowed('scanner') && (
             <button
               onClick={() => setActiveTab('scanner')}
-              className={`px-3 py-1.5 rounded font-bold text-xs border whitespace-nowrap flex-shrink-0 ${
+              className={`px-2.5 py-1 rounded font-bold text-xs border whitespace-nowrap flex-shrink-0 cursor-pointer ${
                 activeTab === 'scanner'
                   ? 'bg-blue-900/30 border-blue-700 text-blue-400'
                   : 'bg-transparent border-transparent text-gray-400 hover:text-gray-200'
@@ -791,19 +841,6 @@ export default function Home() {
               DB크롤링 스캐너
             </button>
           )}
-          <button
-            onClick={() => {
-              if (typeof window !== 'undefined') {
-                localStorage.removeItem('stock_terminal_auth');
-              }
-              setIsAuthenticated(false);
-            }}
-            title="보안 접속 잠금"
-            className="hidden md:flex ml-2 px-3 py-1.5 text-xs bg-gray-900 hover:bg-gray-800 border border-gray-700 text-gray-400 hover:text-white rounded transition-all items-center gap-1.5 whitespace-nowrap flex-shrink-0 cursor-pointer font-bold"
-          >
-            <span>🔒</span>
-            <span>보안 잠금</span>
-          </button>
         </div>
       </nav>
 
