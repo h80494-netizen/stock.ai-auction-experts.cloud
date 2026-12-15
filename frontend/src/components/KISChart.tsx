@@ -72,7 +72,14 @@ export default function KISChart({ data, symbol, fundamentals, currentPrice, cha
           rawDt = `${rawDt.slice(0, 4)}-${rawDt.slice(4, 6)}-${rawDt.slice(6, 8)}`;
         }
         rawDt = rawDt.slice(0, 10);
-        if (rawDt === '2026-07-13' && (String(t.text || '').includes('저장된 목표가') || t.broker === '저장')) {
+        const txtStr = String(t.text || '');
+        if (
+          txtStr.includes('1개월전 목표가') ||
+          txtStr.includes('15일전 목표가') ||
+          txtStr.includes('현재 목표가') ||
+          txtStr.includes('저장된 목표가') ||
+          t.broker === '저장'
+        ) {
           continue;
         }
 

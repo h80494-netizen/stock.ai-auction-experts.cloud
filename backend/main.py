@@ -1540,9 +1540,12 @@ def save_targets_cache(data: Dict[str, Any]):
 @app.get("/api/targets/cache")
 def get_targets_cache():
     """
-    Returns the saved target cache, ensuring all target_history items have numeric 'value'.
+    Returns the saved target cache, stripping legacy synthetic 3-row mock entries
+    ('1개월전 목표가', '15일전 목표가', '현재 목표가', '저장된 목표가') and computing
+    consistent 5-day MA vs latest target UP/DOWN trends.
     """
     cache_path = "data/targets_cache.json"
+    MOCK_LABELS = ("1개월전 목표가", "15일전 목표가", "현재 목표가", "저장된 목표가")
     try:
         if os.path.exists(cache_path):
             with open(cache_path, 'r', encoding='utf-8') as f:
@@ -1557,9 +1560,12 @@ def get_targets_cache():
                     for item in fund["target_history"]:
                         if not isinstance(item, dict) or not item.get("time"):
                             continue
+                        txt = str(item.get("text") or "")
+                        if any(lbl in txt for lbl in MOCK_LABELS):
+                            continue
                         val = item.get("value") or item.get("daily_mean") or 0
-                        if (not val or float(val) <= 0) and item.get("text"):
-                            m = re.search(r'([0-9][0-9,]*(?:\.[0-9]+)?)', str(item.get("text")).split(":")[-1])
+                        if (not val or float(val) <= 0) and txt:
+                            m = re.search(r'([0-9][0-9,]*(?:\.[0-9]+)?)', txt.split(":")[-1])
                             if m:
                                 try:
                                     val = float(m.group(1).replace(",", ""))
@@ -1573,7 +1579,29 @@ def get_targets_cache():
                             item["value"] = fval
                             item["daily_mean"] = fval
                             cleaned_th.append(item)
+                    cleaned_th.sort(key=lambda x: str(x.get("time", "")))
                     fund["target_history"] = cleaned_th
+
+                    # 5일 MA vs 최근 목표가 기준으로 UP/DOWN 통일 재계산
+                    vals = [float(x["value"]) for x in cleaned_th if float(x.get("value", 0)) > 0]
+                    if vals:
+                        latest_v = vals[-1]
+                        ma5_v = sum(vals[-5:]) / len(vals[-5:])
+                        is_kr = str(tk).startswith("KRX:") or str(tk).endswith((".KS", ".KQ")) or (str(tk).isdigit() and len(str(tk)) == 6)
+                        ma5_r = round(ma5_v, 0 if is_kr else 2)
+                        latest_r = round(latest_v, 0 if is_kr else 2)
+                        entry["targetMA5"] = ma5_r
+                        entry["latestTarget"] = latest_r
+                        entry["target1mAgo"] = ma5_r
+                        entry["currentTarget"] = latest_r
+                        entry["trend"] = "UP" if latest_r > ma5_r else ("DOWN" if latest_r < ma5_r else "FLAT")
+                        entry["latestTargetDate"] = cleaned_th[-1].get("time", "")
+                        entry["hasRealHistory"] = True
+                    else:
+                        entry["hasRealHistory"] = False
+                        entry["trend"] = "FLAT"
+                        entry["targetMA5"] = 0
+                        entry["latestTarget"] = float(entry.get("currentTarget") or 0)
             return data
     except Exception:
         pass
@@ -3482,10 +3510,25 @@ def api_get_fundamentals(ticker: str):
         
         # Generate target price history for chart markers
         raw_targets = []
+        foreign_target_reports = []
         naver_consensus_mean = 0.0
+        krx_stock_name_hint = ""
+        krx_price_hint = float(info.get("currentPrice") or info.get("regularMarketPrice") or 0)
         if is_krx:
             code = pure_ticker
             existing_report_dates_brokers = set()
+            try:
+                _cn_nm = db.get_db_connection()
+                _r_nm = _cn_nm.execute("SELECT name, price FROM stocks WHERE ticker = ? LIMIT 1", (code,)).fetchone()
+                if not _r_nm:
+                    _r_nm = _cn_nm.execute("SELECT name, current_price AS price FROM tetris_roe_pbr_screener WHERE ticker = ? LIMIT 1", (code,)).fetchone()
+                _cn_nm.close()
+                if _r_nm:
+                    krx_stock_name_hint = str(_r_nm["name"] or "").strip()
+                    if krx_price_hint <= 0 and _r_nm["price"]:
+                        krx_price_hint = float(_r_nm["price"])
+            except Exception:
+                pass
             
             # 1. 개별 증권사 리포트 목표가 (실시간 DB)
             try:
@@ -3517,6 +3560,8 @@ def api_get_fundamentals(ticker: str):
                 )
                 if int_res.status_code == 200:
                     int_json = int_res.json()
+                    if not krx_stock_name_hint and int_json.get("stockName"):
+                        krx_stock_name_hint = str(int_json.get("stockName")).strip()
                     c_info = int_json.get("consensusInfo") or {}
                     pt_mean_str = str(c_info.get("priceTargetMean", "")).replace(",", "").replace("원", "").strip()
                     if pt_mean_str and pt_mean_str.replace(".", "").isdigit():
@@ -3610,11 +3655,39 @@ def api_get_fundamentals(ticker: str):
                         raw_targets.append({
                             "time": item["time"],
                             "broker": "증권사",
+                            "is_foreign": False,
                             "text": item["text"] if item.get("text") else f"목표가: {int(val):,}",
                             "value": val
                         })
             except Exception as e:
                 pass
+
+            # 3-B. 외국계 증권사(IB) 리포트 목표가 실시간 수집·통합 (번스타인, JP모건, 모건스탠리, 골드만삭스, 맥쿼리, 노무라 등)
+            try:
+                from foreign_broker_targets import fetch_foreign_broker_targets
+                if krx_stock_name_hint:
+                    fb_items = fetch_foreign_broker_targets(
+                        code=code,
+                        stock_name=krx_stock_name_hint,
+                        current_price=krx_price_hint,
+                        days=365,
+                    )
+                    if fb_items:
+                        foreign_target_reports = sorted(fb_items, key=lambda x: x.get("time", ""), reverse=True)
+                        for fb in fb_items:
+                            raw_targets.append({
+                                "time": fb["time"],
+                                "broker": fb["broker"],
+                                "is_foreign": True,
+                                "action": fb.get("action", "제시"),
+                                "headline": fb.get("headline", ""),
+                                "source": fb.get("source", ""),
+                                "url": fb.get("url", ""),
+                                "text": fb["text"],
+                                "value": float(fb["value"]),
+                            })
+            except Exception as e:
+                print(f"Error fetching foreign broker targets for {code}: {e}")
         else:
             try:
                 from utils.yf_util import get_yf_ticker
@@ -3677,12 +3750,22 @@ def api_get_fundamentals(ticker: str):
             
             # 당일 평균값 산출
             avg_val = round(sum(vals) / len(vals), 0 if is_krx else 2)
+            has_foreign = any(bool(it.get("is_foreign")) for it in items)
+            foreign_cnt = sum(1 for it in items if bool(it.get("is_foreign")))
+            domestic_cnt = len(items) - foreign_cnt
             
             # 설명 텍스트 구성
             if len(items) == 1:
                 summary_text = items[0]["text"]
             else:
-                brokers_str = ", ".join([f"{it.get('broker', '증권사')} {int(it['value']):,}" if is_krx else f"{it.get('broker', '')} ${it['value']}" for it in items[:4]])
+                brokers_str = ", ".join([
+                    (
+                        f"{'🌐' if it.get('is_foreign') else ''}{it.get('broker', '증권사')} {int(it['value']):,}"
+                        if is_krx
+                        else f"{it.get('broker', '')} ${it['value']}"
+                    )
+                    for it in items[:4]
+                ])
                 if len(items) > 4:
                     brokers_str += f" 외 {len(items)-4}곳"
                 summary_text = f"당일 평균: {int(avg_val):,}원 ({len(items)}개사: {brokers_str})" if is_krx else f"Avg: ${avg_val} ({len(items)} firms: {brokers_str})"
@@ -3690,23 +3773,51 @@ def api_get_fundamentals(ticker: str):
             target_history.append({
                 "time": date_str,
                 "position": "aboveBar",
-                "color": "#ff9800" if len(items) == 1 else "#e65100",
+                "color": "#a855f7" if has_foreign else ("#ff9800" if len(items) == 1 else "#e65100"),
                 "shape": "circle",
                 "text": summary_text,
                 "value": float(avg_val),
                 "daily_mean": float(avg_val),
                 "count": len(items),
-                "items": [{"broker": it.get("broker", ""), "value": float(it["value"])} for it in items]
+                "is_foreign": has_foreign,
+                "foreign_count": foreign_cnt,
+                "domestic_count": domestic_cnt,
+                "items": [
+                    {
+                        "broker": it.get("broker", ""),
+                        "value": float(it["value"]),
+                        "is_foreign": bool(it.get("is_foreign", False)),
+                        "action": it.get("action", ""),
+                        "headline": it.get("headline", ""),
+                        "source": it.get("source", ""),
+                        "url": it.get("url", ""),
+                    }
+                    for it in items
+                ]
             })
 
-        # 최신 컨센서스 목표가로 targetMean 결정 (단일 아웃라이어 리포트 왜곡 방지)
+        # 최신 컨센서스 목표가 및 5일 MA 대비 최근 목표가 UP/DOWN 추세 확정
+        target_ma5 = 0.0
+        latest_target_val = 0.0
+        target_trend = "FLAT"
         if target_history:
             target_history = sorted(target_history, key=lambda x: x["time"])
+            valid_daily_vals = [float(x["value"]) for x in target_history if float(x.get("value", 0)) > 0]
+            if valid_daily_vals:
+                latest_target_val = round(valid_daily_vals[-1], 0 if is_krx else 2)
+                ma5_slice = valid_daily_vals[-5:]
+                target_ma5 = round(sum(ma5_slice) / len(ma5_slice), 0 if is_krx else 2)
+                if latest_target_val > target_ma5:
+                    target_trend = "UP"
+                elif latest_target_val < target_ma5:
+                    target_trend = "DOWN"
+                else:
+                    target_trend = "FLAT"
+
             if naver_consensus_mean > 0:
                 targetMean = naver_consensus_mean
             elif not targetMean or targetMean <= 0:
-                recent_slice = [x["value"] for x in target_history[-5:] if x.get("value", 0) > 0]
-                targetMean = round(sum(recent_slice) / len(recent_slice), 0 if is_krx else 2) if recent_slice else target_history[-1]["value"]
+                targetMean = target_ma5 if target_ma5 > 0 else latest_target_val
             
         # Yearly EPS trend (try to get financials)
         eps_trend = []
@@ -4008,6 +4119,14 @@ def api_get_fundamentals(ticker: str):
             "targetHigh": info.get("targetHighPrice", 0),
             "targetMean": targetMean,
             "targetLow": info.get("targetLowPrice", 0),
+            "target_ma5": target_ma5,
+            "latest_target": latest_target_val,
+            "target_trend": target_trend,
+            "domestic_target_mean": naver_consensus_mean,
+            "global_target_mean": float(info.get("targetMeanPrice") or 0),
+            "global_target_low": float(info.get("targetLowPrice") or 0),
+            "global_target_high": float(info.get("targetHighPrice") or 0),
+            "foreign_target_reports": foreign_target_reports,
             "marketCap": resolved_mcap,
             "fiftyTwoWeekHigh": info.get("fiftyTwoWeekHigh", 0),
             "fiftyTwoWeekLow": info.get("fiftyTwoWeekLow", 0),
