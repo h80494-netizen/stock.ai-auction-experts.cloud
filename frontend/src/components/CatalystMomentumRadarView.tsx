@@ -118,6 +118,7 @@ export default function CatalystMomentumRadarView({ onSelectStock }: Props) {
   const [etfTab, setEtfTab] = useState<"ALL_SPOT" | "THEME">("ALL_SPOT");
   const [liveQuotes, setLiveQuotes] = useState<Record<string, { price: number; changePct: number }>>({});
   const [coreSortBy, setCoreSortBy] = useState<"MOMENTUM" | "CHANGE_PCT">("MOMENTUM");
+  const [showManualModal, setShowManualModal] = useState<boolean>(false);
 
   const loadRadar = async (forceRefresh = false) => {
     try {
@@ -314,6 +315,14 @@ export default function CatalystMomentumRadarView({ onSelectStock }: Props) {
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
+            <button
+              type="button"
+              onClick={() => setShowManualModal(true)}
+              className="px-3.5 py-2 rounded-xl text-xs font-extrabold bg-amber-950/80 hover:bg-amber-900/90 text-amber-200 border border-amber-400/60 shadow-lg flex items-center gap-1.5 cursor-pointer transition"
+              title="테마·종목 뉴스 모멘텀 점수가 어떤 공식과 가중치로 계산되는지 상세 설명서를 확인합니다"
+            >
+              <span>📘 스코어링 근거·가중치 설명서</span>
+            </button>
             <button
               onClick={() => loadRadar(true)}
               disabled={refreshing || cleaning}
@@ -1021,6 +1030,202 @@ export default function CatalystMomentumRadarView({ onSelectStock }: Props) {
             </div>
           </div>
         </>
+      )}
+
+      {/* 📘 테마뉴스 · 밸류체인 모멘텀 스코어링 근거 및 가중치 설명서 모달 */}
+      {showManualModal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5"
+          onClick={() => setShowManualModal(false)}
+        >
+          <div
+            className="bg-[#0d121f] border border-amber-500/60 rounded-2xl shadow-2xl max-w-5xl w-full max-h-[88vh] overflow-y-auto p-5 sm:p-6 space-y-5 text-xs text-slate-200"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* 헤더 */}
+            <div className="flex items-start justify-between gap-3 border-b border-slate-800 pb-3">
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/50 text-amber-300 text-[10px] font-black">
+                    CATALYST SCORING MANUAL
+                  </span>
+                  <h2 className="text-base sm:text-lg font-black text-white">
+                    📘 테마뉴스 · 증권사 리포트 · 밸류체인 모멘텀 스코어링 설명서
+                  </h2>
+                </div>
+                <p className="text-[11px] text-slate-400 mt-1">
+                  16대 밸류체인 테마 카드 점수(5~99점)와 개별 종목 모멘텀 지수(0~100점, 중립 50점)가 산출되는 실제 엔진 수식·가중치·전파 규칙입니다.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowManualModal(false)}
+                className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs cursor-pointer flex-shrink-0"
+              >
+                ✕ 닫기
+              </button>
+            </div>
+
+            {/* 1. 개별 이벤트 중요도 산출 공식 */}
+            <div className="bg-slate-900/90 border border-indigo-500/40 rounded-xl p-4 space-y-2">
+              <div className="text-sm font-black text-indigo-300">
+                1. 개별 뉴스 · 리포트 · 공시 이벤트 영향도 산출 공식
+              </div>
+              <div className="font-mono text-[11px] sm:text-xs bg-black/60 border border-slate-800 rounded-lg p-3 text-amber-200 leading-relaxed">
+                <div>
+                  <strong>이벤트 중요도 (Impact)</strong> = 26.0 × 출처등급(tier) × 확정성(stage) × 시간감쇠(decay) × 키워드강도(1.15 또는 1.0)
+                </div>
+                <div className="mt-1 text-emerald-300">
+                  <strong>부호 반영 점수 (Signed Impact)</strong> = 이벤트 중요도 × 방향성(+1 수혜 / -1 역풍)
+                </div>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 pt-1">
+                <div className="bg-[#0a0f1c] border border-slate-800 rounded-lg p-2.5 space-y-1">
+                  <div className="font-extrabold text-amber-300">① 출처 등급 가중치 (tier)</div>
+                  <div className="space-y-0.5 text-[11px] font-mono">
+                    <div className="flex justify-between"><span>🏛️ OpenDART 공식공시</span><strong className="text-amber-300">1.50×</strong></div>
+                    <div className="flex justify-between"><span>📑 증권사 리포트</span><strong className="text-indigo-300">1.30×</strong></div>
+                    <div className="flex justify-between"><span>📰 네이버 금융 주요뉴스</span><strong className="text-emerald-300">1.15×</strong></div>
+                    <div className="flex justify-between"><span>⚡ 테마 스팟뉴스 (7일)</span><strong className="text-sky-300">1.05×</strong></div>
+                  </div>
+                </div>
+                <div className="bg-[#0a0f1c] border border-slate-800 rounded-lg p-2.5 space-y-1">
+                  <div className="font-extrabold text-emerald-300">② 확정성 단계 가중치 (stage)</div>
+                  <div className="space-y-0.5 text-[11px] font-mono">
+                    <div className="flex justify-between"><span>✅ 체결·확정·공시·승인</span><strong className="text-emerald-300">1.00×</strong></div>
+                    <div className="flex justify-between"><span>🤝 우선협상·MOU·선정</span><strong className="text-amber-300">0.78×</strong></div>
+                    <div className="flex justify-between"><span>💡 가능성·기대감·추진</span><strong className="text-slate-300">0.58×</strong></div>
+                  </div>
+                  <div className="text-[10px] text-slate-400 pt-0.5">
+                    * OpenDART 공시는 자동 확정(1.00×) 적용
+                  </div>
+                </div>
+                <div className="bg-[#0a0f1c] border border-slate-800 rounded-lg p-2.5 space-y-1">
+                  <div className="font-extrabold text-sky-300">③ 시간 감쇠 (Time-Decay)</div>
+                  <div className="font-mono text-[11px] text-sky-200">
+                    decay = exp(-0.0065 × 경과시간)
+                  </div>
+                  <div className="space-y-0.5 text-[10px] text-slate-300 font-mono">
+                    <div>• 방금 발생 (0h): <strong>100%</strong> · 24시간 후: <strong>85.6%</strong></div>
+                    <div>• 72시간(3일) 후: <strong>62.6%</strong> · 반감기: <strong>약 4.4일</strong></div>
+                    <div>• 7일(168h) 후: <strong>33.6%</strong> (최대 15일 클리핑)</div>
+                  </div>
+                </div>
+              </div>
+              <div className="text-[11px] text-slate-400">
+                • <strong>방향성(+1/-1)</strong>: 기사 내 부정 키워드(급락·적자·어닝쇼크·수주 취소·유상증자·원가 부담 등)가 긍정 키워드(수주·체결·목표가 상향·호실적·인수·소각 등)보다 많으면 <span className="text-sky-300 font-bold">-1(역풍)</span>, 그 외 <span className="text-rose-300 font-bold">+1(수혜)</span>. 핵심 키워드 2개 이상 동시 출현 시 강도 보정 <strong>1.15×</strong>.
+              </div>
+            </div>
+
+            {/* 2. 16대 테마 카드 모멘텀 점수 산출식 */}
+            <div className="bg-slate-900/90 border border-rose-500/35 rounded-xl p-4 space-y-2">
+              <div className="text-sm font-black text-rose-300">
+                2. 16대 밸류체인 테마 카드 점수 산출 공식 (5.0 ~ 99.0점)
+              </div>
+              <div className="font-mono text-[11px] sm:text-xs bg-black/60 border border-slate-800 rounded-lg p-3 text-rose-200 space-y-1">
+                <div>① 뉴스·공시·리포트 강도 = 50.0 + 42.0 × tanh( Σ 상위 15건 부호점수 ÷ 95.0 ) &nbsp; <span className="text-slate-400">[범위 8 ~ 92점]</span></div>
+                <div>② 실시간 테마 ETF 반응 = clamp( 해당 테마 대표 ETF 평균 등락률(%) × 1.8 , -10.0 , +10.0 ) &nbsp; <span className="text-slate-400">[±10점]</span></div>
+                <div className="text-amber-300"><strong>최종 테마 모멘텀 지수</strong> = clamp( ① + ② , 5.0 , 99.0 )</div>
+              </div>
+              <p className="text-[11px] text-slate-300 leading-relaxed">
+                • <strong>쌍곡탄젠트(tanh) 포화 함수</strong>를 적용하여 특정 테마에 단순 중복 기사가 쏟아지더라도 점수가 무한정 폭등하지 않고 90점대 부근에서 완만하게 수렴합니다.<br />
+                • 뉴스 호재가 많아도 실제 <strong>연동 KRX 테마 ETF가 하락</strong>하면 최대 <strong>-10점</strong> 감점, 반대로 뉴스와 ETF 수급이 동반 급등하면 최대 <strong>+10점</strong> 가점이 즉시 반영됩니다.
+              </p>
+            </div>
+
+            {/* 3. 밸류체인 전파 가중치 & 개별 종목 모멘텀 지수 */}
+            <div className="bg-slate-900/90 border border-emerald-500/35 rounded-xl p-4 space-y-2.5">
+              <div className="text-sm font-black text-emerald-300">
+                3. 밸류체인 수혜/역풍 전파 가중치 및 개별 종목 모멘텀 지수 (0 ~ 100점, 중립 50점)
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse border border-slate-800 text-[11px]">
+                  <thead>
+                    <tr className="bg-[#0a0f1c] text-slate-300">
+                      <th className="p-2 border border-slate-800">전파 경로 (역할)</th>
+                      <th className="p-2 border border-slate-800 text-center">전파 계수</th>
+                      <th className="p-2 border border-slate-800 text-center">영역 상·하한</th>
+                      <th className="p-2 border border-slate-800">적용 예시</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800">
+                    <tr>
+                      <td className="p-2 border border-slate-800 font-bold text-rose-300">🎯 직접 언급 종목 (공시·뉴스)</td>
+                      <td className="p-2 border border-slate-800 text-center font-mono font-black text-rose-200">1.00×</td>
+                      <td className="p-2 border border-slate-800 text-center font-mono">±60.0점</td>
+                      <td className="p-2 border border-slate-800 text-slate-300">OpenDART 단일판매·공급계약 공시 기업, 기사 제목에 직접 언급된 상장사</td>
+                    </tr>
+                    <tr>
+                      <td className="p-2 border border-slate-800 font-bold text-indigo-300">📑 직접 언급 종목 (증권사 리포트)</td>
+                      <td className="p-2 border border-slate-800 text-center font-mono font-black text-indigo-200">1.00×</td>
+                      <td className="p-2 border border-slate-800 text-center font-mono">±45.0점</td>
+                      <td className="p-2 border border-slate-800 text-slate-300">증권사 목표가 상향·신규 커버리지 종목 (+종목조회 시 최근 리포트 건당 +3.5, 최대 +15 보강)</td>
+                    </tr>
+                    <tr>
+                      <td className="p-2 border border-slate-800 font-bold text-emerald-300">🔗 소속 테마 핵심 대표주 (Core)</td>
+                      <td className="p-2 border border-slate-800 text-center font-mono font-black text-emerald-200">0.45×</td>
+                      <td className="p-2 border border-slate-800 text-center font-mono" rowSpan={3}>합산 ±55.0점</td>
+                      <td className="p-2 border border-slate-800 text-slate-300">예: 미국 냉각업체 대형 인수 뉴스 → 국내 공조/냉각 핵심 대표주(LG전자·오텍 등) 동반 가점</td>
+                    </tr>
+                    <tr>
+                      <td className="p-2 border border-slate-800 font-bold text-amber-300">🔧 1·2차 부품·소재 관련주 (Related)</td>
+                      <td className="p-2 border border-slate-800 text-center font-mono font-black text-amber-200">0.28×</td>
+                      <td className="p-2 border border-slate-800 text-slate-300">예: 데이터센터·로봇 뉴스 → 반도체 장비, 액추에이터·감속기·전고체 소재 중소형주 전파</td>
+                    </tr>
+                    <tr className="bg-sky-950/20">
+                      <td className="p-2 border border-slate-800 font-bold text-sky-300">⚠️ 역풍·원가부담 피해주 (Bearish)</td>
+                      <td className="p-2 border border-slate-800 text-center font-mono font-black text-sky-300">-0.42×</td>
+                      <td className="p-2 border border-slate-800 text-slate-300">예: 국제유가 급등·중동 리스크 발생 → 정유주는 수혜(+), 항공·석유화학주는 역풍 감점(-)</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <div className="font-mono text-[11px] bg-black/60 border border-slate-800 rounded-lg p-2.5 text-emerald-200">
+                <div>원점수(Raw, -100~+100) = 100 × tanh( (직접공시·뉴스 + 증권사리포트 + 밸류체인전파) ÷ 68.0 )</div>
+                <div className="mt-0.5 text-amber-300"><strong>최종 종목 모멘텀 지수 (0~100)</strong> = 50.0 + ( 원점수 × 0.5 )</div>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-[11px]">
+                <div className="px-2.5 py-1.5 rounded-lg bg-rose-500/20 border border-rose-500/50 text-rose-200 font-bold">70점 이상: 🔥 강한 수혜</div>
+                <div className="px-2.5 py-1.5 rounded-lg bg-amber-500/20 border border-amber-500/50 text-amber-200 font-bold">58 ~ 69.9점: 📈 긍정 모멘텀</div>
+                <div className="px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-600 text-slate-200 font-bold">42.1 ~ 57.9점: ➖ 중립</div>
+                <div className="px-2.5 py-1.5 rounded-lg bg-sky-500/20 border border-sky-500/50 text-sky-200 font-bold">42점 이하: ⚠️ 역풍·주의</div>
+              </div>
+            </div>
+
+            {/* 4. 타 메뉴 연동 구조 */}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+              <div className="bg-purple-950/30 border border-purple-500/40 rounded-xl p-3 space-y-1">
+                <div className="font-extrabold text-purple-300">🧱 종목 필터링 (Tetris) 연동</div>
+                <p className="text-[11px] text-slate-300 leading-relaxed">
+                  8대 멀티팩터 스코어링의 6번째 팩터로 자동 반영됩니다 (기본 가중치 <strong>12%</strong>, [⚡ 뉴스·리포트 촉매 집중] 프리셋 시 <strong>26%</strong>). 섹터 항목에서 <strong>T01~T16 테마카드</strong>로 산점도·랭킹 조회 가능.
+                </p>
+              </div>
+              <div className="bg-indigo-950/30 border border-indigo-500/40 rounded-xl p-3 space-y-1">
+                <div className="font-extrabold text-indigo-300">🔍 종목조회 (Search) 연동</div>
+                <p className="text-[11px] text-slate-300 leading-relaxed">
+                  종목별 종합 모멘텀 지수, 3대 기여도(직접/리포트/밸류체인), 소속 테마, 연동 테마 ETF 실시간 등락률, 최신 증권사 리포트 및 근거 기사 원문 링크를 함께 제공합니다.
+                </p>
+              </div>
+              <div className="bg-amber-950/30 border border-amber-500/40 rounded-xl p-3 space-y-1">
+                <div className="font-extrabold text-amber-300">📈 섹터 상대강도 (Sector RS) 연동</div>
+                <p className="text-[11px] text-slate-300 leading-relaxed">
+                  <strong>[⚡ 16대 뉴스·테마]</strong> 모드에서 16개 테마의 KOSPI 대비 상대강도(±68%/95%/99% 신뢰구간), 강세·약세 테마 TOP 5, 1개월→1주→당일 랭킹 변화를 동일하게 추적합니다.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between pt-1 border-t border-slate-800 text-[11px] text-slate-400">
+              <span>자동 갱신 주기: 장중(평일 08~16시) 15분마다 / 비장중 30분마다 백그라운드 스캔 (상단 버튼으로 즉시 재스캔 가능)</span>
+              <button
+                type="button"
+                onClick={() => setShowManualModal(false)}
+                className="px-4 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-black cursor-pointer"
+              >
+                확인
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );
