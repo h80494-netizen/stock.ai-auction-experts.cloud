@@ -278,8 +278,26 @@ _STAGE_MOU_KW = ["우선협상", "MOU", "양해각서", "선정", "예비", "최
 _STAGE_POSSIBILITY_KW = ["가능성", "추진", "검토", "입찰", "기대감", "전망", "수혜", "부각", "관심", "급등"]
 
 # 긍정 / 부정 방향성 키워드
-_POSITIVE_KW = ["수주", "계약", "체결", "급등", "상승", "신고가", "목표가 상향", "상향", "호실적", "서프라이즈", "흑자전환", "승인", "수출 급증", "사상 최대", "인수", "소각", "배당 확대", "수혜", "강세", "매수"]
-_NEGATIVE_KW = ["급락", "하락", "목표가 하향", "하향", "적자", "어닝쇼크", "수주 취소", "계약 해지", "유상증자", "불성실공시", "상장폐지", "거래정지", "관리종목", "소송", "원가 부담", "악재", "우려"]
+_POSITIVE_KW = [
+    "수주", "계약", "체결", "급등", "상승", "신고가", "목표가 상향", "상향", "호실적",
+    "서프라이즈", "흑자전환", "승인", "수출 급증", "사상 최대", "인수", "소각",
+    "자기주식취득", "자기주식 취득", "자사주 매입", "배당 확대", "수혜", "강세", "매수",
+]
+_NEGATIVE_KW = [
+    "급락", "하락", "최저가", "신저가", "한파", "약세", "차익실현", "매도", "폭락", "추락",
+    "목표가 하향", "하향", "적자", "어닝쇼크", "수주 취소", "계약 해지", "계약해지",
+    "유상증자", "전환사채", "교환사채", "신주인수권부사채", "자기주식처분", "자기주식 처분",
+    "처분결정", "영업양도", "감자", "오버행", "희석", "불성실공시", "상장폐지", "거래정지",
+    "관리종목", "소송", "원가 부담", "악재", "우려", "부진", "둔화", "역성장", "하회", "충격",
+]
+# 공시·기사 제목에 포함 시 무조건 마이너스(-1, 악재/오버행/희석)로 확정 판정하는 키워드
+_FORCE_NEGATIVE_KW = [
+    "자기주식처분", "자기주식 처분", "타법인주식및출자증권처분",
+    "유상증자", "전환사채", "교환사채", "신주인수권부사채",
+    "감자결정", "영업양도", "계약해지", "계약 해지", "수주 취소",
+    "어닝쇼크", "불성실공시", "횡령", "배임", "거래정지", "관리종목", "상장폐지",
+    "목표가 하향", "최저가", "신저가",
+]
 
 
 # ==============================================================================
@@ -592,7 +610,11 @@ def _fetch_opendart_major_disclosures() -> List[Dict[str, Any]]:
     if not dart_key:
         return []
     out: List[Dict[str, Any]] = []
-    important_kw = ("단일판매", "공급계약", "합병", "타법인주식", "영업양수", "자기주식", "공개매수", "신규시설투자", "특허", "임상", "품목허가")
+    important_kw = (
+        "단일판매", "공급계약", "합병", "타법인주식", "영업양수", "영업양도",
+        "자기주식", "소각", "공개매수", "신규시설투자", "특허", "임상", "품목허가",
+        "유상증자", "전환사채", "교환사채", "신주인수권부사채", "감자", "계약해지",
+    )
     try:
         now_kst = datetime.utcnow() + timedelta(hours=9)
         bgn = (now_kst - timedelta(days=7)).strftime("%Y%m%d")
@@ -621,6 +643,10 @@ def _fetch_opendart_major_disclosures() -> List[Dict[str, Any]]:
                 rcept_no = str(row.get("rcept_no") or "").strip()
                 rcept_dt = str(row.get("rcept_dt") or end).strip()
                 url = f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={rcept_no}" if rcept_no else "https://dart.fss.or.kr"
+                is_corp_specific_cap = any(
+                    k in rep_nm
+                    for k in ("합병", "타법인주식", "영업양수", "영업양도", "자기주식", "소각", "공개매수", "유상증자", "전환사채", "교환사채", "신주인수권부사채", "감자")
+                )
                 out.append({
                     "source_type": "DART",
                     "source_label": "OpenDART 공식공시",
@@ -630,7 +656,8 @@ def _fetch_opendart_major_disclosures() -> List[Dict[str, Any]]:
                     "published_at": _format_kst_time(rcept_dt),
                     "hours_ago": _parse_pub_time_hours_ago(rcept_dt),
                     "tier_mult": 1.50,
-                    "hint_theme": "MA_VALUEUP" if any(k in rep_nm for k in ("합병", "타법인주식", "영업양수", "자기주식", "공개매수")) else None,
+                    "hint_theme": "MA_VALUEUP" if is_corp_specific_cap else None,
+                    "direct_only_propagation": is_corp_specific_cap,
                     "direct_ticker": stock_code,
                     "direct_corp_name": corp_nm,
                 })
@@ -759,10 +786,16 @@ def _classify_event_item(
         stage_label = "가능성·모멘텀"
         stage_mult = 0.58
 
-    # 2. 방향성 판정
+    # 2. 방향성 판정 (자기주식처분·유상증자·CB/BW 발행·최저가 등 강제 악재 우선 판정)
     pos_hits = sum(1 for k in _POSITIVE_KW if k in text)
     neg_hits = sum(1 for k in _NEGATIVE_KW if k in text)
-    polarity = -1 if (neg_hits > pos_hits and neg_hits >= 1) else 1
+    has_force_neg = any(k in text for k in _FORCE_NEGATIVE_KW)
+    if has_force_neg:
+        polarity = -1
+    elif neg_hits >= 1 and neg_hits >= pos_hits:
+        polarity = -1
+    else:
+        polarity = 1
 
     # 3. 직접 언급 종목 추출 (DART 직접 종목 우선 + 제목에 등장한 상장사명 매칭)
     mentioned: List[str] = []
@@ -925,10 +958,14 @@ def run_catalyst_momentum_scan(clean_delisted: bool = False) -> Dict[str, Any]:
                 _add_reason(tk, ev, "직접 공시/리포트" if ev["source_type"] in ("DART", "REPORT") else "직접 뉴스", pts)
 
             # 2) 테마별 이벤트 귀속 & 밸류체인 전파
+            # 개별 기업의 고유 자본/지배구조 공시(자기주식처분, 유상증자, 타사 합병 등)는 해당 기업에만 직접 반영하고 무관한 타사(LG, SK 등)로 전파하지 않음
+            direct_only = bool(ev.get("direct_only_propagation"))
             for tid in ev["matched_themes"]:
                 if tid not in theme_events:
                     continue
                 theme_events[tid].append(ev)
+                if direct_only:
+                    continue
                 t_name = THEME_BY_ID[tid]["name"]
                 mem = memberships.get(tid, {"core": [], "related": [], "bearish": []})
 

@@ -1113,7 +1113,7 @@ export default function CatalystMomentumRadarView({ onSelectStock }: Props) {
                 </div>
               </div>
               <div className="text-[11px] text-slate-400">
-                • <strong>방향성(+1/-1)</strong>: 기사 내 부정 키워드(급락·적자·어닝쇼크·수주 취소·유상증자·원가 부담 등)가 긍정 키워드(수주·체결·목표가 상향·호실적·인수·소각 등)보다 많으면 <span className="text-sky-300 font-bold">-1(역풍)</span>, 그 외 <span className="text-rose-300 font-bold">+1(수혜)</span>. 핵심 키워드 2개 이상 동시 출현 시 강도 보정 <strong>1.15×</strong>.
+                • <strong>방향성(+1/-1)</strong>: <span className="text-sky-300 font-bold">자기주식처분결정·유상증자·전환사채(CB)·교환사채(EB)·신주인수권부사채(BW)·감자·영업양도·계약해지·목표가 하향·최저가</span> 등은 무조건 <span className="text-sky-300 font-bold">-1(역풍/악재)</span>로 확정 판정합니다. 일반 기사는 부정 키워드(급락·하락·한파·약세·차익실현·적자·어닝쇼크 등)가 긍정 키워드(수주·체결·목표가 상향·호실적·자기주식취득·자사주 소각 등) 이상이면 <span className="text-sky-300 font-bold">-1</span>, 그 외 <span className="text-rose-300 font-bold">+1</span>. 핵심 키워드 2개 이상 동시 출현 시 강도 보정 <strong>1.15×</strong>.
               </div>
             </div>
 
