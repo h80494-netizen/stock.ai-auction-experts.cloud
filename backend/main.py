@@ -1582,14 +1582,27 @@ def get_targets_cache():
                     cleaned_th.sort(key=lambda x: str(x.get("time", "")))
                     fund["target_history"] = cleaned_th
 
-                    # 5일 MA vs 최근 목표가 기준으로 UP/DOWN 통일 재계산
-                    vals = [float(x["value"]) for x in cleaned_th if float(x.get("value", 0)) > 0]
-                    if vals:
-                        latest_v = vals[-1]
-                        ma5_v = sum(vals[-5:]) / len(vals[-5:])
+                    # 최근 5개 개별 목표가 평균(5MA) vs 최근 목표가 기준으로 UP/DOWN 통일 재계산
+                    # (같은 날 3개 목표가가 있으면 3개를 각각 개별 건으로 산입)
+                    flat_vals = []
+                    for row in cleaned_th:
+                        sub_items = row.get("items")
+                        if isinstance(sub_items, list) and len(sub_items) > 0:
+                            for si in sub_items:
+                                sv = float(si.get("value") or 0)
+                                if sv > 0:
+                                    flat_vals.append(sv)
+                        else:
+                            rv = float(row.get("value") or 0)
+                            if rv > 0:
+                                flat_vals.append(rv)
+
+                    if flat_vals:
                         is_kr = str(tk).startswith("KRX:") or str(tk).endswith((".KS", ".KQ")) or (str(tk).isdigit() and len(str(tk)) == 6)
-                        ma5_r = round(ma5_v, 0 if is_kr else 2)
-                        latest_r = round(latest_v, 0 if is_kr else 2)
+                        last_day_val = float(cleaned_th[-1].get("value") or flat_vals[-1])
+                        ma5_slice = flat_vals[-5:]
+                        ma5_r = round(sum(ma5_slice) / len(ma5_slice), 0 if is_kr else 2)
+                        latest_r = round(last_day_val, 0 if is_kr else 2)
                         entry["targetMA5"] = ma5_r
                         entry["latestTarget"] = latest_r
                         entry["target1mAgo"] = ma5_r
@@ -3796,16 +3809,30 @@ def api_get_fundamentals(ticker: str):
                 ]
             })
 
-        # 최신 컨센서스 목표가 및 5일 MA 대비 최근 목표가 UP/DOWN 추세 확정
+        # 최신 컨센서스 목표가 및 최근 5개 개별 목표가 평균(5MA) 대비 최근 목표가 UP/DOWN 추세 확정
+        # (같은 날 3개 목표가가 발표된 경우 3개를 각각 개별 건으로 계산)
         target_ma5 = 0.0
         latest_target_val = 0.0
         target_trend = "FLAT"
         if target_history:
             target_history = sorted(target_history, key=lambda x: x["time"])
-            valid_daily_vals = [float(x["value"]) for x in target_history if float(x.get("value", 0)) > 0]
-            if valid_daily_vals:
-                latest_target_val = round(valid_daily_vals[-1], 0 if is_krx else 2)
-                ma5_slice = valid_daily_vals[-5:]
+            flat_individual_vals = []
+            for row in target_history:
+                sub_items = row.get("items")
+                if isinstance(sub_items, list) and len(sub_items) > 0:
+                    for si in sub_items:
+                        sv = float(si.get("value") or 0)
+                        if sv > 0:
+                            flat_individual_vals.append(sv)
+                else:
+                    rv = float(row.get("value") or 0)
+                    if rv > 0:
+                        flat_individual_vals.append(rv)
+
+            if flat_individual_vals:
+                latest_day_val = float(target_history[-1].get("value") or flat_individual_vals[-1])
+                latest_target_val = round(latest_day_val, 0 if is_krx else 2)
+                ma5_slice = flat_individual_vals[-5:]
                 target_ma5 = round(sum(ma5_slice) / len(ma5_slice), 0 if is_krx else 2)
                 if latest_target_val > target_ma5:
                     target_trend = "UP"

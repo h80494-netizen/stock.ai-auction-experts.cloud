@@ -43,8 +43,8 @@ export default function KISChart({ data, symbol, fundamentals, currentPrice, cha
 
     const lastPrice = sortedData[sortedData.length - 1].close;
 
-    // 2. Extract and format target history (7/13 더미 배제 및 당일 평균 보장)
-    const targetMap: Record<string, { value: number; text: string; count: number }> = {};
+    // 2. 개별 목표가 시계열 추출 (합성 더미 배제, 같은 날 복수 증권사 발표 시 각각 개별 항목으로 유지)
+    const targetEventsByDate: Record<string, { values: number[]; texts: string[] }> = {};
 
     if (fundamentals && fundamentals.target_history && Array.isArray(fundamentals.target_history)) {
       const parseTargetVal = (t: any): number => {
@@ -61,9 +61,6 @@ export default function KISChart({ data, symbol, fundamentals, currentPrice, cha
         }
         return 0;
       };
-
-      // 동일 일자 그룹화 및 당일 평균 집계
-      const groupedByDate: Record<string, { values: number[]; texts: string[] }> = {};
 
       for (const t of fundamentals.target_history) {
         if (!t || !t.time) continue;
@@ -83,116 +80,101 @@ export default function KISChart({ data, symbol, fundamentals, currentPrice, cha
           continue;
         }
 
-        const val = parseTargetVal(t);
-        if (val <= 0 || val <= lastPrice * 0.05) continue;
-
-        if (!groupedByDate[rawDt]) {
-          groupedByDate[rawDt] = { values: [], texts: [] };
+        if (!targetEventsByDate[rawDt]) {
+          targetEventsByDate[rawDt] = { values: [], texts: [] };
         }
-        groupedByDate[rawDt].values.push(val);
-        if (t.text) groupedByDate[rawDt].texts.push(t.text);
-      }
 
-      for (const [dateStr, info] of Object.entries(groupedByDate)) {
-        const avgVal = roundSmart(info.values.reduce((a, b) => a + b, 0) / info.values.length);
-        let summaryText = info.texts[0] || `목표가: ${avgVal.toLocaleString()}`;
-        if (info.values.length > 1) {
-          summaryText = `당일 평균: ${avgVal.toLocaleString()} (${info.values.length}개사 목표가)`;
+        // 같은 날 3개 증권사 리포트(items)가 있으면 3개를 각각 개별 목표가로 적재
+        if (Array.isArray(t.items) && t.items.length > 0) {
+          let added = 0;
+          for (const si of t.items) {
+            const sv = Number(si?.value || 0);
+            if (sv > 0 && sv > lastPrice * 0.05) {
+              targetEventsByDate[rawDt].values.push(sv);
+              added += 1;
+            }
+          }
+          if (added > 0 && t.text) {
+            targetEventsByDate[rawDt].texts.push(t.text);
+          }
+        } else {
+          const val = parseTargetVal(t);
+          if (val > 0 && val > lastPrice * 0.05) {
+            targetEventsByDate[rawDt].values.push(val);
+            if (t.text) targetEventsByDate[rawDt].texts.push(t.text);
+          }
         }
-        targetMap[dateStr] = {
-          value: avgVal,
-          text: summaryText,
-          count: info.values.length
-        };
       }
     }
 
-    const targetDates = Object.keys(targetMap).sort();
+    const targetDates = Object.keys(targetEventsByDate).sort();
 
-    // 3. 모든 발표일자(주말·공휴일 포함)를 차트 거래일 인덱스에 정확히 매핑 (누락 0건 보장)
-    let priorTargetVal: number | null = null;
-    const barTargets: Record<number, { values: number[]; texts: string[]; rawDates: string[] }> = {};
+    // 3. 모든 개별 목표가(주말·공휴일 포함)를 차트 거래일 인덱스에 정확히 매핑 (차트 시작 이전 발표분은 초기 큐에 누적)
+    const priorValuesQueue: number[] = [];
+    const barEvents: Record<number, { values: number[]; texts: string[] }> = {};
 
     for (const dt of targetDates) {
-      const item = targetMap[dt];
-      if (!item || item.value <= 0) continue;
+      const ev = targetEventsByDate[dt];
+      if (!ev || ev.values.length === 0) continue;
 
       if (dt < sortedData[0].time) {
-        priorTargetVal = item.value;
+        priorValuesQueue.push(...ev.values);
         continue;
       }
 
-      // dt 이상의 가장 가까운 거래일 인덱스 탐색 (최신 거래일 이후 발표분은 마지막 거래일에 매핑)
       let barIdx = sortedData.findIndex(r => r.time >= dt);
       if (barIdx === -1) {
         barIdx = sortedData.length - 1;
       }
-      if (!barTargets[barIdx]) {
-        barTargets[barIdx] = { values: [], texts: [], rawDates: [] };
+      if (!barEvents[barIdx]) {
+        barEvents[barIdx] = { values: [], texts: [] };
       }
-      barTargets[barIdx].values.push(item.value);
-      barTargets[barIdx].texts.push(dt !== sortedData[barIdx].time ? `[${dt}] ${item.text}` : item.text);
-      barTargets[barIdx].rawDates.push(dt);
+      barEvents[barIdx].values.push(...ev.values);
+      const joinedTxt = ev.texts.join(' / ') || `목표가 ${ev.values.length}건`;
+      barEvents[barIdx].texts.push(dt !== sortedData[barIdx].time ? `[${dt}] ${joinedTxt}` : joinedTxt);
     }
 
-    const eventIndices = Object.keys(barTargets)
-      .map(Number)
-      .sort((a, b) => a - b);
-
-    const eventValueByIdx: Record<number, { value: number; text: string }> = {};
-    for (const idx of eventIndices) {
-      const b = barTargets[idx];
-      const avgV = roundSmart(b.values.reduce((acc, v) => acc + v, 0) / b.values.length);
-      const txt = b.texts.join(' / ');
-      eventValueByIdx[idx] = { value: avgV, text: txt };
-    }
-
-    // 차트 시작 시점의 기준 목표가 설정
     const fallbackMean =
       fundamentals?.targetMean && Number(fundamentals.targetMean) > 0
         ? roundSmart(Number(fundamentals.targetMean))
         : null;
-    const firstEventVal = eventIndices.length > 0 ? eventValueByIdx[eventIndices[0]].value : null;
-    const startTargetVal = priorTargetVal ?? firstEventVal ?? fallbackMean;
 
-    // 4. 새로운 목표값이 나올 때까지 이전 목표값을 계속 유지(Forward-Fill)하는 일별 시계열 생성 후 5일 이동평균선(MA5) 산출
-    let runningHeldTarget: number | null = startTargetVal;
-    const heldSeries: (number | null)[] = sortedData.map((_, idx) => {
-      const ev = eventValueByIdx[idx];
-      if (ev && ev.value > 0) {
-        runningHeldTarget = ev.value;
-      }
-      return runningHeldTarget;
-    });
+    // 4. 각 거래일 시점까지 발표된 개별 목표가 중 가장 최근 5건(같은 날 3건이면 3건 모두 개별 산입)의 이동평균(5MA) 산출
+    const rollingTargets: number[] = [...priorValuesQueue];
+    let runningLatestTarget: number | null =
+      priorValuesQueue.length > 0 ? roundSmart(priorValuesQueue[priorValuesQueue.length - 1]) : null;
 
-    const MA_WINDOW = 5;
+    const MA_COUNT = 5;
     return sortedData.map((row, idx) => {
-      const ev = eventValueByIdx[idx];
-      const isTargetDay = Boolean(ev);
-      const dailyTargetVal = ev ? ev.value : null;
-      const dailyTargetText = ev ? ev.text : null;
-      const heldTargetVal = heldSeries[idx];
+      const ev = barEvents[idx];
+      const isTargetDay = Boolean(ev && ev.values.length > 0);
+      let dailyTargetVal: number | null = null;
+      let dailyTargetText: string | null = null;
+      let dailyTargetCount = 0;
 
-      // 최근 5일(idx-4 ~ idx) 유지 목표가의 이동평균(MA5) 계산
-      const windowSlice: number[] = [];
-      for (let w = Math.max(0, idx - (MA_WINDOW - 1)); w <= idx; w++) {
-        const v = heldSeries[w];
-        if (v !== null && v !== undefined && !isNaN(v) && v > 0) {
-          windowSlice.push(v);
-        }
+      if (isTargetDay && ev) {
+        rollingTargets.push(...ev.values);
+        dailyTargetCount = ev.values.length;
+        dailyTargetVal = roundSmart(ev.values.reduce((acc, v) => acc + v, 0) / ev.values.length);
+        dailyTargetText = ev.texts.join(' / ');
+        runningLatestTarget = dailyTargetVal;
       }
+
+      const recent5 = rollingTargets.slice(-MA_COUNT);
       const ma5Target =
-        windowSlice.length > 0
-          ? roundSmart(windowSlice.reduce((acc, v) => acc + v, 0) / windowSlice.length)
-          : heldTargetVal;
+        recent5.length > 0
+          ? roundSmart(recent5.reduce((acc, v) => acc + v, 0) / recent5.length)
+          : fallbackMean;
 
       return {
         ...row,
         targetDaily: isTargetDay ? dailyTargetVal : null,
         targetDailyText: isTargetDay ? dailyTargetText : null,
-        targetHeld: heldTargetVal,
+        targetDailyCount: dailyTargetCount,
+        targetHeld: runningLatestTarget ?? fallbackMean,
         targetPriceMA5: ma5Target,
-        targetPrice: ma5Target
+        targetPrice: ma5Target,
+        targetWindowCount: recent5.length,
       };
     });
   }, [data, fundamentals]);
@@ -221,13 +203,13 @@ export default function KISChart({ data, symbol, fundamentals, currentPrice, cha
           )}
           {dataPoint.targetPriceMA5 !== undefined && dataPoint.targetPriceMA5 !== null && (
             <p className="text-yellow-400 flex justify-between py-0.5 gap-4">
-              <span>목표가 5일 이평선 (우축):</span>
+              <span>목표가 5일 이평선 (최근 {dataPoint.targetWindowCount || 5}건 평균):</span>
               <strong className="font-mono">{formatVal(dataPoint.targetPriceMA5)}</strong>
             </p>
           )}
           {dataPoint.targetHeld !== undefined && dataPoint.targetHeld !== null && (
             <p className="text-amber-200/90 flex justify-between py-0.5 gap-4 text-[11px]">
-              <span>유지 목표가 (직전값 유지):</span>
+              <span>최근 발표 목표가:</span>
               <strong className="font-mono">{formatVal(dataPoint.targetHeld)}</strong>
             </p>
           )}

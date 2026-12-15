@@ -55,13 +55,25 @@ function computeTargetMetrics(fund: any, ticker: string) {
     .filter((h) => h.value > 0)
     .sort((a, b) => String(a.time).localeCompare(String(b.time)));
 
-  const vals = cleanedHistory.map((h) => Number(h.value));
+  // 같은 날 복수 목표가(items)도 각각 개별 건으로 펼쳐서 최근 5개 목표가 평균(5MA) 산출
+  const flatIndividualVals: number[] = [];
+  for (const row of cleanedHistory) {
+    if (Array.isArray(row.items) && row.items.length > 0) {
+      for (const si of row.items) {
+        const sv = Number(si?.value || 0);
+        if (sv > 0) flatIndividualVals.push(sv);
+      }
+    } else if (row.value > 0) {
+      flatIndividualVals.push(Number(row.value));
+    }
+  }
+
   let targetMA5 = Number(fund?.target_ma5 || 0);
   let latestTarget = Number(fund?.latest_target || 0);
 
-  if (vals.length > 0) {
-    const rawLatest = vals[vals.length - 1];
-    const maSlice = vals.slice(-5);
+  if (flatIndividualVals.length > 0) {
+    const rawLatest = Number(cleanedHistory[cleanedHistory.length - 1]?.value || flatIndividualVals[flatIndividualVals.length - 1]);
+    const maSlice = flatIndividualVals.slice(-5);
     const rawMa5 = maSlice.reduce((acc, v) => acc + v, 0) / maSlice.length;
     latestTarget = isKr ? Math.round(rawLatest) : Math.round(rawLatest * 100) / 100;
     targetMA5 = isKr ? Math.round(rawMa5) : Math.round(rawMa5 * 100) / 100;
@@ -485,10 +497,11 @@ export default function TargetAnalysis({
     };
   }, [selectedStock?.ticker]);
 
-  // 하단 리포트 리스트(전체 / 외국계 IB만 / 국내 증권사만) 가공
+  // 하단 리포트 리스트(전체 / 외국계 IB만 / 국내 증권사만) — 같은 날 복수 목표가도 증권사별 개별 행으로 전개
   const displayedReportRows = useMemo(() => {
     const fund = selectedStock?.fundamentals;
     if (!fund) return [];
+    const isKr = (selectedStock?.country || inferCountry(selectedStock?.ticker || '')) === 'KR';
 
     if (reportScope === 'FOREIGN') {
       const fList: any[] = Array.isArray(fund.foreign_target_reports) ? fund.foreign_target_reports : [];
@@ -508,14 +521,52 @@ export default function TargetAnalysis({
     }
 
     const rawHist: any[] = Array.isArray(fund.target_history) ? fund.target_history : [];
-    const cleaned = rawHist
+    const ascClean = rawHist
       .filter((h) => !isMockTargetRow(h) && Number(h.value || 0) > 0)
-      .sort((a, b) => String(b.time || '').localeCompare(String(a.time || '')));
+      .sort((a, b) => String(a.time || '').localeCompare(String(b.time || '')));
 
-    if (reportScope === 'DOMESTIC') {
-      return cleaned.filter((h) => !(h.is_foreign && Number(h.domestic_count || 0) === 0));
+    // 시간 오름차순으로 개별 건을 펼친 뒤 역순(최신순) 정렬 -> 상단 5개 행이 곧 5MA 구성 5건과 100% 일치
+    const expandedAsc: any[] = [];
+    for (const h of ascClean) {
+      if (Array.isArray(h.items) && h.items.length > 0) {
+        for (const si of h.items) {
+          const sv = Number(si?.value || 0);
+          if (sv <= 0) continue;
+          const isF = Boolean(si?.is_foreign);
+          const brk = String(si?.broker || '증권사');
+          const act = si?.action ? ` ${si.action}` : '';
+          const valFmt = isKr ? `${Math.round(sv).toLocaleString()}원` : `$${sv.toLocaleString()}`;
+          expandedAsc.push({
+            time: h.time,
+            value: sv,
+            is_foreign: isF,
+            broker: brk,
+            action: si?.action || '',
+            headline: si?.headline || '',
+            source: si?.source || '',
+            url: si?.url || '',
+            text: isF ? `🌐 [외국계] ${brk} 목표가${act}: ${valFmt}` : `${brk} 목표가: ${valFmt}`,
+          });
+        }
+      } else {
+        expandedAsc.push({
+          time: h.time,
+          value: Number(h.value || 0),
+          is_foreign: Boolean(h.is_foreign),
+          broker: h.broker || '',
+          text: h.text || (isKr ? `${Math.round(Number(h.value)).toLocaleString()}원` : `$${h.value}`),
+          headline: h.headline || '',
+          source: h.source || '',
+          url: h.url || '',
+        });
+      }
     }
-    return cleaned;
+
+    const descAll = expandedAsc.reverse();
+    if (reportScope === 'DOMESTIC') {
+      return descAll.filter((r) => !r.is_foreign);
+    }
+    return descAll;
   }, [selectedStock, reportScope]);
 
   const foreignReportsCount = Array.isArray(selectedStock?.fundamentals?.foreign_target_reports)
@@ -621,7 +672,8 @@ export default function TargetAnalysis({
           </div>
 
           <div className="text-[10px] text-amber-300/90 bg-amber-950/30 border border-amber-500/20 rounded px-2 py-1">
-            📐 <strong>판정 기준:</strong> 최근 목표가 &gt; 목표가 5일 MA → <span className="text-red-400 font-bold">▲ UP</span> · 최근 목표가 &lt; 5일 MA →{' '}
+            📐 <strong>판정 기준 (5MA = 최근 5개 개별 목표가 평균 · 같은 날 복수 건도 각각 산입):</strong> 최근 값 &gt; 5MA →{' '}
+            <span className="text-red-400 font-bold">▲ UP</span> · 최근 값 &lt; 5MA →{' '}
             <span className="text-blue-400 font-bold">▼ DOWN</span>
           </div>
 
@@ -771,7 +823,7 @@ export default function TargetAnalysis({
             {/* 핵심 요약 KPI 스트립 (5일 MA vs 최근 목표가 + 국내/글로벌 컨센서스) */}
             <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-xs">
               <div className="bg-[#111] border border-amber-500/30 rounded-lg px-3 py-2">
-                <div className="text-[10px] text-amber-300 font-bold">목표가 5일 MA (최근 5회 평균)</div>
+                <div className="text-[10px] text-amber-300 font-bold">목표가 5일 MA (최근 5개 개별 목표가 평균)</div>
                 <div className="text-sm font-mono font-extrabold text-amber-200 mt-0.5">
                   {Number(selectedStock.targetMA5 || 0) > 0 ? Number(selectedStock.targetMA5).toLocaleString() : '-'}
                 </div>
@@ -810,7 +862,7 @@ export default function TargetAnalysis({
 
             <div className="flex-1 bg-[#111] border border-gray-800 rounded p-3 flex flex-col min-h-0">
               <h3 className="text-sm font-bold text-gray-200 mb-2">
-                주가(좌측 축) vs 목표가 5일 이동평균선(우측 전용 축) — 국내 증권사 + 🌐 외국계 IB 리포트 통합 반영
+                주가(좌측 축) vs 목표가 5일 이동평균선(우측 전용 축) — 최근 5개 개별 목표가 평균(같은 날 복수 건도 각각 산입 · 국내+🌐외국계 통합)
               </h3>
               <div className="h-[230px] xl:h-[260px] shrink-0 relative">
                 {chartData.length > 0 && !isLoadingDetail ? (
@@ -842,7 +894,7 @@ export default function TargetAnalysis({
                         : 'bg-gray-900 text-gray-400 border-gray-700 hover:text-white'
                     }`}
                   >
-                    전체 리포트 ({(selectedStock.fundamentals?.target_history || []).length})
+                    전체 개별 리포트 ({reportScope === 'ALL' ? displayedReportRows.length : (selectedStock.fundamentals?.target_history || []).reduce((acc: number, h: any) => acc + (Array.isArray(h?.items) && h.items.length > 0 ? h.items.length : 1), 0)})
                   </button>
                   <button
                     type="button"
@@ -898,7 +950,19 @@ export default function TargetAnalysis({
                               isForeign ? 'bg-purple-950/20' : ''
                             }`}
                           >
-                            <td className="py-2 px-3 text-gray-300 font-mono whitespace-nowrap">{hist.time}</td>
+                            <td className="py-2 px-3 text-gray-300 font-mono whitespace-nowrap">
+                              <div className="flex items-center gap-1.5">
+                                <span>{hist.time}</span>
+                                {reportScope === 'ALL' && idx < 5 && (
+                                  <span
+                                    className="px-1 py-0.2 rounded bg-amber-900/60 border border-amber-500/40 text-amber-200 text-[9px] font-extrabold"
+                                    title="목표가 5일 이동평균(최근 5개 개별 목표가 평균) 계산에 포함된 항목"
+                                  >
+                                    5MA#{idx + 1}
+                                  </span>
+                                )}
+                              </div>
+                            </td>
                             <td className="py-2 px-3 text-center whitespace-nowrap">
                               {isForeign ? (
                                 <span className="px-1.5 py-0.5 rounded bg-purple-900/70 border border-purple-400/50 text-purple-200 text-[10px] font-extrabold">
