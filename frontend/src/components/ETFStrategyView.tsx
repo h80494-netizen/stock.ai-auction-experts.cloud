@@ -10,6 +10,7 @@ import {
   ResponsiveContainer,
   ReferenceArea
 } from 'recharts';
+import ETFDualTrackRecordPanel from './ETFDualTrackRecordPanel';
 
 // ETF 색상 매핑
 const ETF_COLORS: Record<string, string> = {
@@ -79,8 +80,9 @@ export default function ETFStrategyView({
   });
   const [activeModelConfig, setActiveModelConfig] = useState<any>(null);
   const [modelHealth, setModelHealth] = useState<any>(null);
-  const [autoSwitchOnAlert, setAutoSwitchOnAlert] = useState<boolean>(true);
+  const [autoSwitchOnAlert, setAutoSwitchOnAlert] = useState<boolean>(false);
   const [switchingRecommended, setSwitchingRecommended] = useState<boolean>(false);
+  const [dualTrackRefreshTick, setDualTrackRefreshTick] = useState<number>(0);
   
   const [showModelSwap, setShowModelSwap] = useState(false);
   const [modelsList, setModelsList] = useState<any[]>([]);
@@ -158,7 +160,7 @@ export default function ETFStrategyView({
           setModelHealth(hd);
           if (hd.active_model) {
             setActiveModelConfig(hd.active_model);
-            setAutoSwitchOnAlert(Boolean(hd.active_model.auto_switch_on_alert ?? true));
+            setAutoSwitchOnAlert(Boolean(hd.active_model.auto_switch_on_alert ?? false));
             if (hd.active_model.hold_mode) {
               const hm = hd.active_model.hold_mode as 'NONE' | 'MA5_GT_MA20' | 'MA5_GT_MA20_SLOPE_POS';
               setHoldMode(hm);
@@ -710,6 +712,13 @@ export default function ETFStrategyView({
           top_n: topN,
           hold_mode: toHoldMode,
           model_id: targetModel.model_id,
+          swap_reason:
+            modelHealth?.needs_swap &&
+            Number(modelHealth?.recommended_next_model?.model_id) === Number(targetModel.model_id) &&
+            Array.isArray(modelHealth?.reasons) &&
+            modelHealth.reasons.length > 0
+              ? modelHealth.reasons.join(' | ')
+              : `사용자 수동 채택/교체 (${fromModelName} → ${toModelName})`,
         })
       });
       if (res.ok) {
@@ -719,6 +728,7 @@ export default function ETFStrategyView({
         }
       }
       fetchSwapHistory();
+      setDualTrackRefreshTick((prev) => prev + 1);
     } catch (err) {
       console.error('Failed to save model swap:', err);
     }
@@ -1491,10 +1501,22 @@ export default function ETFStrategyView({
                 className={`px-3 py-1.5 rounded-lg text-xs font-extrabold border cursor-pointer transition ${
                   autoSwitchOnAlert
                     ? 'bg-indigo-700 hover:bg-indigo-600 border-indigo-400 text-white'
-                    : 'bg-slate-800 hover:bg-slate-700 border-slate-600 text-slate-300'
+                    : 'bg-slate-800 hover:bg-slate-700 border-emerald-500/60 text-emerald-200'
                 }`}
               >
-                {autoSwitchOnAlert ? '🤖 교체사유 시 차기모델 자동스위칭 ON' : '⏸️ 교체사유 자동스위칭 OFF (경고만)'}
+                {autoSwitchOnAlert
+                  ? '🤖 3대 기준 충족 시 자동스위칭 ON'
+                  : '🔒 채택 모델 영구 고정 (자동스위칭 OFF · 경고만)'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const el = document.getElementById('dual-track-record-section');
+                  if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                }}
+                className="px-3 py-1.5 rounded-lg text-xs font-extrabold border bg-amber-950/70 hover:bg-amber-900/80 border-amber-400/60 text-amber-200 cursor-pointer transition"
+              >
+                📈 2020년~ 5,000만 듀얼 트랙·변경기준 보기
               </button>
               {modelHealth.recommended_next_model && (
                 <button
@@ -1532,7 +1554,11 @@ export default function ETFStrategyView({
           ) : (
             <div className="text-[11px] text-emerald-200/90 flex flex-wrap items-center justify-between gap-2">
               <span>
-                ✅ 현재 영구 저장 모델({activeModelConfig?.model || currentModel?.model})은 새로 로그인해도 그대로 유지되며, 교체 사유(최근 3M -5% 이하 · MDD 한도 초과 · 차기 모델 대비 +6%p 이상 열세) 발생 시 즉시 경고 후 차기 모델로 스위칭됩니다.
+                ✅ 현재 영구 저장 모델({activeModelConfig?.model || currentModel?.model})은 새로 로그인해도 그대로 유지되며,{' '}
+                <strong className="text-amber-300">모델 변경 3대 기준</strong>
+                (① 3M -8%↓ &amp; 3M MDD ≥15% 또는 전체 MDD ≥22% · ② 차기 1순위 3M +10%p↑ &amp; 전체 샤프 우위 &amp; 3M 샤프 ≥0.8 · ③ 교체 후 28일 쿨다운)을
+                충족할 때만 경고를 발송합니다.{' '}
+                {autoSwitchOnAlert ? '(자동스위칭 ON)' : '(자동스위칭 OFF: 사용자 승인 전 임의 교체 차단)'}
               </span>
               {modelHealth.recommended_next_model && (
                 <span className="font-mono text-slate-300">
@@ -2951,6 +2977,18 @@ export default function ETFStrategyView({
         )}
       </div>
 
+      {/* 📈 2020-01-02 시작 5,000만 원 듀얼 트랙레코드 (단일 모델 vs 실제 변경 스토리 + 명확한 3대 변경 기준) */}
+      <div id="dual-track-record-section">
+        <ETFDualTrackRecordPanel
+          criteria={criteria}
+          topN={topN}
+          cashThreshold={cashThreshold}
+          activeModelId={activeModelConfig?.model_id ?? currentModel?.model_id}
+          compareModelId={displaySwapTarget?.model_id}
+          refreshSignal={dualTrackRefreshTick}
+        />
+      </div>
+
       {/* 📊 모델 교체 전 vs 교체 후 수익률 동시 비교 차트 섹션 (Main Comparison Chart) */}
       <div className="bg-gradient-to-r from-gray-900 via-indigo-950/60 to-gray-900 p-4 sm:p-5 rounded-xl border border-indigo-500/50 shadow-xl space-y-4">
         <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-3 pb-3 border-b border-gray-800">
@@ -3112,6 +3150,7 @@ export default function ETFStrategyView({
                     <th className="p-1.5 text-blue-300">교체 후 가중치</th>
                     <th className="p-1.5 text-right text-emerald-300">교체 후 수익률</th>
                     <th className="p-1.5 text-right">수익률 변동</th>
+                    <th className="p-1.5 text-amber-300">변경 사유</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-800/60">
@@ -3131,6 +3170,9 @@ export default function ETFStrategyView({
                           <span className={`font-bold ${diff >= 0 ? 'text-green-400' : 'text-red-400'}`}>
                             {diff >= 0 ? '+' : ''}{diff.toFixed(2)}%p
                           </span>
+                        </td>
+                        <td className="p-1.5 text-slate-300 max-w-[280px] truncate" title={h.swap_reason || ''}>
+                          {h.swap_reason || '-'}
                         </td>
                       </tr>
                     );

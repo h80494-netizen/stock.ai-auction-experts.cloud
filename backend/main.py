@@ -1254,6 +1254,7 @@ class ModelSwapRequest(BaseModel):
     top_n: int = 1
     hold_mode: Optional[str] = None
     model_id: Optional[int] = None
+    swap_reason: str = ""
 
 @app.post("/api/etf/save-model-swap")
 async def api_save_model_swap(req: ModelSwapRequest):
@@ -1271,6 +1272,28 @@ async def api_save_model_swap(req: ModelSwapRequest):
         top_n=req.top_n,
         hold_mode=req.hold_mode,
         model_id=req.model_id,
+        swap_reason=req.swap_reason,
+    )
+
+@app.get("/api/etf/dual-track-record")
+async def api_get_etf_dual_track_record(
+    start_date: str = "2020-01-02",
+    initial_capital_krw: float = 50000000.0,
+    criteria: Optional[str] = None,
+    top_n: int = 1,
+    cash_threshold: float = 10.0,
+    compare_model_id: Optional[int] = None,
+):
+    """2020-01-02 시작 · 원금 5,000만 원 기준 채택 단일모델 vs 실제 변경 스토리 트랙레코드 동시 비교"""
+    from etf_strategy import get_etf_dual_track_record
+    return await asyncio.to_thread(
+        get_etf_dual_track_record,
+        start_date,
+        initial_capital_krw,
+        criteria,
+        top_n,
+        cash_threshold,
+        compare_model_id,
     )
 
 @app.get("/api/etf/swap-history")

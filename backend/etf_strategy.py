@@ -102,9 +102,14 @@ def init_db():
             to_ret REAL,
             to_sharpe REAL,
             criteria TEXT,
-            top_n INTEGER
+            top_n INTEGER,
+            swap_reason TEXT DEFAULT ''
         )
     ''')
+    try:
+        c.execute("ALTER TABLE model_swaps ADD COLUMN swap_reason TEXT DEFAULT ''")
+    except Exception:
+        pass
     conn.commit()
     conn.close()
     _DB_INITIALIZED = True
@@ -129,7 +134,8 @@ def _is_series_healthy(s: pd.Series) -> bool:
     return max_run < 8
 
 
-def update_etf_data(target_tickers=None):
+def update_etf_data(target_tickers=None, start_date: str = "2019-11-01"):
+    """11개 글로벌 ETF 일봉을 2019-11-01(2020-01-02 시뮬레이션 워밍업 포함) ~ 현재까지 수집·갱신합니다."""
     init_db()
     conn = sqlite3.connect(DB_PATH, timeout=20.0)
     c = conn.cursor()
@@ -137,7 +143,7 @@ def update_etf_data(target_tickers=None):
     tickers = list(target_tickers) if target_tickers else list(ETF_TARGETS.keys())
     success = False
     try:
-        raw_df = yf.download(tickers, period="2y", progress=False)
+        raw_df = yf.download(tickers, start=start_date, progress=False)
         if isinstance(raw_df.columns, pd.MultiIndex):
             df = raw_df["Close"].copy()
         elif len(tickers) == 1 and "Close" in raw_df.columns:
@@ -148,10 +154,10 @@ def update_etf_data(target_tickers=None):
         records = []
         for ticker in tickers:
             series = df[ticker].dropna() if (not df.empty and ticker in df.columns) else pd.Series(dtype=float)
-            # bulk 다운로드에서 누락되었거나 평탄(단일가) 오염 의심 시 개별 history(2y)로 재검증 수집
+            # bulk 다운로드에서 누락되었거나 평탄(단일가) 오염 의심 시 개별 history(2019-11-01~)로 재검증 수집
             if not _is_series_healthy(series):
                 try:
-                    t_hist = yf.Ticker(ticker).history(period="2y", interval="1d", timeout=10)
+                    t_hist = yf.Ticker(ticker).history(start=start_date, interval="1d", timeout=15)
                     if not t_hist.empty and "Close" in t_hist.columns:
                         series = t_hist["Close"].dropna()
                 except Exception as ex:
@@ -872,8 +878,12 @@ def get_kospi_aligned_series(dates: list) -> list:
     if need_fetch:
         _LAST_KOSPI_FETCH_TS = now_ts
         try:
-            period_str = "5y" if (not kospi_dict or min(kospi_dict.keys()) > dates[0]) else "5d"
-            ks_hist = yf.Ticker("^KS11").history(period=period_str, interval="1d", timeout=5)
+            need_full = (not kospi_dict or min(kospi_dict.keys()) > dates[0])
+            ks_hist = (
+                yf.Ticker("^KS11").history(start="2019-11-01", interval="1d", timeout=10)
+                if need_full
+                else yf.Ticker("^KS11").history(period="5d", interval="1d", timeout=5)
+            )
             if not ks_hist.empty and "Close" in ks_hist.columns:
                 for dt_idx, row in ks_hist.iterrows():
                     d_str = dt_idx.strftime("%Y-%m-%d") if hasattr(dt_idx, "strftime") else str(dt_idx)[:10]
@@ -1556,7 +1566,7 @@ def get_active_etf_model() -> dict:
                 saved["hold_mode"] = _normalize_hold_mode(saved.get("hold_mode"), True)
                 saved["criteria"] = saved.get("criteria") if saved.get("criteria") in ("sharpe", "momentum") else "sharpe"
                 saved["top_n"] = max(1, min(3, int(saved.get("top_n") or 1)))
-                saved["auto_switch_on_alert"] = bool(saved.get("auto_switch_on_alert", True))
+                saved["auto_switch_on_alert"] = bool(saved.get("auto_switch_on_alert", False))
                 return saved
         except Exception as e:
             print(f"[ETF Active Model] Read error: {e}")
@@ -1599,7 +1609,7 @@ def get_active_etf_model() -> dict:
         "hold_mode": hold_mode,
         "criteria": criteria,
         "top_n": top_n,
-        "auto_switch_on_alert": True,
+        "auto_switch_on_alert": False,
         "updated_at": updated_at,
     }
     try:
@@ -1640,7 +1650,7 @@ def set_active_etf_model(
     )
     use_criteria = criteria if criteria in ("sharpe", "momentum") else cur.get("criteria", "sharpe")
     use_top_n = max(1, min(3, int(top_n))) if top_n is not None else int(cur.get("top_n", 1))
-    use_auto_switch = bool(cur.get("auto_switch_on_alert", True)) if auto_switch_on_alert is None else bool(auto_switch_on_alert)
+    use_auto_switch = bool(cur.get("auto_switch_on_alert", False)) if auto_switch_on_alert is None else bool(auto_switch_on_alert)
 
     saved = {
         "model_id": use_id,
@@ -1753,33 +1763,52 @@ def evaluate_active_model_health(
     reasons = []
     severity = "OK"
 
-    if cur_ret_3m <= -5.0:
-        reasons.append(f"최근 3개월 수익률 부진 ({cur_ret_3m:+.2f}% ≤ -5.0% 경보 기준)")
+    # 명확한 모델 변경 3대 기준 (MODEL_SWAP_RULES):
+    # - 원칙 ① 절대 리스크 붕괴 (CRITICAL): 최근 3M 수익률 <= -8.0% AND 최근 3M MDD >= 15.0% (또는 전체 MDD >= 22.0%)
+    # - 원칙 ② 압도적 우위 교체 (OUTPERFORM): 차기 후보가 (a) 3M 수익률 +10.0%p↑ 우위 AND (b) 전체 샤프 >= 현재 모델 샤프 AND (c) 최근 3M 샤프 >= 0.8
+    # - 원칙 ③ 교체 쿨다운 보호: 최근 교체 후 20거래일(약 28일) 이내에는 CRITICAL 리스크 붕괴 외 재교체 보류
+    rule1_triggered = (cur_ret_3m <= -8.0 and cur_mdd_3m >= 15.0) or (cur_mdd >= 22.0)
+    if rule1_triggered:
+        reasons.append(
+            f"[원칙① 절대 리스크 붕괴] 최근 3M 수익률 {cur_ret_3m:+.2f}% / 3M MDD -{cur_mdd_3m:.1f}% / 전체 MDD -{cur_mdd:.1f}% 한도 초과"
+        )
         severity = "CRITICAL"
-    if cur_mdd >= 18.0 or cur_mdd_3m >= 12.0:
-        reasons.append(f"최대낙폭(MDD) 위험 한도 초과 (전체 -{cur_mdd:.1f}% / 최근3M -{cur_mdd_3m:.1f}%)")
-        severity = "CRITICAL"
+
+    rule2_triggered = False
+    nxt_ret_3m = 0.0
+    nxt_sh_all = 0.0
+    nxt_sh_3m = 0.0
     if best_next is not None:
         nxt_ret_3m = float(best_next.get("ret_3m_to_now", best_next.get("ret_3m", 0.0)))
         nxt_sh_all = float(best_next.get("sharpe", 0.0))
         nxt_sh_3m = float(best_next.get("sharpe_3m_to_now", 0.0))
-        if (nxt_ret_3m - cur_ret_3m) >= 6.0 and nxt_sh_all >= (cur_sh_all - 0.15):
+        if (nxt_ret_3m - cur_ret_3m) >= 10.0 and nxt_sh_all >= cur_sh_all and nxt_sh_3m >= 0.8:
+            rule2_triggered = True
             reasons.append(
-                f"차기 후보({best_next['model']})가 최근 3개월 수익률에서 +{nxt_ret_3m - cur_ret_3m:.1f}%p 우위 (현재 {cur_ret_3m:+.1f}% vs 차기 {nxt_ret_3m:+.1f}%)"
-            )
-            if severity == "OK":
-                severity = "WARNING"
-        if cur_sh_3m < 0.0 and nxt_sh_3m >= 0.6 and nxt_sh_all >= cur_sh_all:
-            reasons.append(
-                f"최근 3개월 위험조정수익률 음전환 (현재 샤프 {cur_sh_3m:.2f} vs 차기 {best_next['model']} 샤프 {nxt_sh_3m:.2f})"
+                f"[원칙② 압도적 우위 교체] 차기 후보({best_next['model']})가 최근 3M 수익률 +{nxt_ret_3m - cur_ret_3m:.1f}%p 우위, 전체 샤프({nxt_sh_all:.2f} ≥ {cur_sh_all:.2f}), 최근 3M 샤프({nxt_sh_3m:.2f} ≥ 0.80) 3조건 동시 충족"
             )
             if severity == "OK":
                 severity = "WARNING"
 
-    needs_swap = len(reasons) > 0 and best_next is not None
+    # 원칙 ③ 최근 교체 후 28일(약 20거래일) 쿨다운 체크
+    cooldown_days_left = 0
+    try:
+        hist_sw = get_model_swap_history()
+        if hist_sw:
+            last_ts_str = str(hist_sw[0].get("timestamp") or "")[:10]
+            if len(last_ts_str) == 10:
+                last_dt = datetime.strptime(last_ts_str, "%Y-%m-%d").date()
+                elapsed_days = (datetime.utcnow() + timedelta(hours=9)).date() - last_dt
+                if elapsed_days.days < 28:
+                    cooldown_days_left = 28 - elapsed_days.days
+    except Exception:
+        cooldown_days_left = 0
+
+    cooldown_blocking = (cooldown_days_left > 0) and (severity != "CRITICAL")
+    needs_swap = len(reasons) > 0 and best_next is not None and not cooldown_blocking
     auto_switched = False
 
-    if needs_swap and allow_auto_switch and bool(active_cfg.get("auto_switch_on_alert", True)):
+    if needs_swap and allow_auto_switch and bool(active_cfg.get("auto_switch_on_alert", False)):
         try:
             from_w = f"{cur_model_obj['weights']['w1']}/{cur_model_obj['weights']['w5']}/{cur_model_obj['weights']['w20']}"
             to_w = f"{best_next['weights']['w1']}/{best_next['weights']['w5']}/{best_next['weights']['w20']}"
@@ -1794,19 +1823,47 @@ def evaluate_active_model_health(
                 to_sharpe=best_next.get("sharpe", 0.0),
                 criteria=use_criteria,
                 top_n=use_top_n,
-            )
-            active_cfg = set_active_etf_model(
-                model_name=best_next["model"],
-                weights=best_next["weights"],
                 hold_mode=best_next.get("hold_mode", "MA5_GT_MA20_SLOPE_POS"),
                 model_id=best_next.get("model_id"),
-                criteria=use_criteria,
-                top_n=use_top_n,
+                swap_reason=" | ".join(reasons),
             )
+            active_cfg = get_active_etf_model()
             auto_switched = True
             print(f"[ETF Auto-Model-Switch] 🔄 교체사유 발생으로 자동 스위칭 완료: {cur_model_obj['model']} -> {best_next['model']} ({'; '.join(reasons)})", flush=True)
         except Exception as sw_err:
             print(f"[ETF Auto-Model-Switch] Error: {sw_err}")
+
+    swap_criteria_rules = [
+        {
+            "code": "RULE_1_CRITICAL_RISK",
+            "title": "원칙 ① 절대 리스크 붕괴 (CRITICAL)",
+            "condition": "최근 3M 수익률 ≤ -8.0% AND 최근 3M MDD ≥ 15.0% (또는 전체 MDD ≥ 22.0%)",
+            "current_status": f"현재 3M 수익 {cur_ret_3m:+.2f}% · 3M MDD -{cur_mdd_3m:.1f}% · 전체 MDD -{cur_mdd:.1f}%",
+            "triggered": rule1_triggered,
+        },
+        {
+            "code": "RULE_2_OUTPERFORM",
+            "title": "원칙 ② 압도적 우위 교체 (OUTPERFORM)",
+            "condition": "차기 후보가 (a) 3M 수익률 +10.0%p↑ 우위 AND (b) 전체 샤프 ≥ 현재 모델 샤프 AND (c) 최근 3M 샤프 ≥ +0.80 동시 충족",
+            "current_status": (
+                f"차기({best_next['model']}) 3M 격차 {nxt_ret_3m - cur_ret_3m:+.1f}%p · 전체샤프 {nxt_sh_all:.2f} vs {cur_sh_all:.2f} · 3M샤프 {nxt_sh_3m:.2f}"
+                if best_next
+                else "비교 후보 없음"
+            ),
+            "triggered": rule2_triggered,
+        },
+        {
+            "code": "RULE_3_COOLDOWN",
+            "title": "원칙 ③ 20거래일 쿨다운 & 임의교체 보호",
+            "condition": "모델 변경 후 28일(20거래일) 이내 재교체 차단 (CRITICAL 제외) · 자동전환 OFF 시 경고만 표시하고 채택 모델 영구 유지",
+            "current_status": (
+                f"쿨다운 보호 중 ({cooldown_days_left}일 남음) · 자동전환 {'ON' if active_cfg.get('auto_switch_on_alert') else 'OFF(경고만)'}"
+                if cooldown_days_left > 0
+                else f"쿨다운 해제 · 자동전환 {'ON' if active_cfg.get('auto_switch_on_alert') else 'OFF(채택 모델 고정 보호)'}"
+            ),
+            "triggered": False,
+        },
+    ]
 
     def _slim_model(m):
         if not m:
@@ -1838,13 +1895,15 @@ def evaluate_active_model_health(
         "needs_swap": needs_swap,
         "severity": severity,
         "reasons": reasons,
+        "cooldown_days_left": cooldown_days_left,
+        "swap_criteria_rules": swap_criteria_rules,
         "recommended_next_model": _slim_model(best_next),
         "auto_switched": auto_switched,
         "evaluated_at_kst": now_kst_str,
     }
 
 
-def save_model_swap(from_model, from_weights, from_ret, from_sharpe, to_model, to_weights, to_ret, to_sharpe, criteria="sharpe", top_n=1, hold_mode=None, model_id=None):
+def save_model_swap(from_model, from_weights, from_ret, from_sharpe, to_model, to_weights, to_ret, to_sharpe, criteria="sharpe", top_n=1, hold_mode=None, model_id=None, swap_reason=""):
     init_db()
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
@@ -1852,8 +1911,8 @@ def save_model_swap(from_model, from_weights, from_ret, from_sharpe, to_model, t
     
     c.execute('''
         INSERT INTO model_swaps 
-        (timestamp, from_model, from_weights, from_ret, from_sharpe, to_model, to_weights, to_ret, to_sharpe, criteria, top_n)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (timestamp, from_model, from_weights, from_ret, from_sharpe, to_model, to_weights, to_ret, to_sharpe, criteria, top_n, swap_reason)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ''', (
         ts,
         from_model,
@@ -1865,7 +1924,8 @@ def save_model_swap(from_model, from_weights, from_ret, from_sharpe, to_model, t
         float(to_ret) if to_ret is not None else 0.0,
         float(to_sharpe) if to_sharpe is not None else 0.0,
         criteria,
-        int(top_n)
+        int(top_n),
+        str(swap_reason or "사용자 수동 채택/교체")
     ))
     conn.commit()
     conn.close()
@@ -1904,7 +1964,7 @@ def get_model_swap_history():
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
     c.execute('''
-        SELECT id, timestamp, from_model, from_weights, from_ret, from_sharpe, to_model, to_weights, to_ret, to_sharpe, criteria, top_n
+        SELECT id, timestamp, from_model, from_weights, from_ret, from_sharpe, to_model, to_weights, to_ret, to_sharpe, criteria, top_n, swap_reason
         FROM model_swaps ORDER BY id DESC LIMIT 50
     ''')
     rows = c.fetchall()
@@ -1924,8 +1984,326 @@ def get_model_swap_history():
             "to_ret": r[8],
             "to_sharpe": r[9],
             "criteria": r[10],
-            "top_n": r[11]
+            "top_n": r[11],
+            "swap_reason": r[12] if len(r) > 12 and r[12] else "",
         })
     return history
+
+
+def _calc_equity_stats(equity_krw_series: List[float], initial_capital: float = 50_000_000.0) -> dict:
+    """일별 원화 자산 곡선으로부터 최종자산, 누적수익률, CAGR, 샤프지수, MDD를 계산합니다."""
+    if not equity_krw_series or len(equity_krw_series) < 2:
+        return {
+            "final_krw": int(round(initial_capital)),
+            "pnl_krw": 0,
+            "total_ret_pct": 0.0,
+            "cagr_pct": 0.0,
+            "sharpe": 0.0,
+            "mdd_pct": 0.0,
+        }
+    arr = np.asarray(equity_krw_series, dtype=float)
+    start_v = float(arr[0]) if arr[0] > 0 else initial_capital
+    end_v = float(arr[-1])
+    total_ret_pct = ((end_v / start_v) - 1.0) * 100.0
+    years = max(0.05, (len(arr) - 1) / 252.0)
+    cagr_pct = (((end_v / start_v) ** (1.0 / years)) - 1.0) * 100.0 if (end_v > 0 and start_v > 0) else 0.0
+
+    daily_rets = np.diff(arr) / np.where(arr[:-1] > 0, arr[:-1], 1.0)
+    std_d = float(np.std(daily_rets, ddof=1)) if len(daily_rets) > 1 else 0.0
+    sharpe = (float(np.mean(daily_rets)) / std_d) * math.sqrt(252.0) if std_d > 1e-9 else 0.0
+
+    running_max = np.maximum.accumulate(arr)
+    dd = (running_max - arr) / np.where(running_max > 0, running_max, 1.0) * 100.0
+    mdd_pct = float(np.max(dd)) if len(dd) > 0 else 0.0
+
+    return {
+        "final_krw": int(round(end_v)),
+        "pnl_krw": int(round(end_v - initial_capital)),
+        "total_ret_pct": round(total_ret_pct, 2),
+        "cagr_pct": round(cagr_pct, 2),
+        "sharpe": round(sharpe, 2),
+        "mdd_pct": round(mdd_pct, 2),
+    }
+
+
+def get_etf_dual_track_record(
+    start_date: str = "2020-01-02",
+    initial_capital_krw: float = 50_000_000.0,
+    criteria: str = None,
+    top_n: int = 1,
+    cash_threshold: float = 10.0,
+    compare_model_id: int = None,
+) -> dict:
+    """
+    2020-01-02 시작 · 기준 원금 5,000만 원으로 두 가지 트랙레코드를 동시에 산출·비교합니다.
+    1) 채택/바뀐 단일 모델 단독 트랙레코드 (Adopted Model & Compare Model)
+    2) 3대 모델 변경 기준 + 실제 DB model_swaps 이력을 날짜순으로 이어 붙인
+       '실제 5,000만 원 변경 스토리 트랙레코드' (Actual Stitched Track Record)
+    """
+    import re
+
+    active_cfg = get_active_etf_model()
+    use_criteria = criteria if criteria in ("sharpe", "momentum") else active_cfg.get("criteria", "sharpe")
+    use_top_n = max(1, min(3, int(top_n or active_cfg.get("top_n", 1))))
+    init_cap = max(1_000_000.0, float(initial_capital_krw or 50_000_000.0))
+
+    models = run_bulk_simulation(criteria=use_criteria, top_n=use_top_n, cash_threshold=cash_threshold)
+    if not models:
+        return {"success": False, "error": "시뮬레이션 모델 데이터가 없습니다."}
+
+    # 날짜 축 기준 (start_date="2020-01-02" 이후 슬라이싱)
+    full_dates = list(models[0].get("dates") or [])
+    if not full_dates:
+        return {"success": False, "error": "날짜 시계열이 비어 있습니다."}
+
+    s_idx = 0
+    for i, d_s in enumerate(full_dates):
+        if str(d_s)[:10] >= start_date:
+            s_idx = i
+            break
+    dates = full_dates[s_idx:]
+    n_days = len(dates)
+    if n_days < 5:
+        return {"success": False, "error": "지정 시작일 이후 데이터가 부족합니다."}
+
+    # 각 모델의 start_date 이후 일별 수익률(daily_ret) 행렬 사전 계산
+    model_by_id: Dict[int, dict] = {}
+    daily_ret_by_id: Dict[int, np.ndarray] = {}
+    cum_idx_by_id: Dict[int, np.ndarray] = {}
+
+    for m in models:
+        mid = int(m.get("model_id") or 0)
+        raw_strat = np.asarray(m.get("strategy") or [], dtype=float)
+        if len(raw_strat) != len(full_dates):
+            continue
+        sub = raw_strat[s_idx:]
+        base_v = float(sub[0]) if sub[0] > 0 else 100.0
+        norm_sub = (sub / base_v) * 100.0
+        d_ret = np.zeros(n_days, dtype=float)
+        d_ret[1:] = (norm_sub[1:] / np.where(norm_sub[:-1] > 0, norm_sub[:-1], 1.0)) - 1.0
+        model_by_id[mid] = m
+        daily_ret_by_id[mid] = d_ret
+        cum_idx_by_id[mid] = norm_sub
+
+    # 현재 채택 모델(adopted_id) 및 비교/차기 모델(compare_id) 결정
+    adopted_id = int(active_cfg.get("model_id") or 20)
+    if adopted_id not in model_by_id:
+        adopted_id = 20 if 20 in model_by_id else sorted(model_by_id.keys())[-1]
+
+    health = evaluate_active_model_health(
+        criteria=use_criteria,
+        top_n=use_top_n,
+        cash_threshold=cash_threshold,
+        allow_auto_switch=False,
+    )
+    if compare_model_id and int(compare_model_id) in model_by_id and int(compare_model_id) != adopted_id:
+        cmp_id = int(compare_model_id)
+    elif health.get("recommended_next_model") and int(health["recommended_next_model"]["model_id"]) in model_by_id:
+        cmp_id = int(health["recommended_next_model"]["model_id"])
+    else:
+        cmp_id = 18 if (18 in model_by_id and adopted_id != 18) else (20 if adopted_id != 20 else sorted(model_by_id.keys())[0])
+
+    # 벤치마크 SPY 5,000만 원 추이
+    spy_eq = np.full(n_days, init_cap, dtype=float)
+    try:
+        spy_raw = (models[0].get("etfs") or {}).get("SPY")
+        if spy_raw and len(spy_raw) == len(full_dates):
+            s_sub = np.asarray(spy_raw[s_idx:], dtype=float)
+            if s_sub[0] > 0:
+                spy_eq = (s_sub / s_sub[0]) * init_cap
+    except Exception:
+        pass
+
+    # 트랙 A: 채택 단일 모델 단독 5,000만원
+    adopted_eq = (cum_idx_by_id[adopted_id] / 100.0) * init_cap
+    # 트랙 C: 비교/바뀐 단일 모델 단독 5,000만원
+    compare_eq = (cum_idx_by_id[cmp_id] / 100.0) * init_cap
+
+    # 실제 DB model_swaps 이력 매핑 (날짜 -> (to_model_id, reason))
+    actual_swaps_by_date: Dict[str, Tuple[int, str]] = {}
+    first_actual_swap_date: Optional[str] = None
+    try:
+        sw_hist = list(reversed(get_model_swap_history()))  # 오래된 순
+        for sw in sw_hist:
+            d_str = str(sw.get("timestamp") or "")[:10]
+            if d_str < dates[0]:
+                continue
+            to_name = str(sw.get("to_model") or "")
+            m_num = re.search(r"Model\s+(\d+)", to_name)
+            to_mid = int(m_num.group(1)) if (m_num and int(m_num.group(1)) in model_by_id) else None
+            if to_mid is None:
+                continue
+            # 거래일 매칭 (해당일 또는 직후 첫 거래일)
+            match_dt = next((dt for dt in dates if dt >= d_str), dates[-1])
+            reason_txt = str(sw.get("swap_reason") or "").strip() or f"실전 원장 교체 ({sw.get('from_model','')} → {to_name})"
+            actual_swaps_by_date[match_dt] = (to_mid, reason_txt)
+            if first_actual_swap_date is None or match_dt < first_actual_swap_date:
+                first_actual_swap_date = match_dt
+    except Exception:
+        pass
+
+    # 트랙 B: 2020-01-02 ~ 현재 실제 5,000만 원 변경 스토리 연결 트랙레코드 (Walk-Forward, 미래누수 없음)
+    # 시작 모델: 채택 모델(Model 20)로 2020-01-02 출발 -> 20거래일마다 3대 변경 기준 점검 + 실제 DB model_swaps 날짜에는 실전 기록 그대로 승계!
+    story_eq = np.zeros(n_days, dtype=float)
+    story_eq[0] = init_cap
+    cur_story_mid = adopted_id
+    last_swap_idx = -999
+    swap_events_by_idx: Dict[int, str] = {}
+    story_segments: List[dict] = []
+
+    def _close_and_record_segment(seg_start_i: int, seg_end_i: int, mid: int, src: str, reason: str):
+        m_obj = model_by_id[mid]
+        w = m_obj.get("weights") or {}
+        st_krw = float(story_eq[seg_start_i])
+        en_krw = float(story_eq[seg_end_i])
+        seg_ret = ((en_krw / st_krw) - 1.0) * 100.0 if st_krw > 0 else 0.0
+        cum_ret = ((en_krw / init_cap) - 1.0) * 100.0
+        story_segments.append({
+            "segment_no": len(story_segments) + 1,
+            "start_date": dates[seg_start_i],
+            "end_date": dates[seg_end_i],
+            "trading_days": max(1, seg_end_i - seg_start_i),
+            "model_id": mid,
+            "model_name": m_obj["model"],
+            "weights_label": f"{w.get('w1',0)}/{w.get('w5',0)}/{w.get('w20',0)} ({m_obj.get('hold_mode','')})",
+            "source": src,
+            "swap_reason": reason,
+            "start_krw": int(round(st_krw)),
+            "end_krw": int(round(en_krw)),
+            "segment_ret_pct": round(seg_ret, 2),
+            "cum_ret_pct": round(cum_ret, 2),
+        })
+
+    seg_start_idx = 0
+    seg_source = "INITIAL"
+    seg_reason = f"2020-01-02 초기 5,000만 원 운용 개시 ({model_by_id[cur_story_mid]['model']})"
+    story_model_ids_by_day = [cur_story_mid] * n_days
+
+    def _window_metrics(mid: int, end_i: int, win: int = 63) -> Tuple[float, float, float, float]:
+        """end_i 시점까지의 과거 데이터만으로 최근 3M 수익률, 3M MDD, 3M 샤프, 누적 샤프 계산 (미래 누수 0%)"""
+        arr = cum_idx_by_id[mid][: end_i + 1]
+        if len(arr) < 25:
+            return 0.0, 0.0, 0.0, 0.0
+        sub_3m = arr[-min(len(arr), win):]
+        ret_3m = ((sub_3m[-1] / sub_3m[0]) - 1.0) * 100.0 if sub_3m[0] > 0 else 0.0
+        rmax = np.maximum.accumulate(sub_3m)
+        mdd_3m = float(np.max((rmax - sub_3m) / np.where(rmax > 0, rmax, 1.0) * 100.0))
+        dr3 = np.diff(sub_3m) / np.where(sub_3m[:-1] > 0, sub_3m[:-1], 1.0)
+        sh_3m = (float(np.mean(dr3)) / float(np.std(dr3, ddof=1))) * math.sqrt(252.0) if (len(dr3) > 2 and np.std(dr3, ddof=1) > 1e-9) else 0.0
+        dr_all = np.diff(arr) / np.where(arr[:-1] > 0, arr[:-1], 1.0)
+        sh_all = (float(np.mean(dr_all)) / float(np.std(dr_all, ddof=1))) * math.sqrt(252.0) if (len(dr_all) > 5 and np.std(dr_all, ddof=1) > 1e-9) else 0.0
+        return ret_3m, mdd_3m, sh_3m, sh_all
+
+    for i in range(1, n_days):
+        # 전일 확정 모델로 당일 수익률 복리 반영
+        story_eq[i] = story_eq[i - 1] * (1.0 + float(daily_ret_by_id[cur_story_mid][i]))
+        story_model_ids_by_day[i] = cur_story_mid
+        dt_today = dates[i]
+
+        # 1) 실제 DB model_swaps 기록이 있는 날이면 실전 변경 스토리를 최우선 반영
+        if dt_today in actual_swaps_by_date:
+            nxt_mid, act_reason = actual_swaps_by_date[dt_today]
+            if nxt_mid != cur_story_mid:
+                _close_and_record_segment(seg_start_idx, i, cur_story_mid, seg_source, seg_reason)
+                swap_events_by_idx[i] = f"실전교체: M{cur_story_mid} → M{nxt_mid} ({act_reason})"
+                cur_story_mid = nxt_mid
+                last_swap_idx = i
+                seg_start_idx = i
+                seg_source = "ACTUAL_SWAP"
+                seg_reason = act_reason
+            continue
+
+        # 2) 최초 실전 교체일 이전 구간: 매 20거래일(월간)마다 3대 변경 기준(원칙①②③)으로 자동 변경 스토리 평가
+        in_historical_rule_zone = (first_actual_swap_date is None) or (dt_today < first_actual_swap_date)
+        if in_historical_rule_zone and i >= 65 and (i % 20 == 0):
+            cur_r3, cur_mdd3, cur_sh3, cur_sha = _window_metrics(cur_story_mid, i)
+            # 최적 후보 탐색 (과거 시점 i까지의 샤프/최근3M 기준)
+            best_cid = None
+            best_score = -1e9
+            best_stats = (0.0, 0.0, 0.0, 0.0)
+            for cid in model_by_id.keys():
+                if cid == cur_story_mid:
+                    continue
+                r3, m3, s3, sa = _window_metrics(cid, i)
+                sc = sa * 45.0 + s3 * 25.0 + r3 * 1.2 - m3 * 0.8
+                if sc > best_score:
+                    best_score = sc
+                    best_cid = cid
+                    best_stats = (r3, m3, s3, sa)
+
+            if best_cid is not None:
+                nr3, nm3, ns3, nsa = best_stats
+                is_crit = (cur_r3 <= -8.0 and cur_mdd3 >= 15.0)
+                is_outperf = (nr3 - cur_r3 >= 10.0) and (nsa >= cur_sha) and (ns3 >= 0.8) and ((i - last_swap_idx) >= 20)
+                if is_crit or is_outperf:
+                    why = (
+                        f"[원칙① 리스크 붕괴] 3M 수익 {cur_r3:+.1f}% · 3M MDD -{cur_mdd3:.1f}% → M{best_cid} 방어 전환"
+                        if is_crit
+                        else f"[원칙② 압도적 우위] M{best_cid} 3M +{nr3 - cur_r3:.1f}%p 우위 · 샤프 {nsa:.2f}≥{cur_sha:.2f}"
+                    )
+                    _close_and_record_segment(seg_start_idx, i, cur_story_mid, seg_source, seg_reason)
+                    swap_events_by_idx[i] = f"기준교체: M{cur_story_mid} → M{best_cid} ({why})"
+                    cur_story_mid = best_cid
+                    last_swap_idx = i
+                    seg_start_idx = i
+                    seg_source = "RULE_SWAP"
+                    seg_reason = why
+
+    # 마지막 현재 구간 마감 기록
+    _close_and_record_segment(seg_start_idx, n_days - 1, cur_story_mid, seg_source, seg_reason)
+
+    # 차트 전송 최적화: 전체 일별 시계열 중 최대 420포인트(또는 교체일·시작/종료일 반드시 포함) 샘플링
+    step = max(1, n_days // 360)
+    keep_indices = sorted(set(list(range(0, n_days, step)) + [0, n_days - 1] + list(swap_events_by_idx.keys())))
+    chart_series = []
+    for idx in keep_indices:
+        mid_day = story_model_ids_by_day[idx]
+        chart_series.append({
+            "date": dates[idx],
+            "adopted_krw": int(round(adopted_eq[idx])),
+            "adopted_ret_pct": round(((adopted_eq[idx] / init_cap) - 1.0) * 100.0, 2),
+            "story_krw": int(round(story_eq[idx])),
+            "story_ret_pct": round(((story_eq[idx] / init_cap) - 1.0) * 100.0, 2),
+            "compare_krw": int(round(compare_eq[idx])),
+            "compare_ret_pct": round(((compare_eq[idx] / init_cap) - 1.0) * 100.0, 2),
+            "spy_krw": int(round(spy_eq[idx])),
+            "spy_ret_pct": round(((spy_eq[idx] / init_cap) - 1.0) * 100.0, 2),
+            "story_model_id": mid_day,
+            "story_model_name": model_by_id[mid_day]["model"],
+            "is_swap_day": idx in swap_events_by_idx,
+            "swap_note": swap_events_by_idx.get(idx, ""),
+        })
+
+    return {
+        "success": True,
+        "start_date": dates[0],
+        "end_date": dates[-1],
+        "trading_days": n_days,
+        "initial_capital_krw": int(round(init_cap)),
+        "adopted_model": {
+            "model_id": adopted_id,
+            "model": model_by_id[adopted_id]["model"],
+            "weights": model_by_id[adopted_id]["weights"],
+            "hold_mode": model_by_id[adopted_id].get("hold_mode"),
+            **_calc_equity_stats(adopted_eq.tolist(), init_cap),
+        },
+        "compare_model": {
+            "model_id": cmp_id,
+            "model": model_by_id[cmp_id]["model"],
+            "weights": model_by_id[cmp_id]["weights"],
+            "hold_mode": model_by_id[cmp_id].get("hold_mode"),
+            **_calc_equity_stats(compare_eq.tolist(), init_cap),
+        },
+        "actual_story": {
+            "current_model_id": cur_story_mid,
+            "current_model": model_by_id[cur_story_mid]["model"],
+            "swap_count": max(0, len(story_segments) - 1),
+            **_calc_equity_stats(story_eq.tolist(), init_cap),
+        },
+        "spy_benchmark": _calc_equity_stats(spy_eq.tolist(), init_cap),
+        "swap_criteria_rules": health.get("swap_criteria_rules") or [],
+        "story_segments": story_segments,
+        "chart_series": chart_series,
+    }
 
 
