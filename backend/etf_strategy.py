@@ -1759,18 +1759,28 @@ def evaluate_active_model_health(
     cur_sh_3m = float(cur_model_obj.get("sharpe_3m_to_now", 0.0))
     cur_mdd = float(cur_model_obj.get("mdd", 0.0))
     cur_mdd_3m = float(cur_model_obj.get("mdd_3m_to_now", 0.0))
+    # 현재 시점 고점 대비 진행 중 낙폭(Current Drawdown): 과거 2020년 코로나 낙폭이 영구 경보로 남지 않도록 실시간 낙폭 사용
+    cur_dd_now = 0.0
+    try:
+        strat_arr = [float(x) for x in (cur_model_obj.get("strategy") or []) if x is not None]
+        if strat_arr:
+            pk = max(strat_arr)
+            if pk > 0:
+                cur_dd_now = max(0.0, ((pk - strat_arr[-1]) / pk) * 100.0)
+    except Exception:
+        cur_dd_now = 0.0
 
     reasons = []
     severity = "OK"
 
     # 명확한 모델 변경 3대 기준 (MODEL_SWAP_RULES):
-    # - 원칙 ① 절대 리스크 붕괴 (CRITICAL): 최근 3M 수익률 <= -8.0% AND 최근 3M MDD >= 15.0% (또는 전체 MDD >= 22.0%)
+    # - 원칙 ① 절대 리스크 붕괴 (CRITICAL): 최근 3M 수익률 <= -8.0% AND 최근 3M MDD >= 15.0% (또는 현재 고점대비 진행낙폭 >= 22.0%)
     # - 원칙 ② 압도적 우위 교체 (OUTPERFORM): 차기 후보가 (a) 3M 수익률 +10.0%p↑ 우위 AND (b) 전체 샤프 >= 현재 모델 샤프 AND (c) 최근 3M 샤프 >= 0.8
     # - 원칙 ③ 교체 쿨다운 보호: 최근 교체 후 20거래일(약 28일) 이내에는 CRITICAL 리스크 붕괴 외 재교체 보류
-    rule1_triggered = (cur_ret_3m <= -8.0 and cur_mdd_3m >= 15.0) or (cur_mdd >= 22.0)
+    rule1_triggered = (cur_ret_3m <= -8.0 and cur_mdd_3m >= 15.0) or (cur_dd_now >= 22.0)
     if rule1_triggered:
         reasons.append(
-            f"[원칙① 절대 리스크 붕괴] 최근 3M 수익률 {cur_ret_3m:+.2f}% / 3M MDD -{cur_mdd_3m:.1f}% / 전체 MDD -{cur_mdd:.1f}% 한도 초과"
+            f"[원칙① 절대 리스크 붕괴] 최근 3M 수익률 {cur_ret_3m:+.2f}% / 3M MDD -{cur_mdd_3m:.1f}% / 현재 고점대비 낙폭 -{cur_dd_now:.1f}% 한도 초과"
         )
         severity = "CRITICAL"
 
@@ -1837,8 +1847,8 @@ def evaluate_active_model_health(
         {
             "code": "RULE_1_CRITICAL_RISK",
             "title": "원칙 ① 절대 리스크 붕괴 (CRITICAL)",
-            "condition": "최근 3M 수익률 ≤ -8.0% AND 최근 3M MDD ≥ 15.0% (또는 전체 MDD ≥ 22.0%)",
-            "current_status": f"현재 3M 수익 {cur_ret_3m:+.2f}% · 3M MDD -{cur_mdd_3m:.1f}% · 전체 MDD -{cur_mdd:.1f}%",
+            "condition": "최근 3M 수익률 ≤ -8.0% AND 최근 3M MDD ≥ 15.0% (또는 현재 고점대비 진행낙폭 ≥ 22.0%)",
+            "current_status": f"현재 3M 수익 {cur_ret_3m:+.2f}% · 3M MDD -{cur_mdd_3m:.1f}% · 현재 고점대비 낙폭 -{cur_dd_now:.1f}% (역대 MDD -{cur_mdd:.1f}%)",
             "triggered": rule1_triggered,
         },
         {
@@ -2103,14 +2113,29 @@ def get_etf_dual_track_record(
     else:
         cmp_id = 18 if (18 in model_by_id and adopted_id != 18) else (20 if adopted_id != 20 else sorted(model_by_id.keys())[0])
 
-    # 벤치마크 SPY 5,000만 원 추이
+    # 벤치마크 SPY 5,000만 원 추이 (etf_daily_prices DB에서 직접 조회 후 dates 정렬·ffill)
     spy_eq = np.full(n_days, init_cap, dtype=float)
     try:
-        spy_raw = (models[0].get("etfs") or {}).get("SPY")
-        if spy_raw and len(spy_raw) == len(full_dates):
-            s_sub = np.asarray(spy_raw[s_idx:], dtype=float)
-            if s_sub[0] > 0:
-                spy_eq = (s_sub / s_sub[0]) * init_cap
+        conn_spy = sqlite3.connect(DB_PATH)
+        df_spy = pd.read_sql_query(
+            "SELECT date, close FROM etf_daily_prices WHERE ticker = 'SPY' ORDER BY date ASC",
+            conn_spy,
+        )
+        conn_spy.close()
+        if not df_spy.empty:
+            spy_map = {str(r["date"])[:10]: float(r["close"]) for _, r in df_spy.iterrows() if r["close"] and float(r["close"]) > 0}
+            aligned_spy = []
+            last_p = None
+            for d_s in dates:
+                p = spy_map.get(str(d_s)[:10])
+                if p is not None and p > 0:
+                    last_p = p
+                aligned_spy.append(last_p)
+            # 앞부분 None이 있으면 첫 유효값으로 채움
+            first_valid = next((x for x in aligned_spy if x is not None and x > 0), None)
+            if first_valid:
+                spy_arr = np.asarray([x if (x is not None and x > 0) else first_valid for x in aligned_spy], dtype=float)
+                spy_eq = (spy_arr / spy_arr[0]) * init_cap
     except Exception:
         pass
 

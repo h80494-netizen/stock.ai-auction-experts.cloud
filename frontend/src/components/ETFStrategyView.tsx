@@ -1556,7 +1556,7 @@ export default function ETFStrategyView({
               <span>
                 ✅ 현재 영구 저장 모델({activeModelConfig?.model || currentModel?.model})은 새로 로그인해도 그대로 유지되며,{' '}
                 <strong className="text-amber-300">모델 변경 3대 기준</strong>
-                (① 3M -8%↓ &amp; 3M MDD ≥15% 또는 전체 MDD ≥22% · ② 차기 1순위 3M +10%p↑ &amp; 전체 샤프 우위 &amp; 3M 샤프 ≥0.8 · ③ 교체 후 28일 쿨다운)을
+                (① 3M -8%↓ &amp; 3M MDD ≥15% 또는 현재 고점대비 낙폭 ≥22% · ② 차기 1순위 3M +10%p↑ &amp; 전체 샤프 우위 &amp; 3M 샤프 ≥0.8 · ③ 교체 후 28일 쿨다운)을
                 충족할 때만 경고를 발송합니다.{' '}
                 {autoSwitchOnAlert ? '(자동스위칭 ON)' : '(자동스위칭 OFF: 사용자 승인 전 임의 교체 차단)'}
               </span>
