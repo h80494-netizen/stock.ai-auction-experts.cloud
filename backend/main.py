@@ -43,6 +43,7 @@ from database import (
     save_smtp_config,
     send_email_verification_code,
     verify_email_code,
+    consume_email_verification,
     is_email_verified,
     get_user_trading_account,
     save_user_trading_account,
@@ -4496,6 +4497,8 @@ def register_access_request(req: RegisterRequestModel):
         )
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
+
+    consume_email_verification(clean_email)
 
     return {
         "status": "success",

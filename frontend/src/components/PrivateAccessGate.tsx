@@ -201,14 +201,12 @@ export default function PrivateAccessGate({ onAuthenticate }: PrivateAccessGateP
         body: JSON.stringify({ email: cleanEmail }),
       });
       const data = await res.json();
-      if (res.ok && data.success) {
+      if (res.ok && data.success && data.smtp_sent) {
         setEmailCodeSent(true);
-        if (data.fallback_code) {
-          setSignupForm((prev) => ({ ...prev, verification_code: String(data.fallback_code) }));
-        }
+        setSignupForm((prev) => ({ ...prev, verification_code: '' }));
         setSignupMsg({
           type: 'info',
-          text: data.message || `${cleanEmail} 주소로 6자리 인증번호가 발송되었습니다.`,
+          text: data.message || `${cleanEmail} 메일함으로 6자리 인증번호가 발송되었습니다. 받은편지함을 확인해 직접 입력해 주세요.`,
         });
       } else {
         setSignupMsg({
@@ -575,8 +573,9 @@ export default function PrivateAccessGate({ onAuthenticate }: PrivateAccessGateP
                     placeholder="예: user@gmail.com"
                     value={signupForm.email}
                     onChange={(e) => {
-                      setSignupForm({ ...signupForm, email: e.target.value });
+                      setSignupForm({ ...signupForm, email: e.target.value, verification_code: '' });
                       setEmailVerified(false);
+                      setEmailCodeSent(false);
                     }}
                     className="flex-1 bg-black border border-gray-700 rounded-lg px-3 py-2 text-xs text-white outline-none focus:border-cyan-500"
                     required
@@ -591,28 +590,35 @@ export default function PrivateAccessGate({ onAuthenticate }: PrivateAccessGateP
                   </button>
                 </div>
 
-                <div className="flex gap-1.5">
-                  <input
-                    type="text"
-                    placeholder="이메일로 받은 6자리 인증번호 입력"
-                    value={signupForm.verification_code}
-                    onChange={(e) => setSignupForm({ ...signupForm, verification_code: e.target.value })}
-                    maxLength={6}
-                    className="flex-1 bg-black border border-gray-700 rounded-lg px-3 py-2 text-xs text-amber-300 font-mono tracking-widest outline-none focus:border-cyan-500"
-                  />
-                  <button
-                    type="button"
-                    onClick={handleVerifyEmailCode}
-                    disabled={verifyingCode || !signupForm.verification_code.trim()}
-                    className={`px-3 py-2 rounded-lg text-xs font-bold whitespace-nowrap cursor-pointer shadow ${
-                      emailVerified
-                        ? 'bg-emerald-700 text-white'
-                        : 'bg-indigo-600 hover:bg-indigo-500 disabled:bg-gray-800 text-white'
-                    }`}
-                  >
-                    {verifyingCode ? '확인 중...' : emailVerified ? '✅ 인증됨' : '✅ 인증확인'}
-                  </button>
-                </div>
+                {emailCodeSent ? (
+                  <div className="flex gap-1.5">
+                    <input
+                      type="text"
+                      placeholder="메일함에서 확인한 6자리 인증번호 입력"
+                      value={signupForm.verification_code}
+                      onChange={(e) => setSignupForm({ ...signupForm, verification_code: e.target.value.replace(/[^0-9]/g, '') })}
+                      maxLength={6}
+                      disabled={emailVerified}
+                      className="flex-1 bg-black border border-gray-700 rounded-lg px-3 py-2 text-xs text-amber-300 font-mono tracking-widest outline-none focus:border-cyan-500 disabled:opacity-60"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleVerifyEmailCode}
+                      disabled={verifyingCode || emailVerified || signupForm.verification_code.trim().length !== 6}
+                      className={`px-3 py-2 rounded-lg text-xs font-bold whitespace-nowrap cursor-pointer shadow ${
+                        emailVerified
+                          ? 'bg-emerald-700 text-white'
+                          : 'bg-indigo-600 hover:bg-indigo-500 disabled:bg-gray-800 text-white'
+                      }`}
+                    >
+                      {verifyingCode ? '확인 중...' : emailVerified ? '✅ 인증됨' : '✅ 인증확인'}
+                    </button>
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-gray-400">
+                    먼저 위 <strong>[📨 인증번호 발송]</strong> 버튼을 눌러 본인 메일함으로 6자리 인증번호를 받아주세요.
+                  </p>
+                )}
               </div>
 
               {/* 4) 성함 / 연락처 (선택) */}

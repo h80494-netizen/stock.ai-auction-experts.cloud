@@ -2379,9 +2379,32 @@ def save_smtp_config(smtp_host: str, smtp_port: int, smtp_user: str, smtp_passwo
     }
 
 
+def _ensure_email_verify_security_cols(conn):
+    c = conn.cursor()
+    c.execute("PRAGMA table_info(email_verifications)")
+    cols = {r[1] for r in c.fetchall()}
+    if "attempts" not in cols:
+        c.execute("ALTER TABLE email_verifications ADD COLUMN attempts INTEGER DEFAULT 0")
+    if "sent_at_epoch" not in cols:
+        c.execute("ALTER TABLE email_verifications ADD COLUMN sent_at_epoch REAL DEFAULT 0")
+    conn.commit()
+
+
+def consume_email_verification(email: str) -> None:
+    clean_email = (email or "").strip().lower()
+    if not clean_email:
+        return
+    conn = get_db_connection()
+    c = conn.cursor()
+    c.execute("DELETE FROM email_verifications WHERE email = ?", (clean_email,))
+    conn.commit()
+    conn.close()
+
+
 def send_email_verification_code(email: str) -> dict:
     import datetime
-    import random
+    import re
+    import secrets
     import time
     import smtplib
     from email.mime.text import MIMEText
@@ -2389,107 +2412,143 @@ def send_email_verification_code(email: str) -> dict:
     from email.utils import formataddr
 
     clean_email = (email or "").strip().lower()
-    if not clean_email or "@" not in clean_email:
-        return {"success": False, "message": "유효한 이메일 주소를 입력해 주세요."}
+    if not clean_email or not re.match(r"^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$", clean_email):
+        return {"success": False, "smtp_sent": False, "message": "유효한 이메일 주소를 입력해 주세요."}
 
-    code = f"{random.randint(100000, 999999)}"
+    smtp_cfg = get_smtp_config()
+    if not smtp_cfg["is_configured"]:
+        return {
+            "success": False,
+            "smtp_sent": False,
+            "message": "이메일 발송 서버(SMTP)가 설정되지 않아 본인인증 메일을 발송할 수 없습니다. 관리자에게 SMTP 설정을 요청해 주세요.",
+        }
+
     now_ts = time.time()
+    conn = get_db_connection()
+    _ensure_email_verify_security_cols(conn)
+    c = conn.cursor()
+    c.execute("SELECT sent_at_epoch FROM email_verifications WHERE email = ?", (clean_email,))
+    prev = c.fetchone()
+    if prev and prev["sent_at_epoch"] and (now_ts - float(prev["sent_at_epoch"])) < 60.0:
+        remain = int(60 - (now_ts - float(prev["sent_at_epoch"])))
+        conn.close()
+        return {
+            "success": False,
+            "smtp_sent": False,
+            "message": f"인증번호는 1분에 한 번만 요청할 수 있습니다. ({max(1, remain)}초 후 재시도)",
+        }
+
+    code = f"{secrets.randbelow(900000) + 100000}"
     expires_at = now_ts + 600.0  # 10분 유효
     now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    conn = get_db_connection()
-    c = conn.cursor()
+    try:
+        msg = MIMEMultipart("alternative")
+        msg["Subject"] = "[AI Stock Expert 2.0] 회원가입 본인확인 이메일 인증번호 안내"
+        msg["From"] = formataddr((smtp_cfg["smtp_sender_name"], smtp_cfg["smtp_user"]))
+        msg["To"] = clean_email
+
+        plain_body = (
+            f"안녕하세요, AI Stock Expert 2.0 회원가입 본인확인 인증번호입니다.\n\n"
+            f"인증번호 6자리: {code}\n\n"
+            f"본 인증번호는 10분간 유효합니다. 가입 화면에 직접 입력해 본인인증을 완료해 주세요."
+        )
+        html_body = f"""
+        <div style="font-family: 'Apple SD Gothic Neo', 'Malgun Gothic', sans-serif; max-width: 520px; margin: 0 auto; padding: 24px; background: #121318; color: #f3f4f6; border-radius: 16px; border: 1px solid #374151;">
+          <h2 style="color: #38bdf8; margin-top: 0;">AI Stock Expert 2.0 본인확인 이메일 인증</h2>
+          <p style="font-size: 14px; color: #d1d5db; line-height: 1.6;">
+            안녕하세요. 회원가입을 위한 6자리 이메일 본인확인 인증번호입니다.<br/>
+            아래 인증번호를 회원가입 화면에 직접 입력해 주세요. (유효시간 10분)
+          </p>
+          <div style="margin: 20px 0; padding: 18px; background: #1f2937; border: 1px solid #6366f1; border-radius: 12px; text-align: center;">
+            <span style="font-size: 28px; font-weight: 800; letter-spacing: 6px; color: #ffffff; font-family: monospace;">{code}</span>
+          </div>
+          <p style="font-size: 12px; color: #9ca3af;">본인이 요청하지 않은 경우 이 메일을 무시하셔도 됩니다.</p>
+        </div>
+        """
+        msg.attach(MIMEText(plain_body, "plain", "utf-8"))
+        msg.attach(MIMEText(html_body, "html", "utf-8"))
+
+        if int(smtp_cfg["smtp_port"]) == 465:
+            with smtplib.SMTP_SSL(smtp_cfg["smtp_host"], int(smtp_cfg["smtp_port"]), timeout=12) as server:
+                server.login(smtp_cfg["smtp_user"], smtp_cfg["smtp_password"])
+                server.sendmail(smtp_cfg["smtp_user"], [clean_email], msg.as_string())
+        else:
+            with smtplib.SMTP(smtp_cfg["smtp_host"], int(smtp_cfg["smtp_port"]), timeout=12) as server:
+                server.ehlo()
+                server.starttls()
+                server.ehlo()
+                server.login(smtp_cfg["smtp_user"], smtp_cfg["smtp_password"])
+                server.sendmail(smtp_cfg["smtp_user"], [clean_email], msg.as_string())
+    except Exception as e:
+        conn.close()
+        print(f"[Email Verification SMTP Error] {e}")
+        return {
+            "success": False,
+            "smtp_sent": False,
+            "message": f"인증 이메일 발송에 실패했습니다. 이메일 주소를 확인하거나 관리자에게 문의해 주세요. (사유: {str(e)[:80]})",
+        }
+
+    # 실제 메일 발송 성공 후에만 DB에 인증코드 저장 (fallback_code 절대 반환 금지)
     c.execute(
-        "INSERT OR REPLACE INTO email_verifications (email, code, expires_at, verified, created_at) VALUES (?, ?, ?, 0, ?)",
-        (clean_email, code, expires_at, now_str),
+        "INSERT OR REPLACE INTO email_verifications (email, code, expires_at, verified, created_at, attempts, sent_at_epoch) VALUES (?, ?, ?, 0, ?, 0, ?)",
+        (clean_email, code, expires_at, now_str, now_ts),
     )
     conn.commit()
     conn.close()
-
-    smtp_cfg = get_smtp_config()
-    if smtp_cfg["is_configured"]:
-        try:
-            msg = MIMEMultipart("alternative")
-            msg["Subject"] = f"[AI Stock Expert 2.0] 회원가입 이메일 인증번호 [{code}]"
-            msg["From"] = formataddr((smtp_cfg["smtp_sender_name"], smtp_cfg["smtp_user"]))
-            msg["To"] = clean_email
-
-            html_body = f"""
-            <div style="font-family: 'Apple SD Gothic Neo', 'Malgun Gothic', sans-serif; max-width: 520px; margin: 0 auto; padding: 24px; background: #121318; color: #f3f4f6; border-radius: 16px; border: 1px solid #374151;">
-              <h2 style="color: #38bdf8; margin-top: 0;">AI Stock Expert 2.0 이메일 인증</h2>
-              <p style="font-size: 14px; color: #d1d5db; line-height: 1.6;">
-                안녕하세요. 회원가입을 위한 6자리 이메일 인증번호입니다.<br/>
-                아래 인증번호를 회원가입 화면에 입력해 주세요. (유효시간 10분)
-              </p>
-              <div style="margin: 20px 0; padding: 18px; background: #1f2937; border: 1px solid #6366f1; border-radius: 12px; text-align: center;">
-                <span style="font-size: 28px; font-weight: 800; letter-spacing: 6px; color: #ffffff; font-family: monospace;">{code}</span>
-              </div>
-              <p style="font-size: 12px; color: #9ca3af;">본인이 요청하지 않은 경우 이 메일을 무시하셔도 됩니다.</p>
-            </div>
-            """
-            msg.attach(MIMEText(html_body, "html", "utf-8"))
-
-            if int(smtp_cfg["smtp_port"]) == 465:
-                with smtplib.SMTP_SSL(smtp_cfg["smtp_host"], int(smtp_cfg["smtp_port"]), timeout=10) as server:
-                    server.login(smtp_cfg["smtp_user"], smtp_cfg["smtp_password"])
-                    server.sendmail(smtp_cfg["smtp_user"], [clean_email], msg.as_string())
-            else:
-                with smtplib.SMTP(smtp_cfg["smtp_host"], int(smtp_cfg["smtp_port"]), timeout=10) as server:
-                    server.ehlo()
-                    server.starttls()
-                    server.ehlo()
-                    server.login(smtp_cfg["smtp_user"], smtp_cfg["smtp_password"])
-                    server.sendmail(smtp_cfg["smtp_user"], [clean_email], msg.as_string())
-
-            return {
-                "success": True,
-                "smtp_sent": True,
-                "message": f"{clean_email} 주소로 6자리 인증번호 메일이 발송되었습니다. (10분 내 입력)",
-            }
-        except Exception as e:
-            print(f"[Email Verification SMTP Error] {e}")
-            return {
-                "success": True,
-                "smtp_sent": False,
-                "fallback_code": code,
-                "message": f"SMTP 메일 발송 실패({str(e)[:60]})로 인해 화면 즉시 인증코드 [{code}]가 발급되었습니다.",
-            }
-    else:
-        return {
-            "success": True,
-            "smtp_sent": False,
-            "fallback_code": code,
-            "message": f"[이메일 인증코드: {code}] (현재 관리자 SMTP 발송 계정이 미등록 상태여서 즉시 인증코드가 표시됩니다. 관리자 센터에서 Gmail/Naver SMTP를 등록하면 실제 메일로 발송됩니다.)",
-        }
+    return {
+        "success": True,
+        "smtp_sent": True,
+        "message": f"{clean_email} 메일함으로 6자리 인증번호가 발송되었습니다. 메일함(또는 스팸함)을 확인해 직접 입력해 주세요. (유효시간 10분)",
+    }
 
 
 def verify_email_code(email: str, code: str) -> dict:
+    import secrets
     import time
     clean_email = (email or "").strip().lower()
     clean_code = (code or "").strip()
-    if not clean_email or not clean_code:
-        return {"success": False, "message": "이메일과 인증번호 6자리를 모두 입력해 주세요."}
+    if not clean_email or not clean_code or len(clean_code) != 6 or not clean_code.isdigit():
+        return {"success": False, "message": "이메일과 6자리 숫자 인증번호를 정확히 입력해 주세요."}
 
     conn = get_db_connection()
+    _ensure_email_verify_security_cols(conn)
     c = conn.cursor()
-    c.execute("SELECT email, code, expires_at, verified FROM email_verifications WHERE email = ?", (clean_email,))
+    c.execute("SELECT email, code, expires_at, verified, COALESCE(attempts, 0) as attempts FROM email_verifications WHERE email = ?", (clean_email,))
     row = c.fetchone()
     if not row:
         conn.close()
-        return {"success": False, "message": "해당 이메일로 발송된 인증번호 내역이 없습니다. [인증번호 발송]을 먼저 눌러주세요."}
+        return {"success": False, "message": "해당 이메일로 발송된 인증번호 내역이 없습니다. [인증번호 발송]을 먼저 진행해 주세요."}
 
     if time.time() > float(row["expires_at"]):
+        c.execute("DELETE FROM email_verifications WHERE email = ?", (clean_email,))
+        conn.commit()
         conn.close()
         return {"success": False, "message": "인증번호 유효시간(10분)이 만료되었습니다. 다시 발송해 주세요."}
 
-    if str(row["code"]).strip() != clean_code:
+    attempts = int(row["attempts"] or 0)
+    if attempts >= 5:
+        c.execute("DELETE FROM email_verifications WHERE email = ?", (clean_email,))
+        conn.commit()
         conn.close()
-        return {"success": False, "message": "인증번호가 일치하지 않습니다. 다시 확인해 주세요."}
+        return {"success": False, "message": "인증번호 5회 불일치로 기존 코드가 폐기되었습니다. 다시 발송해 주세요."}
+
+    if not secrets.compare_digest(str(row["code"]).strip(), clean_code):
+        new_att = attempts + 1
+        if new_att >= 5:
+            c.execute("DELETE FROM email_verifications WHERE email = ?", (clean_email,))
+            conn.commit()
+            conn.close()
+            return {"success": False, "message": "인증번호 5회 불일치로 코드가 폐기되었습니다. 다시 발송해 주세요."}
+        c.execute("UPDATE email_verifications SET attempts = ? WHERE email = ?", (new_att, clean_email))
+        conn.commit()
+        conn.close()
+        return {"success": False, "message": f"인증번호가 일치하지 않습니다. (남은 시도 {5 - new_att}회)"}
 
     c.execute("UPDATE email_verifications SET verified = 1 WHERE email = ?", (clean_email,))
     conn.commit()
     conn.close()
-    return {"success": True, "message": "✅ 이메일 인증이 완료되었습니다."}
+    return {"success": True, "message": "✅ 이메일 실명 본인인증이 완료되었습니다."}
 
 
 def is_email_verified(email: str) -> bool:
