@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import KISChart from './KISChart';
+import TargetQuantIndicatorCharts from './TargetQuantIndicatorCharts';
 import AutocompleteSearch from './AutocompleteSearch';
 
 const targetCache: Record<string, any> = {};
@@ -139,6 +140,7 @@ export default function TargetAnalysis({
 
   const activeRequestTickerRef = useRef<string>('');
   const [chartData, setChartData] = useState<any[]>([]);
+  const [chartPeriod, setChartPeriod] = useState<'6M' | '1Y'>('1Y');
 
   // Load cleaned cache on mount (합성 모의데이터 3건 제거된 실전 캐시만 반영)
   useEffect(() => {
@@ -464,7 +466,7 @@ export default function TargetAnalysis({
 
     const fetchChart = async () => {
       try {
-        const res = await fetch(`/api/kis/chart/${encodeURIComponent(ticker)}?period=6M&is_overseas=${isOverseas}`);
+        const res = await fetch(`/api/kis/chart/${encodeURIComponent(ticker)}?period=${chartPeriod}&is_overseas=${isOverseas}`);
         if (!res.ok) throw new Error(res.statusText || 'API Error');
         const freshData = await res.json();
         if (freshData && freshData.length > 0) {
@@ -495,7 +497,7 @@ export default function TargetAnalysis({
       isMounted = false;
       if (pollInterval) clearInterval(pollInterval);
     };
-  }, [selectedStock?.ticker]);
+  }, [selectedStock?.ticker, chartPeriod]);
 
   // 하단 리포트 리스트(전체 / 외국계 IB만 / 국내 증권사만) — 같은 날 복수 목표가도 증권사별 개별 행으로 전개
   const displayedReportRows = useMemo(() => {
@@ -860,10 +862,28 @@ export default function TargetAnalysis({
               </div>
             </div>
 
-            <div className="flex-1 bg-[#111] border border-gray-800 rounded p-3 flex flex-col min-h-0">
-              <h3 className="text-sm font-bold text-gray-200 mb-2">
-                주가(좌측 축) vs 목표가 5일 이동평균선(우측 전용 축) — 최근 5개 개별 목표가 평균(같은 날 복수 건도 각각 산입 · 국내+🌐외국계 통합)
-              </h3>
+            <div className="bg-[#111] border border-gray-800 rounded p-3 flex flex-col">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                <h3 className="text-sm font-bold text-gray-200">
+                  주가(좌측 축) vs 목표가 5일 이동평균선(우측 전용 축) — 최근 5개 개별 목표가 평균(국내+🌐외국계 통합)
+                </h3>
+                <div className="flex items-center gap-1 bg-gray-900 border border-gray-800 rounded-lg p-0.5 text-[11px]">
+                  {(['6M', '1Y'] as const).map((p) => (
+                    <button
+                      key={p}
+                      type="button"
+                      onClick={() => setChartPeriod(p)}
+                      className={`px-2.5 py-0.5 rounded font-bold cursor-pointer transition ${
+                        chartPeriod === p
+                          ? 'bg-indigo-600 text-white'
+                          : 'text-gray-400 hover:text-white'
+                      }`}
+                    >
+                      {p === '1Y' ? '1년 (권장)' : '6개월'}
+                    </button>
+                  ))}
+                </div>
+              </div>
               <div className="h-[230px] xl:h-[260px] shrink-0 relative">
                 {chartData.length > 0 && !isLoadingDetail ? (
                   <div className="w-full h-full absolute inset-0">
@@ -881,6 +901,19 @@ export default function TargetAnalysis({
                   </div>
                 )}
               </div>
+
+              {/* 목표가 기반 퀀트 전략 지표 × 주가 비교 차트 (① 분산도 · ② 30일 수정 모멘텀 · ③ 5MA 괴리율 밴드) */}
+              {chartData.length > 0 && !isLoadingDetail && (
+                <TargetQuantIndicatorCharts
+                  priceData={chartData}
+                  fundamentals={selectedStock.fundamentals}
+                  symbol={selectedStock.name}
+                  currency={
+                    selectedStock.fundamentals?.currency ||
+                    ((selectedStock.country || inferCountry(selectedStock.ticker)) === 'KR' ? 'KRW' : 'USD')
+                  }
+                />
+              )}
 
               {/* 리포트 범위 필터 탭 (전체 / 외국계 IB만 / 국내 증권사만) */}
               <div className="mt-3 flex flex-wrap items-center justify-between gap-2 pb-1.5">
