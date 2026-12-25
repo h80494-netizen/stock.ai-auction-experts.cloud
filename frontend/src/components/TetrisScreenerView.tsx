@@ -118,6 +118,7 @@ export default function TetrisScreenerView({
   const [macroRegime, setMacroRegime] = useState<'BALANCED' | 'CYCLICAL_PREF' | 'DEFENSIVE_PREF'>('BALANCED');
   const [mcapPreference, setMcapPreference] = useState<'LARGE_PREF' | 'BALANCED' | 'SMALL_MID_PREF'>('LARGE_PREF');
   const [cyclicalFilter, setCyclicalFilter] = useState<'ALL' | 'CYCLICAL' | 'DEFENSIVE' | 'GROWTH'>('ALL');
+  const [onlyWithRealTarget, setOnlyWithRealTarget] = useState<boolean>(false);
   const [showScoringPanel, setShowScoringPanel] = useState<boolean>(true);
   const [showScoringManualModal, setShowScoringManualModal] = useState<boolean>(false);
 
@@ -1030,6 +1031,13 @@ export default function TetrisScreenerView({
     if (cyclicalFilter !== 'ALL') {
       base = base.filter((it: any) => (it.cyclical_type || 'GROWTH') === cyclicalFilter);
     }
+    if (onlyWithRealTarget) {
+      base = base.filter(
+        (it: any) =>
+          Boolean(it.has_real_target) ||
+          (Number(it.target_price || 0) > 0 && it.target_price_source === 'CONSENSUS')
+      );
+    }
     // 각 종목에 실시간 팩터 비중이 반영된 투자점수(_liveScore, _liveGrade, _liveBreakdown) 부여
     base = base.map((it: any) => {
       const sc = computeLiveInvestScore(it);
@@ -1127,6 +1135,7 @@ export default function TetrisScreenerView({
     minForeign20dPct,
     minForeign5dPct,
     cyclicalFilter,
+    onlyWithRealTarget,
     scoreWeights,
     macroRegime,
     mcapPreference,
@@ -3839,8 +3848,23 @@ export default function TetrisScreenerView({
                 <span className="font-mono font-bold text-emerald-300">
                   {rankingStartIdx + 1} ~ {Math.min(rankingStartIdx + RANKING_PAGE_SIZE, totalRankingItems)}위 / 총 {totalRankingItems}종목
                 </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOnlyWithRealTarget((v) => !v);
+                    setRankingPage(1);
+                  }}
+                  title="증권사 실제 목표가가 존재하는 종목만 모아 목표가 퀀트 점수(상승여력·30D수정·분산도) 포함 종합 랭킹을 확인합니다"
+                  className={`px-2 py-0.5 rounded-md text-[11px] font-extrabold border cursor-pointer transition ${
+                    onlyWithRealTarget
+                      ? 'bg-cyan-500 text-slate-950 border-cyan-200 shadow'
+                      : 'bg-gray-900 text-cyan-300 border-cyan-700/60 hover:bg-cyan-950/60'
+                  }`}
+                >
+                  {onlyWithRealTarget ? '✓ 🎯 목표가 보유 종목만 랭킹 ON' : '🎯 목표가 보유 종목만 랭킹'}
+                </button>
                 <span className="text-[11px] text-gray-400">
-                  (맨 앞 <strong className="text-indigo-300">종목명·코드 고정</strong> · 아래 스크롤바로 우측 지표 확인)
+                  (맨 앞 <strong className="text-indigo-300">종목명·코드 고정</strong> · 목표가 30D수정·분산도 점수 반영)
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
@@ -4335,11 +4359,16 @@ export default function TetrisScreenerView({
                         </div>
                       </td>
 
-                      <td className="p-2.5 text-right">
+                      <td className="p-2.5 text-right" title={item.target_quant_note || '목표가 상승여력 · 30일 수정모멘텀 · 분산도 통합 점수'}>
                         {Number(item.target_price || 0) > 0 ? (
                           <>
                             <div className={`font-extrabold text-sm ${Number(item.target_upside_pct ?? 0) >= 20 ? 'text-cyan-300' : Number(item.target_upside_pct ?? 0) >= 0 ? 'text-emerald-300' : 'text-rose-400'}`}>
                               {Number(item.target_upside_pct ?? 0) >= 0 ? '+' : ''}{Number(item.target_upside_pct ?? 0).toFixed(1)}%
+                              {item.target_quant_score !== undefined && (
+                                <span className="ml-1 text-[10px] px-1 py-0.2 rounded bg-cyan-950/70 border border-cyan-600/40 text-cyan-200 font-mono">
+                                  {Number(item.target_quant_score).toFixed(0)}점
+                                </span>
+                              )}
                             </div>
                             <div className="text-[10px] text-gray-400">
                               {Number(item.target_price).toLocaleString()}원{' '}
@@ -4347,6 +4376,36 @@ export default function TetrisScreenerView({
                                 ({item.target_price_source === 'CONSENSUS' ? '컨센' : '내재'})
                               </span>
                             </div>
+                            {(item.target_revision_ratio_30d !== null && item.target_revision_ratio_30d !== undefined) ||
+                            (item.target_dispersion_spread_pct !== null && item.target_dispersion_spread_pct !== undefined) ? (
+                              <div className="text-[9px] font-mono mt-0.5 space-x-1">
+                                {item.target_revision_ratio_30d !== null && item.target_revision_ratio_30d !== undefined && (
+                                  <span
+                                    className={
+                                      Number(item.target_revision_ratio_30d) > 0
+                                        ? 'text-rose-300 font-bold'
+                                        : Number(item.target_revision_ratio_30d) < 0
+                                        ? 'text-sky-300 font-bold'
+                                        : 'text-gray-400'
+                                    }
+                                  >
+                                    {item.target_rev_window_days || 30}D수정 {Number(item.target_revision_ratio_30d) > 0 ? '+' : ''}
+                                    {Number(item.target_revision_ratio_30d).toFixed(0)}%
+                                  </span>
+                                )}
+                                {item.target_dispersion_spread_pct !== null && item.target_dispersion_spread_pct !== undefined && (
+                                  <span
+                                    className={
+                                      item.target_dispersion_stage === 'EXTREME_SPREAD'
+                                        ? 'text-amber-300 font-bold'
+                                        : 'text-gray-400'
+                                    }
+                                  >
+                                    · 분산 {Number(item.target_dispersion_ratio || 1).toFixed(1)}x
+                                  </span>
+                                )}
+                              </div>
+                            ) : null}
                           </>
                         ) : (
                           <span className="text-gray-500">-</span>

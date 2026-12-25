@@ -128,6 +128,7 @@ export default function CatalystPortfolioPanel({ onSelectStock }: Props) {
             </div>
             <p className="text-xs text-slate-300 mt-1">
               <strong className="text-emerald-300">5일 MA &gt; 20일 MA 갭(+{cfg.hold_gap_pct ?? 1.0}%↑)</strong>을 유지하면 뉴스 점수 소강에도 <strong>무조건 홀드(잦은 매매 차단)</strong>하며,{" "}
+              <strong className="text-amber-300">목표가 분산도 괴리폭 · 최근 30일 수정 모멘텀(±10점 보정)</strong>을 최종 전략 점수에 자동 반영하여{" "}
               <strong className="text-rose-300">갭 이탈(+{cfg.exit_gap_pct ?? 0.5}%↓) · 긴급악재 · 파격 급부상(≥{cfg.breakout_min_score ?? 88}점 &amp; 격차 +{cfg.breakout_score_gap ?? 22}점↑)</strong> 시에만 대체합니다.
             </p>
           </div>
@@ -370,6 +371,7 @@ export default function CatalystPortfolioPanel({ onSelectStock }: Props) {
                   <th className="py-2 px-2.5 text-right">5/20MA 갭 (전일비)</th>
                   <th className="py-2 px-2.5 text-right">5일선 기울기</th>
                   <th className="py-2 px-2.5 text-center">⚡모멘텀 (진입→현재)</th>
+                  <th className="py-2 px-2.5 text-center">🎯 목표가 분산도 · 30D 수정</th>
                   <th className="py-2 px-2.5 text-left">운용 시그널 &amp; 판정 근거</th>
                   <th className="py-2 px-2.5 text-center">관리</th>
                 </tr>
@@ -441,8 +443,33 @@ export default function CatalystPortfolioPanel({ onSelectStock }: Props) {
                       {p.ma5_slope_pct.toFixed(2)}%
                     </td>
                     <td className="py-2.5 px-2.5 text-center font-mono">
-                      <span className="text-slate-400 text-[10px]">{p.entry_momentum} → </span>
-                      <span className="font-black text-amber-300">{p.momentum_score}</span>
+                      <div>
+                        <span className="text-slate-400 text-[10px]">{p.entry_momentum} → </span>
+                        <span className="font-black text-amber-300">{p.momentum_score}</span>
+                      </div>
+                      {Number(p.target_quant_adj || 0) !== 0 && (
+                        <div className={`text-[10px] font-bold ${Number(p.target_quant_adj) > 0 ? "text-emerald-300" : "text-rose-300"}`}>
+                          (기본 {p.base_momentum_score ?? p.momentum_score} {Number(p.target_quant_adj) > 0 ? "+" : ""}{Number(p.target_quant_adj).toFixed(1)})
+                        </div>
+                      )}
+                    </td>
+                    <td className="py-2.5 px-2.5 text-center font-mono text-[10px]">
+                      {p.has_target_quant ? (
+                        <div className="space-y-0.5">
+                          {p.target_revision_ratio_30d !== null && p.target_revision_ratio_30d !== undefined && (
+                            <div className={Number(p.target_revision_ratio_30d) > 0 ? "text-rose-300 font-bold" : Number(p.target_revision_ratio_30d) < 0 ? "text-sky-300 font-bold" : "text-slate-300"}>
+                              {p.target_rev_window_days || 30}D수정 {Number(p.target_revision_ratio_30d) > 0 ? "+" : ""}{Number(p.target_revision_ratio_30d).toFixed(0)}% (▲{p.target_rev_up || 0}/▼{p.target_rev_down || 0})
+                            </div>
+                          )}
+                          {p.target_dispersion_spread_pct !== null && p.target_dispersion_spread_pct !== undefined && (
+                            <div className={p.target_dispersion_stage === "EXTREME_SPREAD" ? "text-amber-300 font-bold" : "text-slate-300"}>
+                              분산 {Number(p.target_dispersion_ratio || 1).toFixed(2)}배 ({Number(p.target_dispersion_spread_pct).toFixed(0)}%)
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <span className="text-slate-600">-</span>
+                      )}
                     </td>
                     <td className="py-2.5 px-2.5">
                       <span
@@ -491,7 +518,8 @@ export default function CatalystPortfolioPanel({ onSelectStock }: Props) {
             <thead>
               <tr className="text-[10px] text-slate-400 border-b border-slate-800 bg-[#0b101b]">
                 <th className="py-2 px-2 text-left">후보 종목 / 테마</th>
-                <th className="py-2 px-2 text-center">⚡모멘텀</th>
+                <th className="py-2 px-2 text-center">⚡전략 모멘텀</th>
+                <th className="py-2 px-2 text-center">🎯 목표가 분산도 · 30D 수정</th>
                 <th className="py-2 px-2 text-right">현재가 (전일비)</th>
                 <th className="py-2 px-2 text-right">5/20MA 갭</th>
                 <th className="py-2 px-2 text-right">5일 기울기</th>
@@ -527,6 +555,29 @@ export default function CatalystPortfolioPanel({ onSelectStock }: Props) {
                     <span className="px-2 py-0.5 rounded bg-rose-500/20 border border-rose-500/50 text-rose-200 font-black">
                       {c.momentum_score.toFixed(1)}
                     </span>
+                    {Number(c.target_quant_adj || 0) !== 0 && (
+                      <div className={`text-[10px] font-bold mt-0.5 ${Number(c.target_quant_adj) > 0 ? "text-emerald-300" : "text-rose-300"}`}>
+                        기본 {Number(c.base_momentum_score ?? c.momentum_score).toFixed(1)} ({Number(c.target_quant_adj) > 0 ? "+" : ""}{Number(c.target_quant_adj).toFixed(1)})
+                      </div>
+                    )}
+                  </td>
+                  <td className="py-2 px-2 text-center font-mono text-[10px]">
+                    {c.has_target_quant ? (
+                      <div className="space-y-0.5">
+                        {c.target_revision_ratio_30d !== null && c.target_revision_ratio_30d !== undefined && (
+                          <div className={Number(c.target_revision_ratio_30d) > 0 ? "text-rose-300 font-bold" : Number(c.target_revision_ratio_30d) < 0 ? "text-sky-300 font-bold" : "text-slate-300"}>
+                            {c.target_rev_window_days || 30}D수정 {Number(c.target_revision_ratio_30d) > 0 ? "+" : ""}{Number(c.target_revision_ratio_30d).toFixed(0)}% (▲{c.target_rev_up || 0}/▼{c.target_rev_down || 0})
+                          </div>
+                        )}
+                        {c.target_dispersion_spread_pct !== null && c.target_dispersion_spread_pct !== undefined && (
+                          <div className={c.target_dispersion_stage === "EXTREME_SPREAD" ? "text-amber-300 font-bold" : "text-slate-300"}>
+                            분산 {Number(c.target_dispersion_ratio || 1).toFixed(2)}배 ({Number(c.target_dispersion_spread_pct).toFixed(0)}%)
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <span className="text-slate-600">-</span>
+                    )}
                   </td>
                   <td className="py-2 px-2 text-right font-mono">
                     <div className="text-slate-200">{(c.price || 0).toLocaleString()}원</div>

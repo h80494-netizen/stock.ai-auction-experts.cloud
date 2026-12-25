@@ -297,6 +297,7 @@ def evaluate_catalyst_portfolio(force_refresh_radar: bool = False) -> Dict[str, 
     all_tks = list(dict.fromkeys(held_tickers + candidate_raw_tickers))
     ma_map = _fetch_ma_metrics_batch(all_tks)
     fund_map = _load_screener_fundamentals_map(all_tks)
+    target_quant_map = db.get_target_quant_metrics_map()
 
     prev_mom_map = st.get("momentum_prev_map") or {}
 
@@ -310,7 +311,11 @@ def evaluate_catalyst_portfolio(force_refresh_radar: bool = False) -> Dict[str, 
         if not ma:
             continue
         fn = fund_map.get(tk) or {}
-        score = float(s.get("score") or (mom_index.get(tk) or {}).get("score") or 50.0)
+        base_score = float(s.get("score") or (mom_index.get(tk) or {}).get("score") or 50.0)
+        tq = target_quant_map.get(tk)
+        has_tq = bool(tq and tq.get("has_target_quant"))
+        tq_adj = float(tq.get("momentum_adj") or 0.0) if has_tq else 0.0
+        score = max(0.0, min(100.0, round(base_score + tq_adj, 1)))
         prev_score = float(prev_mom_map.get(tk, 50.0))
         score_jump = round(score - prev_score, 1)
         roe = round(float(fn.get("roe") or s.get("roe") or 0.0), 1)
@@ -322,7 +327,7 @@ def evaluate_catalyst_portfolio(force_refresh_radar: bool = False) -> Dict[str, 
             (r.get("source_type") == "DART" and float(r.get("points") or 0) > 0)
             or (r.get("source_type") == "REPORT" and float(r.get("points") or 0) > 0)
             for r in reasons_list
-        )
+        ) or bool(has_tq and tq and (tq.get("revision_ratio_30d") or 0) >= 40.0)
 
         # 진입 4대 안전망 필터 체크
         fail_reasons: List[str] = []
@@ -344,7 +349,7 @@ def evaluate_catalyst_portfolio(force_refresh_radar: bool = False) -> Dict[str, 
             fail_reasons.append(f"유동성 부족({ma['avg_trading_value_eok']:.0f}억)")
 
         entry_eligible = len(fail_reasons) == 0
-        # 파격 급부상 조건: 모멘텀 ≥ 88점 AND 진입적격 AND (확정 DART/리포트 동반 OR 모멘텀 급등 ≥ +18점)
+        # 파격 급부상 조건: 목표가 퀀트 보정 포함 모멘텀 ≥ 88점 AND 진입적격 AND (확정 DART/리포트·목표가상향 동반 OR 모멘텀 급등 ≥ +18점)
         is_breakout_star = bool(
             entry_eligible
             and score >= float(cfg["breakout_min_score"])
@@ -357,7 +362,19 @@ def evaluate_catalyst_portfolio(force_refresh_radar: bool = False) -> Dict[str, 
             "sector": fn.get("sub_sector") or fn.get("sector") or s.get("sector") or "",
             "themes": s.get("themes") or [],
             "summary": s.get("summary") or "",
+            "base_momentum_score": round(base_score, 1),
+            "target_quant_adj": round(tq_adj, 1),
             "momentum_score": round(score, 1),
+            "has_target_quant": has_tq,
+            "target_ma5": float(tq["target_ma5"]) if tq else 0.0,
+            "target_revision_ratio_30d": tq.get("revision_ratio_30d") if tq else None,
+            "target_rev_up": int(tq.get("rev_up_count") or 0) if tq else 0,
+            "target_rev_down": int(tq.get("rev_down_count") or 0) if tq else 0,
+            "target_rev_window_days": int(tq.get("rev_window_days") or 30) if tq else 30,
+            "target_dispersion_spread_pct": tq.get("dispersion_spread_pct") if tq else None,
+            "target_dispersion_ratio": tq.get("dispersion_ratio") if tq else None,
+            "target_dispersion_stage": tq.get("dispersion_stage") if tq else "NONE",
+            "target_quant_note": tq.get("quant_note") if tq else "",
             "prev_momentum_score": round(prev_score, 1),
             "score_jump": score_jump,
             "has_confirmed_catalyst": has_confirmed_dart_or_rep,
@@ -425,7 +442,11 @@ def evaluate_catalyst_portfolio(force_refresh_radar: bool = False) -> Dict[str, 
         peak_dd_pct = round(((cur_p - peak_p) / peak_p) * 100.0, 2) if peak_p > 0 else 0.0
         holding_days = _business_days_between(str(pos.get("entry_date") or today_str), today_str)
 
-        cur_mom = round(float(mm.get("score") if mm else 50.0), 1)
+        base_cur_mom = round(float(mm.get("score") if mm else 50.0), 1)
+        tq_pos = target_quant_map.get(tk)
+        has_tq_pos = bool(tq_pos and tq_pos.get("has_target_quant"))
+        tq_adj_pos = float(tq_pos.get("momentum_adj") or 0.0) if has_tq_pos else 0.0
+        cur_mom = max(0.0, min(100.0, round(base_cur_mom + tq_adj_pos, 1)))
         cur_summary = str(mm.get("summary") or pos.get("entry_reason") or "추세 보유 중")
 
         # 시그널 판정 (우선순위: 긴급악재/손절 -> 추세이탈 -> 파격교체 후보 -> 갭축소 주의 -> 5/20MA 갭 홀드)
@@ -486,7 +507,19 @@ def evaluate_catalyst_portfolio(force_refresh_radar: bool = False) -> Dict[str, 
             "peak_ma_gap": round(peak_gap, 2),
             "ma5_slope_pct": ma5_slope,
             "entry_momentum": round(float(pos.get("entry_momentum") or 75.0), 1),
+            "base_momentum_score": base_cur_mom,
+            "target_quant_adj": round(tq_adj_pos, 1),
             "momentum_score": cur_mom,
+            "has_target_quant": has_tq_pos,
+            "target_ma5": float(tq_pos["target_ma5"]) if tq_pos else 0.0,
+            "target_revision_ratio_30d": tq_pos.get("revision_ratio_30d") if tq_pos else None,
+            "target_rev_up": int(tq_pos.get("rev_up_count") or 0) if tq_pos else 0,
+            "target_rev_down": int(tq_pos.get("rev_down_count") or 0) if tq_pos else 0,
+            "target_rev_window_days": int(tq_pos.get("rev_window_days") or 30) if tq_pos else 30,
+            "target_dispersion_spread_pct": tq_pos.get("dispersion_spread_pct") if tq_pos else None,
+            "target_dispersion_ratio": tq_pos.get("dispersion_ratio") if tq_pos else None,
+            "target_dispersion_stage": tq_pos.get("dispersion_stage") if tq_pos else "NONE",
+            "target_quant_note": tq_pos.get("quant_note") if tq_pos else "",
             "themes": mm.get("themes") or pos.get("themes") or [],
             "summary": cur_summary,
             "signal_code": signal_code,

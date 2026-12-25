@@ -921,6 +921,304 @@ def _clamp(v: float, lo: float = 0.0, hi: float = 100.0) -> float:
     return max(lo, min(hi, float(v)))
 
 
+_TARGET_QUANT_CACHE: dict = {"ts": 0.0, "data": {}}
+
+
+def _parse_kr_target_price_num(raw_val) -> float:
+    import re
+    if raw_val is None:
+        return 0.0
+    if isinstance(raw_val, (int, float)):
+        return float(raw_val) if raw_val > 0 else 0.0
+    s = str(raw_val).strip()
+    if not s or s in ("-", "N/A", "없음"):
+        return 0.0
+    nums = re.findall(r"[\d,]+(?:\.\d+)?", s)
+    if not nums:
+        return 0.0
+    try:
+        v = float(nums[-1].replace(",", ""))
+        return v if v > 0 else 0.0
+    except Exception:
+        return 0.0
+
+
+def _norm_target_date_str(raw_dt) -> str:
+    s = str(raw_dt or "").strip().replace(".", "-").replace("/", "-")
+    if len(s) == 8 and s.isdigit():
+        s = f"{s[:4]}-{s[4:6]}-{s[6:8]}"
+    return s[:10]
+
+
+def get_target_quant_metrics_map(max_age_sec: int = 300) -> dict:
+    """
+    SQLite `analyst_reports` + `analyst_targets_history` 데이터를 기반으로
+    전 종목의 목표가 퀀트 지표(5MA, 90일 분산도 괴리폭/배수/CV%, 30일 수정 모멘텀 Revision Ratio,
+    모멘텀 TOP 전략 보정 점수[-10 ~ +10])를 일괄 산출하여 캐시 반환합니다.
+    """
+    import datetime
+    import math
+    import time
+
+    now_ts = time.time()
+    if _TARGET_QUANT_CACHE["data"] and (now_ts - float(_TARGET_QUANT_CACHE["ts"])) < float(max_age_sec):
+        return _TARGET_QUANT_CACHE["data"]
+
+    kst_today = (datetime.datetime.utcnow() + datetime.timedelta(hours=9)).date()
+    events_by_ticker: dict = {}
+
+    try:
+        conn = get_db_connection()
+        c = conn.cursor()
+
+        # 1) analyst_reports (국내 증권사 개별 리포트 목표가)
+        try:
+            c.execute(
+                """
+                SELECT item_code, date, target_price, broker, opinion, title
+                FROM analyst_reports
+                WHERE item_code IS NOT NULL AND item_code != ''
+                  AND target_price IS NOT NULL AND target_price != '' AND target_price != '-'
+                ORDER BY date ASC, id ASC
+                """
+            )
+            for r in c.fetchall():
+                tk = str(r["item_code"] or "").replace("KRX:", "").strip()
+                if not tk:
+                    continue
+                val = _parse_kr_target_price_num(r["target_price"])
+                dt_s = _norm_target_date_str(r["date"])
+                if val <= 0 or len(dt_s) != 10:
+                    continue
+                try:
+                    dt_obj = datetime.date.fromisoformat(dt_s)
+                except Exception:
+                    continue
+                brk = str(r["broker"] or "증권사").strip()
+                title = str(r["title"] or "").strip()
+                opinion = str(r["opinion"] or "").strip()
+                events_by_ticker.setdefault(tk, []).append({
+                    "date": dt_s,
+                    "dt": dt_obj,
+                    "value": val,
+                    "broker": brk,
+                    "title": title,
+                    "opinion": opinion,
+                    "is_consensus": any(k in brk.lower() for k in ("컨센서스", "consensus", "네이버", "wisereport")),
+                })
+        except Exception:
+            pass
+
+        # 2) analyst_targets_history (보조 목표가 이력 — 동일 날짜+증권사 중복 제외)
+        try:
+            c.execute(
+                """
+                SELECT ticker, date, target_price, text
+                FROM analyst_targets_history
+                WHERE ticker IS NOT NULL AND target_price > 0
+                ORDER BY date ASC, id ASC
+                """
+            )
+            for r in c.fetchall():
+                tk = str(r["ticker"] or "").replace("KRX:", "").strip()
+                if not tk:
+                    continue
+                val = float(r["target_price"] or 0.0)
+                dt_s = _norm_target_date_str(r["date"])
+                txt = str(r["text"] or "").strip()
+                if val <= 0 or len(dt_s) != 10:
+                    continue
+                if any(lbl in txt for lbl in ("1개월전 목표가", "15일전 목표가", "현재 목표가", "저장된 목표가")):
+                    continue
+                try:
+                    dt_obj = datetime.date.fromisoformat(dt_s)
+                except Exception:
+                    continue
+                existing = events_by_ticker.setdefault(tk, [])
+                if any(e["date"] == dt_s and abs(e["value"] - val) < 1.0 for e in existing):
+                    continue
+                brk = txt.split(":", 1)[0].strip()[:24] if ":" in txt else "컨센서스"
+                existing.append({
+                    "date": dt_s,
+                    "dt": dt_obj,
+                    "value": val,
+                    "broker": brk,
+                    "title": txt,
+                    "opinion": "",
+                    "is_consensus": any(k in brk.lower() for k in ("컨센서스", "consensus", "네이버", "wisereport", "목표가")),
+                })
+        except Exception:
+            pass
+        conn.close()
+    except Exception:
+        return _TARGET_QUANT_CACHE["data"] or {}
+
+    out: dict = {}
+    for tk, evs in events_by_ticker.items():
+        if not evs:
+            continue
+        evs.sort(key=lambda x: (x["date"], x["broker"]))
+
+        # 각 개별 리포트의 상향(+1) / 하향(-1) / 유지(0) 방향 판정
+        prev_by_broker: dict = {}
+        seen_vals: list = []
+        rated = []
+        for ev in evs:
+            val = float(ev["value"])
+            brk = ev["broker"]
+            title_l = ev["title"].lower()
+            prev_v = prev_by_broker.get(brk)
+            ma_ref = sum(seen_vals[-5:]) / min(5, len(seen_vals)) if seen_vals else 0.0
+
+            direction = 0
+            if "상향" in title_l or "목표가↑" in title_l:
+                direction = 1
+            elif "하향" in title_l or "목표가↓" in title_l:
+                direction = -1
+            elif prev_v and prev_v > 0:
+                if val > prev_v * 1.005:
+                    direction = 1
+                elif val < prev_v * 0.995:
+                    direction = -1
+            elif ma_ref > 0:
+                if val > ma_ref * 1.02:
+                    direction = 1
+                elif val < ma_ref * 0.98:
+                    direction = -1
+
+            prev_by_broker[brk] = val
+            seen_vals.append(val)
+            rated.append({**ev, "dir": direction})
+
+        # 5MA 목표가 & 최근 목표가
+        latest_val = rated[-1]["value"]
+        latest_dt = rated[-1]["dt"]
+        latest_date = rated[-1]["date"]
+        ma5_vals = [e["value"] for e in rated[-5:]]
+        target_ma5 = round(sum(ma5_vals) / len(ma5_vals), 1)
+
+        # 기준일: 오늘(KST)과 최신 리포트일 중 최근 기준 (시장 휴장/주말 보정)
+        ref_date = kst_today if (kst_today - latest_dt).days <= 120 else latest_dt
+
+        # ① 목표가 분산도 (Dispersion): 최근 90일 (부족 시 180일) 개별 증권사 분포
+        win90 = [e for e in rated if 0 <= (ref_date - e["dt"]).days <= 90]
+        brk90 = [e for e in win90 if not e["is_consensus"]]
+        disp_pool = brk90 if len(brk90) >= 2 else win90
+        if len(disp_pool) < 2:
+            win180 = [e for e in rated if 0 <= (ref_date - e["dt"]).days <= 180]
+            brk180 = [e for e in win180 if not e["is_consensus"]]
+            disp_pool = brk180 if len(brk180) >= 2 else win180
+
+        disp_ratio = None
+        disp_spread_pct = None
+        disp_cv_pct = None
+        disp_high = None
+        disp_low = None
+        disp_stage = "NONE"
+        if len(disp_pool) >= 2:
+            dvals = [e["value"] for e in disp_pool]
+            hi = max(dvals)
+            lo = min(dvals)
+            avg = sum(dvals) / len(dvals)
+            var = sum((v - avg) ** 2 for v in dvals) / len(dvals)
+            std = math.sqrt(var)
+            disp_high = round(hi, 1)
+            disp_low = round(lo, 1)
+            if lo > 0:
+                disp_ratio = round(hi / lo, 2)
+                disp_spread_pct = round(((hi - lo) / lo) * 100.0, 1)
+            if avg > 0:
+                disp_cv_pct = round((std / avg) * 100.0, 1)
+            if disp_spread_pct is not None:
+                if disp_spread_pct >= 150.0 or (disp_ratio is not None and disp_ratio >= 2.5):
+                    disp_stage = "EXTREME_SPREAD"
+                elif disp_spread_pct >= 80.0:
+                    disp_stage = "WIDE_SPREAD"
+                elif disp_spread_pct <= 30.0:
+                    disp_stage = "CONVERGED"
+                else:
+                    disp_stage = "HEALTHY"
+
+        # ② 최근 30일 수정 모멘텀 (Revision Ratio): 공백 시 최근 60일 확장
+        def _count_rev(days_win: int):
+            w = [e for e in rated if 0 <= (ref_date - e["dt"]).days <= days_win]
+            wb = [e for e in w if not e["is_consensus"]]
+            pool = wb if wb else w
+            u = sum(1 for e in pool if e["dir"] > 0)
+            d = sum(1 for e in pool if e["dir"] < 0)
+            return u, d, u + d
+
+        rev_win_days = 30
+        rev_up, rev_down, rev_total = _count_rev(30)
+        if rev_total == 0:
+            u60, d60, t60 = _count_rev(60)
+            if t60 > 0:
+                rev_up, rev_down, rev_total = u60, d60, t60
+                rev_win_days = 60
+
+        rev_ratio = round(((rev_up - rev_down) / rev_total) * 100.0, 1) if rev_total > 0 else None
+        rev_up_share = round((rev_up / rev_total) * 100.0, 1) if rev_total > 0 else None
+
+        # ③ 모멘텀 TOP 운용전략 점수 보정치 (-10.0 ~ +10.0점)
+        rev_adj = 0.0
+        if rev_ratio is not None and rev_total > 0:
+            win_weight = 1.0 if rev_win_days <= 30 else 0.65
+            rev_adj = (rev_ratio / 100.0) * 6.0 * win_weight
+            if rev_ratio > 0 and rev_up >= 2 and rev_win_days <= 30:
+                rev_adj += 1.0
+            rev_adj = _clamp(rev_adj, -6.0, 7.0)
+
+        disp_adj = 0.0
+        if disp_stage == "EXTREME_SPREAD":
+            # 의견 양극단·고변동성 경고 (단, 강한 상향 수정 동조화 동반 시 완화)
+            disp_adj = -1.0 if (rev_ratio is not None and rev_ratio >= 40.0) else -3.5
+        elif disp_stage == "WIDE_SPREAD":
+            disp_adj = -1.5 if (rev_ratio is None or rev_ratio < 30.0) else 0.0
+        elif disp_stage == "HEALTHY":
+            disp_adj = 2.5 if (rev_ratio is None or rev_ratio >= 0.0) else 0.5
+        elif disp_stage == "CONVERGED":
+            disp_adj = 1.0 if (rev_ratio is not None and rev_ratio > 0.0) else -1.5
+
+        has_quant = (rev_total > 0) or (disp_spread_pct is not None)
+        momentum_adj = round(_clamp(rev_adj + disp_adj, -10.0, 10.0), 1) if has_quant else 0.0
+
+        notes = []
+        if rev_ratio is not None and rev_total > 0:
+            notes.append(f"{rev_win_days}D수정 {rev_ratio:+.0f}%(▲{rev_up}/▼{rev_down})")
+        if disp_spread_pct is not None and disp_ratio is not None:
+            notes.append(f"분산 {disp_ratio:.2f}배({disp_spread_pct:.0f}%)")
+
+        out[tk] = {
+            "ticker": tk,
+            "target_ma5": target_ma5,
+            "latest_target": round(latest_val, 1),
+            "latest_target_date": latest_date,
+            "report_count": len(rated),
+            "has_target_quant": has_quant,
+            "dispersion_ratio": disp_ratio,
+            "dispersion_spread_pct": disp_spread_pct,
+            "dispersion_cv_pct": disp_cv_pct,
+            "dispersion_high": disp_high,
+            "dispersion_low": disp_low,
+            "dispersion_sample_count": len(disp_pool),
+            "dispersion_stage": disp_stage,
+            "revision_ratio_30d": rev_ratio,
+            "rev_up_share_pct": rev_up_share,
+            "rev_up_count": rev_up,
+            "rev_down_count": rev_down,
+            "rev_total_count": rev_total,
+            "rev_window_days": rev_win_days,
+            "rev_adj": round(rev_adj, 1),
+            "disp_adj": round(disp_adj, 1),
+            "momentum_adj": momentum_adj,
+            "quant_note": " · ".join(notes),
+        }
+
+    _TARGET_QUANT_CACHE["ts"] = now_ts
+    _TARGET_QUANT_CACHE["data"] = out
+    return out
+
+
 def _compute_tetris_investment_score(
     roe: float,
     prev_q_roe: float,
@@ -941,6 +1239,7 @@ def _compute_tetris_investment_score(
     macro_regime: str = "BALANCED",
     mcap_preference: str = "LARGE_PREF",
     news_momentum_score: float = 50.0,
+    target_quant: Optional[dict] = None,
 ) -> dict:
     """
     8대 멀티팩터 투자순위 정량 스코어링 (0~100점):
@@ -1013,13 +1312,36 @@ def _compute_tetris_investment_score(
     if roe_pbr_ratio >= 12.0 and roe > 0:
         score_pbr = _clamp(score_pbr + min(10.0, (roe_pbr_ratio - 10.0) * 0.4))
 
-    # ④ 목표가 대비 잠재력 (상승여력 %)
+    # ④ 목표가 대비 잠재력 + 30일 수정 모멘텀(Revision Ratio) + 분산도(Dispersion) 통합 퀀트 점수
     if target_price_source == "CONSENSUS":
-        score_target = _clamp(((target_upside_pct + 15.0) / 115.0) * 92.0 + 8.0)
+        base_target_score = _clamp(((target_upside_pct + 15.0) / 115.0) * 88.0 + 10.0)
     elif target_price_source == "RIM_EST":
-        score_target = _clamp(((target_upside_pct + 15.0) / 125.0) * 80.0)
+        base_target_score = _clamp(((target_upside_pct + 15.0) / 125.0) * 72.0)
     else:
-        score_target = 35.0
+        base_target_score = 35.0
+
+    tq_bonus = 0.0
+    if isinstance(target_quant, dict) and target_quant.get("has_target_quant"):
+        rev_r = target_quant.get("revision_ratio_30d")
+        rev_cnt = int(target_quant.get("rev_total_count") or 0)
+        rev_win = int(target_quant.get("rev_window_days") or 30)
+        if rev_r is not None and rev_cnt > 0:
+            win_w = 1.0 if rev_win <= 30 else 0.65
+            tq_bonus += (float(rev_r) / 100.0) * 14.0 * win_w
+            if float(rev_r) > 0 and int(target_quant.get("rev_up_count") or 0) >= 2 and rev_win <= 30:
+                tq_bonus += 2.0
+
+        d_stage = str(target_quant.get("dispersion_stage") or "NONE")
+        if d_stage == "HEALTHY":
+            tq_bonus += 4.0 if (rev_r is None or float(rev_r) >= 0.0) else 1.0
+        elif d_stage == "EXTREME_SPREAD":
+            tq_bonus += -2.0 if (rev_r is not None and float(rev_r) >= 40.0) else -6.0
+        elif d_stage == "WIDE_SPREAD":
+            tq_bonus += -2.5 if (rev_r is None or float(rev_r) < 30.0) else 0.0
+        elif d_stage == "CONVERGED":
+            tq_bonus += 2.0 if (target_upside_pct >= 20.0 and (rev_r is None or float(rev_r) >= 0.0)) else -3.0
+
+    score_target = _clamp(base_target_score + _clamp(tq_bonus, -18.0, 18.0))
 
     # ⑤ 외국인 순매수 강도 (20D · 5D · 5D 가속)
     s_f20 = _clamp(50.0 + f_int_20d * 22.0)
@@ -1115,6 +1437,9 @@ def get_dart_screener_results(conditions: dict):
     c.execute("SELECT * FROM tetris_roe_pbr_screener")
     rows = [dict(r) for r in c.fetchall()]
     conn.close()
+
+    # 목표가 분산도·30일 수정 모멘텀 일괄 로드 (캐시 기반 초고속)
+    target_quant_map = get_target_quant_metrics_map()
 
     # 필터 파라미터 파싱
     # 1) ROE 및 전분기 대비 ROE 개선(우상향 기울기) 결합 모드:
@@ -1261,6 +1586,17 @@ def get_dart_screener_results(conditions: dict):
         target_upside_pct = float(r.get("target_upside_pct") or 0.0)
         target_price_source = str(r.get("target_price_source") or "NONE")
         price_change_20d_pct = float(r.get("price_change_20d_pct") or 0.0)
+
+        # 실제 증권사 목표가 5MA·분산도·30일 수정 모멘텀 매핑 및 보강
+        clean_tk_code = str(r.get("ticker") or "").replace("KRX:", "").strip()
+        tq = target_quant_map.get(clean_tk_code)
+        if tq and float(tq.get("target_ma5") or 0.0) > 0 and price_val > 0:
+            if target_price <= 0 or target_price_source != "CONSENSUS":
+                target_price = float(tq["target_ma5"])
+                target_upside_pct = round(((target_price - price_val) / price_val) * 100.0, 1)
+                target_price_source = "CONSENSUS"
+        elif target_price > 0 and price_val > 0 and abs(target_upside_pct) < 0.001:
+            target_upside_pct = round(((target_price - price_val) / price_val) * 100.0, 1)
 
         mkt = str(r.get("market") or "")
         sec = str(r.get("sector") or "").strip()
@@ -1416,6 +1752,7 @@ def get_dart_screener_results(conditions: dict):
             macro_regime=macro_regime,
             mcap_preference=mcap_preference,
             news_momentum_score=news_momentum_score,
+            target_quant=tq,
         )
 
         # 선별 사유 태그 생성
@@ -1425,6 +1762,14 @@ def get_dart_screener_results(conditions: dict):
         tags.append(f"{'🔥' if cyclical_type == 'CYCLICAL' else ('🛡️' if cyclical_type == 'DEFENSIVE' else '🚀')}{cyclical_label}")
         if target_price_source == "CONSENSUS" and target_upside_pct >= 20.0:
             tags.append(f"🎯목표가 +{target_upside_pct:.0f}%")
+        if tq and tq.get("revision_ratio_30d") is not None and int(tq.get("rev_total_count") or 0) > 0:
+            rr = float(tq["revision_ratio_30d"])
+            if rr >= 40.0:
+                tags.append(f"🔄목표가상향({rr:+.0f}%)")
+            elif rr <= -40.0:
+                tags.append(f"📉목표가하향({rr:.0f}%)")
+        if tq and tq.get("dispersion_stage") == "EXTREME_SPREAD" and tq.get("dispersion_ratio"):
+            tags.append(f"⚠️목표가분산({tq['dispersion_ratio']:.1f}배)")
         if mcap_tier == "LARGE":
             tags.append("🏢대형주")
         elif mcap_tier == "MID":
@@ -1471,6 +1816,17 @@ def get_dart_screener_results(conditions: dict):
             "target_price": int(target_price),
             "target_upside_pct": round(target_upside_pct, 1),
             "target_price_source": target_price_source,
+            "has_real_target": bool(target_price > 0 and target_price_source == "CONSENSUS"),
+            "target_quant_score": score_info["factor_scores"]["target"],
+            "target_ma5": float(tq["target_ma5"]) if tq else 0.0,
+            "target_revision_ratio_30d": tq.get("revision_ratio_30d") if tq else None,
+            "target_rev_up": int(tq.get("rev_up_count") or 0) if tq else 0,
+            "target_rev_down": int(tq.get("rev_down_count") or 0) if tq else 0,
+            "target_rev_window_days": int(tq.get("rev_window_days") or 30) if tq else 30,
+            "target_dispersion_spread_pct": tq.get("dispersion_spread_pct") if tq else None,
+            "target_dispersion_ratio": tq.get("dispersion_ratio") if tq else None,
+            "target_dispersion_stage": tq.get("dispersion_stage") if tq else "NONE",
+            "target_quant_note": tq.get("quant_note") if tq else "",
             "price_change_20d_pct": round(price_change_20d_pct, 2),
             "invest_score": score_info["invest_score"],
             "invest_grade": score_info["invest_grade"],
