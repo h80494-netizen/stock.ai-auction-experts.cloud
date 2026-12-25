@@ -584,6 +584,91 @@ export default function TargetAnalysis({
     return null;
   }, [selectedStock]);
 
+  // 최근 30일(공백 시 60일) 수정 모멘텀 (상향 vs 하향 리포트 비율) 상단 KPI용 즉시 산출
+  const selectedRevisionKpi = useMemo(() => {
+    const rawHist: any[] = Array.isArray(selectedStock?.fundamentals?.target_history)
+      ? selectedStock.fundamentals.target_history
+      : [];
+    const evs: Array<{ ts: number; broker: string; value: number; action: string; isConsensus: boolean }> = [];
+    for (const h of rawHist) {
+      if (!h || !h.time || isMockTargetRow(h)) continue;
+      const dt = String(h.time).trim().replace(/\./g, '-').replace(/\//g, '-').slice(0, 10);
+      const parts = dt.split('-').map(Number);
+      if (parts.length !== 3 || parts.some(isNaN)) continue;
+      const ts = Date.UTC(parts[0], parts[1] - 1, parts[2]);
+      if (Array.isArray(h.items) && h.items.length > 0) {
+        for (const si of h.items) {
+          const val = Number(si?.value || 0);
+          if (val <= 0) continue;
+          const brk = String(si?.broker || '증권사');
+          evs.push({
+            ts,
+            broker: brk,
+            value: val,
+            action: String(si?.action || ''),
+            isConsensus: /컨센서스|consensus|네이버|wisereport/i.test(brk),
+          });
+        }
+      } else {
+        const val = parseNumericTarget(h);
+        if (val > 0) {
+          const brk = String(h.broker || '컨센서스');
+          evs.push({
+            ts,
+            broker: brk,
+            value: val,
+            action: String(h.action || ''),
+            isConsensus: /컨센서스|consensus|네이버|wisereport/i.test(brk),
+          });
+        }
+      }
+    }
+    evs.sort((a, b) => a.ts - b.ts);
+    const prevByBroker: Record<string, number> = {};
+    const seenVals: number[] = [];
+    const rated = evs.map((ev) => {
+      const act = ev.action.toLowerCase();
+      const prevV = prevByBroker[ev.broker];
+      const maRef = seenVals.length > 0 ? seenVals.slice(-5).reduce((s, v) => s + v, 0) / Math.min(5, seenVals.length) : 0;
+      let dir = 0;
+      if (act.includes('상향') || act.includes('raise') || act.includes('up')) dir = 1;
+      else if (act.includes('하향') || act.includes('cut') || act.includes('down')) dir = -1;
+      else if (prevV && prevV > 0) {
+        if (ev.value > prevV * 1.005) dir = 1;
+        else if (ev.value < prevV * 0.995) dir = -1;
+      } else if (maRef > 0) {
+        if (ev.value > maRef * 1.02) dir = 1;
+        else if (ev.value < maRef * 0.98) dir = -1;
+      }
+      prevByBroker[ev.broker] = ev.value;
+      seenVals.push(ev.value);
+      return { ...ev, dir };
+    });
+
+    if (rated.length === 0) return { up: 0, down: 0, netPct: 0, windowDays: 30 };
+    const latestTs = Math.max(rated[rated.length - 1].ts, Date.now() - 86400 * 1000 * 3);
+    const DAY_MS = 86400 * 1000;
+    const calc = (days: number) => {
+      const w = rated.filter((e) => latestTs - e.ts <= days * DAY_MS);
+      const wb = w.filter((e) => !e.isConsensus);
+      const pool = wb.length > 0 ? wb : w;
+      const up = pool.filter((e) => e.dir > 0).length;
+      const down = pool.filter((e) => e.dir < 0).length;
+      return { up, down, total: up + down };
+    };
+    let windowDays = 30;
+    let res = calc(30);
+    if (res.total === 0) {
+      const r60 = calc(60);
+      if (r60.total > 0) {
+        res = r60;
+        windowDays = 60;
+      }
+    }
+    const netPct = res.total > 0 ? Math.round(((res.up - res.down) / res.total) * 100) : 0;
+    return { up: res.up, down: res.down, netPct, windowDays };
+  }, [selectedStock]);
+
   return (
     <div className="flex flex-col lg:flex-row h-auto lg:h-[calc(100vh-120px)] w-full bg-black text-gray-300 text-xs overflow-y-auto lg:overflow-hidden">
       {/* 모바일 전용 상단 뷰 전환 탭 (종목 리스트 ↔ 차트 & 리포트 추이) */}
@@ -822,10 +907,10 @@ export default function TargetAnalysis({
               </button>
             </div>
 
-            {/* 핵심 요약 KPI 스트립 (5일 MA vs 최근 목표가 + 국내/글로벌 컨센서스) */}
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-xs">
+            {/* 핵심 요약 KPI 스트립 (5일 MA vs 최근 목표가 + 수정 모멘텀 + 국내/글로벌 컨센서스) */}
+            <div className="grid grid-cols-2 md:grid-cols-5 gap-2 text-xs">
               <div className="bg-[#111] border border-amber-500/30 rounded-lg px-3 py-2">
-                <div className="text-[10px] text-amber-300 font-bold">목표가 5일 MA (최근 5개 개별 목표가 평균)</div>
+                <div className="text-[10px] text-amber-300 font-bold">목표가 5일 MA (최근 5개 평균)</div>
                 <div className="text-sm font-mono font-extrabold text-amber-200 mt-0.5">
                   {Number(selectedStock.targetMA5 || 0) > 0 ? Number(selectedStock.targetMA5).toLocaleString() : '-'}
                 </div>
@@ -834,6 +919,28 @@ export default function TargetAnalysis({
                 <div className="text-[10px] text-sky-300 font-bold">최근 발표 목표가 ({selectedStock.latestTargetDate || '-'})</div>
                 <div className="text-sm font-mono font-extrabold text-white mt-0.5">
                   {Number(selectedStock.latestTarget || 0) > 0 ? Number(selectedStock.latestTarget).toLocaleString() : '-'}
+                </div>
+              </div>
+              <div className="bg-[#111] border border-rose-500/40 rounded-lg px-3 py-2">
+                <div className="text-[10px] text-rose-300 font-bold">
+                  🔄 {selectedRevisionKpi.windowDays}일 수정 모멘텀 (Revision Ratio)
+                </div>
+                <div className="text-sm font-mono font-extrabold mt-0.5 flex items-baseline gap-1.5">
+                  <span
+                    className={
+                      selectedRevisionKpi.netPct > 0
+                        ? 'text-rose-400'
+                        : selectedRevisionKpi.netPct < 0
+                        ? 'text-blue-400'
+                        : 'text-gray-300'
+                    }
+                  >
+                    {selectedRevisionKpi.netPct > 0 ? '+' : ''}
+                    {selectedRevisionKpi.netPct}%
+                  </span>
+                  <span className="text-[10px] text-gray-400 font-normal">
+                    (▲{selectedRevisionKpi.up} / ▼{selectedRevisionKpi.down})
+                  </span>
                 </div>
               </div>
               <div className="bg-[#111] border border-gray-700 rounded-lg px-3 py-2">
@@ -846,7 +953,7 @@ export default function TargetAnalysis({
               </div>
               <div className="bg-[#111] border border-purple-500/40 rounded-lg px-3 py-2">
                 <div className="text-[10px] text-purple-300 font-bold">
-                  🌐 글로벌 컨센서스 (외국계 포함 · {foreignReportsCount}건 감지)
+                  🌐 글로벌 컨센서스 ({foreignReportsCount}건 감지)
                 </div>
                 <div className="text-sm font-mono font-extrabold text-purple-200 mt-0.5">
                   {Number(selectedStock.globalTargetMean || selectedStock.fundamentals?.global_target_mean || 0) > 0

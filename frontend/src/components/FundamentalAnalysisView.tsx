@@ -15,6 +15,7 @@ import {
 
 interface FundamentalAnalysisViewProps {
   ticker: string;
+  compact?: boolean;
 }
 
 const getQuarterLabel = (q: string) => {
@@ -32,7 +33,7 @@ const qOrder: Record<string, number> = {
   '11011': 4
 };
 
-export default function FundamentalAnalysisView({ ticker }: FundamentalAnalysisViewProps) {
+export default function FundamentalAnalysisView({ ticker, compact = false }: FundamentalAnalysisViewProps) {
   const [data, setData] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -89,42 +90,48 @@ export default function FundamentalAnalysisView({ ticker }: FundamentalAnalysisV
     return () => { isMounted = false; };
   }, [ticker]);
 
-  if (loading) return <div className="p-4 text-gray-500 animate-pulse bg-[#111] rounded border border-gray-800 mt-4">OpenDART 최근 12분기 펀더멘탈 데이터를 분석하는 중...</div>;
-  if (error) return <div className="p-4 text-red-400 bg-[#111] rounded border border-gray-800 mt-4">{error}</div>;
+  if (loading) return <div className={`p-4 text-gray-500 animate-pulse bg-[#111] rounded border border-gray-800 ${compact ? '' : 'mt-4'}`}>OpenDART 최근 12분기 펀더멘탈 데이터를 분석하는 중...</div>;
+  if (error) return <div className={`p-4 text-red-400 bg-[#111] rounded border border-gray-800 ${compact ? '' : 'mt-4'}`}>{error}</div>;
   if (data.length === 0) return null;
 
   const latest = data[data.length - 1];
 
   return (
-    <div className="bg-[#111] border border-gray-800 p-4 rounded-lg mt-4 shadow-lg">
-      <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center border-b border-gray-800 pb-3 mb-4 gap-2">
+    <div className={`bg-[#111] border border-gray-800 rounded-lg shadow-lg flex flex-col justify-between ${compact ? 'p-3.5' : 'p-4 mt-4'}`}>
+      <div className={`flex flex-col sm:flex-row justify-between items-start sm:items-center border-b border-gray-800 gap-2 ${compact ? 'pb-2.5 mb-2.5' : 'pb-3 mb-4'}`}>
         <div>
-          <h3 className="font-bold text-lg text-white flex items-center gap-2">
+          <h3 className={`font-bold text-white flex items-center gap-1.5 flex-wrap ${compact ? 'text-sm' : 'text-lg'}`}>
             <span className="text-indigo-400">📊 OpenDART 펀더멘탈 분석</span>
-            <span className="text-xs bg-indigo-950/80 text-indigo-300 px-2 py-0.5 rounded border border-indigo-700/50">최근 12분기 (이익: 4분기 롤링합계 TTM / 자본·자산: 분기말 시점 잔액)</span>
+            <span className="text-[10px] bg-indigo-950/80 text-indigo-300 px-1.5 py-0.5 rounded border border-indigo-700/50">
+              {compact ? '최근 12분기 (TTM · 자본 잔액)' : '최근 12분기 (이익: 4분기 롤링합계 TTM / 자본·자산: 분기말 시점 잔액)'}
+            </span>
           </h3>
-          <p className="text-xs text-gray-400 mt-0.5">매출·영업이익·순이익은 직전 4개 분기 롤링 합계(예: 작년 4Q~금년 3Q 합산)로, 자본·자산은 해당 분기말 시점 잔액(비합산)으로 표시합니다.</p>
+          <p className={`text-gray-400 mt-0.5 ${compact ? 'text-[11px]' : 'text-xs'}`}>
+            {compact
+              ? '매출·영업익·순익: 4Q 롤링합계 / 자본총계: 분기말 잔액'
+              : '매출·영업이익·순이익은 직전 4개 분기 롤링 합계(예: 작년 4Q~금년 3Q 합산)로, 자본·자산은 해당 분기말 시점 잔액(비합산)으로 표시합니다.'}
+          </p>
         </div>
         {latest && (
-          <div className="flex items-center gap-3 text-xs bg-black/40 px-3 py-1.5 rounded border border-gray-800">
-            <span className="text-gray-400">최신 {latest.fullName}:</span>
+          <div className={`flex flex-wrap items-center gap-2 bg-black/40 rounded border border-gray-800 font-mono ${compact ? 'text-[10px] px-2 py-1' : 'text-xs px-3 py-1.5 gap-3'}`}>
+            <span className="text-gray-400">{latest.fullName}:</span>
             <span className="text-indigo-300 font-semibold">매출 {latest.revenue.toLocaleString()}억</span>
-            <span className="text-emerald-400 font-semibold">영업익 {latest.operating_profit.toLocaleString()}억</span>
+            <span className="text-emerald-400 font-semibold">영업 {latest.operating_profit.toLocaleString()}억</span>
             <span className="text-amber-400 font-semibold">순익 {latest.net_profit.toLocaleString()}억</span>
           </div>
         )}
       </div>
       
-      <div className="h-72 w-full">
+      <div className={`${compact ? 'h-56' : 'h-72'} w-full`}>
         <ResponsiveContainer width="100%" height="100%">
           <ComposedChart
             data={data}
-            margin={{ top: 20, right: 30, left: 10, bottom: 5 }}
+            margin={compact ? { top: 10, right: 6, left: -8, bottom: 2 } : { top: 20, right: 30, left: 10, bottom: 5 }}
           >
             <CartesianGrid strokeDasharray="3 3" stroke="#222" />
-            <XAxis dataKey="name" stroke="#888" tick={{fontSize: 11, fill: '#aaa'}} interval={0} />
-            <YAxis yAxisId="left" stroke="#888" tick={{fontSize: 11, fill: '#aaa'}} />
-            <YAxis yAxisId="right" orientation="right" stroke="#888" tick={{fontSize: 11, fill: '#aaa'}} />
+            <XAxis dataKey="name" stroke="#888" tick={{ fontSize: compact ? 10 : 11, fill: '#aaa' }} interval={compact ? 1 : 0} />
+            <YAxis yAxisId="left" stroke="#888" tick={{ fontSize: compact ? 10 : 11, fill: '#aaa' }} width={compact ? 52 : 60} />
+            <YAxis yAxisId="right" orientation="right" stroke="#888" tick={{ fontSize: compact ? 10 : 11, fill: '#aaa' }} width={compact ? 52 : 60} />
             <Tooltip 
               contentStyle={{ backgroundColor: '#18181b', borderColor: '#3f3f46', borderRadius: '8px', color: '#fff', fontSize: '12px' }} 
               itemStyle={{ color: '#fff', padding: '2px 0' }}
@@ -141,17 +148,17 @@ export default function FundamentalAnalysisView({ ticker }: FundamentalAnalysisV
                 return [value, name || ''];
               }}
             />
-            <Legend wrapperStyle={{ fontSize: '12px', paddingTop: '10px' }} />
-            <Bar yAxisId="left" dataKey="revenue" name="매출액(4분기 롤링합계)" fill="#4f46e5" radius={[3, 3, 0, 0]} maxBarSize={28} />
-            <Bar yAxisId="left" dataKey="operating_profit" name="영업이익(4분기 롤링합계)" fill="#10b981" radius={[3, 3, 0, 0]} maxBarSize={28} />
-            <Bar yAxisId="left" dataKey="net_profit" name="당기순이익(4분기 롤링합계)" fill="#f59e0b" radius={[3, 3, 0, 0]} maxBarSize={28} />
-            <Line yAxisId="right" type="monotone" dataKey="equity" name="자본총계(분기말 시점)" stroke="#ec4899" strokeWidth={2.5} dot={{ r: 3, fill: '#ec4899' }} />
+            <Legend wrapperStyle={{ fontSize: compact ? '10px' : '12px', paddingTop: compact ? '4px' : '10px' }} />
+            <Bar yAxisId="left" dataKey="revenue" name="매출액(4Q합)" fill="#4f46e5" radius={[3, 3, 0, 0]} maxBarSize={compact ? 16 : 28} />
+            <Bar yAxisId="left" dataKey="operating_profit" name="영업이익(4Q합)" fill="#10b981" radius={[3, 3, 0, 0]} maxBarSize={compact ? 16 : 28} />
+            <Bar yAxisId="left" dataKey="net_profit" name="순이익(4Q합)" fill="#f59e0b" radius={[3, 3, 0, 0]} maxBarSize={compact ? 16 : 28} />
+            <Line yAxisId="right" type="monotone" dataKey="equity" name="자본총계(분기말)" stroke="#ec4899" strokeWidth={2.2} dot={{ r: compact ? 2.5 : 3, fill: '#ec4899' }} />
           </ComposedChart>
         </ResponsiveContainer>
       </div>
-      <div className="flex justify-between items-center text-[11px] text-gray-500 mt-2 px-1">
-        <span>* 단위: 억원 (이익은 직전 4개 분기 롤링 합계[예: 작년 4Q~금년 3Q] 기준 / 자산·자본총계는 해당 분기말 시점 잔액으로 절대 합산하지 않음)</span>
-        <span>최근 12분기 (3년 추이)</span>
+      <div className="flex justify-between items-center text-[10px] text-gray-500 mt-1.5 px-1">
+        <span>* 단위: 억원 (이익 4Q 롤링합계 / 자본 분기말 잔액)</span>
+        <span>최근 12분기 (3년)</span>
       </div>
     </div>
   );

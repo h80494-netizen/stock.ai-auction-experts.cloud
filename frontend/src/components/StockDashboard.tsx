@@ -1,7 +1,8 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import ChartsView from './ChartsView';
 import AutocompleteSearch from './AutocompleteSearch';
 import FundamentalAnalysisView from './FundamentalAnalysisView';
+import AnnualPbrRoeChart from './AnnualPbrRoeChart';
 
 interface StockDashboardProps {
   stocks?: any[];
@@ -22,6 +23,208 @@ export default function StockDashboard({ stocks = [], globalStocks = [], globalS
   const [liveQuotes, setLiveQuotes] = useState<Record<string, { price: number; change: number; changePct: number; volume?: number }>>({});
   const [catalystDetail, setCatalystDetail] = useState<any>(null);
   const [catalystLoading, setCatalystLoading] = useState<boolean>(false);
+  const finTableScrollRef = useRef<HTMLDivElement | null>(null);
+
+  // 좌측 재무제표(연간 & 분기 4Q 롤링 TTM) 공통 계산 엔진 — 표와 연도별 PBR·ROE 차트가 100% 동일 수치 공유
+  const computedFinancials = useMemo(() => {
+    const s = stockDetails?.stock || {};
+    const curPrice = Number(livePrices[s.ticker] || s.price || s.currentPrice || 0);
+    const rawShares = Number(s.outstanding_shares || s.shares || 0);
+    const mcap = Number(s.marketCap || s.market_cap || curPrice * rawShares || 0);
+    const outShares = rawShares > 0 ? rawShares : mcap > 0 && curPrice > 0 ? Math.floor(mcap / curPrice) : 0;
+
+    const allFins = Array.isArray(stockDetails?.financials) ? stockDetails.financials : [];
+
+    // 확정 연간 실적에서 연도별 실제 배당성향(%) 맵 구축
+    const annualPayoutByYear: Record<string, number> = {};
+    const confirmedYearsList: Array<{ yr: string; pr: number }> = [];
+    allFins
+      .filter((a: any) => !String(a.period || '').includes('Q') && !String(a.period || '').includes('(E)') && !a.is_estimate)
+      .forEach((a: any) => {
+        const yr = String(a.period || '').slice(0, 4);
+        if (!/^\d{4}$/.test(yr)) return;
+        let pr = Number(a.payout_ratio ?? 0);
+        const aDps = Number(a.dps ?? 0);
+        const aEps = Number(a.eps ?? 0);
+        if (pr <= 0 && aDps > 0 && aEps > 0) {
+          const c = (aDps / aEps) * 100;
+          if (c > 0 && c <= 300) pr = c;
+        }
+        if (pr > 0) {
+          annualPayoutByYear[yr] = pr;
+          confirmedYearsList.push({ yr, pr });
+        }
+      });
+    confirmedYearsList.sort((a, b) => a.yr.localeCompare(b.yr));
+    const normalConfirmed = confirmedYearsList.filter((x) => x.pr <= 150);
+    const latestConfirmedAnnualPayout =
+      normalConfirmed.length > 0
+        ? normalConfirmed[normalConfirmed.length - 1].pr
+        : confirmedYearsList.length > 0
+        ? confirmedYearsList[confirmedYearsList.length - 1].pr
+        : Number(s.payout_ratio || 0);
+
+    const resolveAnnualActualPayout = (periodStr: string): number => {
+      const yr = String(periodStr || '').slice(0, 4);
+      if (yr && annualPayoutByYear[yr] && annualPayoutByYear[yr] <= 200) {
+        return annualPayoutByYear[yr];
+      }
+      if (/^\d{4}$/.test(yr) && confirmedYearsList.length > 0) {
+        const prior = confirmedYearsList.filter((x) => x.yr <= yr && x.pr <= 200);
+        if (prior.length > 0) return prior[prior.length - 1].pr;
+      }
+      return latestConfirmedAnnualPayout;
+    };
+
+    const buildRows = (isQ: boolean) => {
+      const rawFiltered = allFins.filter((f: any) =>
+        isQ ? String(f.period).includes('Q') : !String(f.period).includes('Q')
+      );
+      return rawFiltered.map((f: any, idx: number) => {
+        const singleOp = Number(f.operating_profit ?? 0);
+        const singleNp = Number(f.net_profit ?? 0);
+        let eq = Number(f.equity ?? 0);
+        let singleEps = Number(f.eps ?? 0);
+        let bps = Number(f.bps ?? 0);
+
+        if (!singleEps && singleNp !== 0 && outShares > 0) {
+          singleEps = singleNp / outShares;
+        }
+        if (eq <= 0 && bps > 0 && outShares > 0) {
+          eq = bps * outShares;
+        }
+        if (bps <= 0 && eq > 0 && outShares > 0) {
+          bps = eq / outShares;
+        }
+        if (bps <= 0 && Number(s.bps) > 0) {
+          bps = Number(s.bps);
+          if (eq <= 0 && outShares > 0) eq = bps * outShares;
+        }
+
+        let op = singleOp;
+        let np = singleNp;
+        let eps = singleEps;
+        if (isQ) {
+          if (f.net_profit_ttm !== undefined && Number(f.net_profit_ttm) !== 0) {
+            np = Number(f.net_profit_ttm);
+          } else {
+            const win = rawFiltered.slice(Math.max(0, idx - 3), idx + 1);
+            const vals = win.map((w: any) => Number(w.net_profit ?? 0));
+            np = vals.length >= 2 ? vals.reduce((a: number, b: number) => a + b, 0) * (4.0 / vals.length) : singleNp * 4.0;
+          }
+          if (f.operating_profit_ttm !== undefined && Number(f.operating_profit_ttm) !== 0) {
+            op = Number(f.operating_profit_ttm);
+          } else {
+            const win = rawFiltered.slice(Math.max(0, idx - 3), idx + 1);
+            const vals = win.map((w: any) => Number(w.operating_profit ?? 0));
+            op = vals.length >= 2 ? vals.reduce((a: number, b: number) => a + b, 0) * (4.0 / vals.length) : singleOp * 4.0;
+          }
+          if (f.eps_ttm !== undefined && Number(f.eps_ttm) !== 0) {
+            eps = Number(f.eps_ttm);
+          } else if (outShares > 0 && np !== 0) {
+            eps = np / outShares;
+          } else {
+            const win = rawFiltered.slice(Math.max(0, idx - 3), idx + 1);
+            const vals = win.map((w: any) => Number(w.eps ?? 0));
+            eps = vals.length >= 2 ? vals.reduce((a: number, b: number) => a + b, 0) * (4.0 / vals.length) : singleEps * 4.0;
+          }
+        }
+
+        let pbr = Number(f.pbr ?? 0);
+        if (curPrice > 0 && bps > 0) {
+          pbr = curPrice / bps;
+        }
+
+        let roe = Number(f.roe ?? 0);
+        if (np !== 0 && eq > 0) {
+          roe = (np / eq) * 100.0;
+        } else if (eps !== 0 && bps > 0) {
+          roe = (eps / bps) * 100.0;
+        }
+
+        let per = Number(f.per ?? 0);
+        if (curPrice > 0 && eps !== 0) {
+          per = curPrice / eps;
+        } else if (pbr > 0 && roe !== 0) {
+          per = pbr / (roe / 100.0);
+        }
+
+        const isEstPeriod = Boolean(f.is_estimate) || String(f.period || '').includes('(E)');
+        let payoutRatio = 0;
+        let dps = 0;
+        let divYield = 0;
+
+        if (isQ || isEstPeriod) {
+          payoutRatio = resolveAnnualActualPayout(String(f.period || ''));
+          if (payoutRatio > 0) {
+            dps = eps > 0 ? Math.round(eps * (payoutRatio / 100.0)) : 0;
+            divYield = dps > 0 && curPrice > 0 ? (dps / curPrice) * 100.0 : 0;
+          } else {
+            dps = Number(f.dps ?? 0);
+            divYield = dps > 0 && curPrice > 0 ? (dps / curPrice) * 100.0 : Number(f.div_yield ?? 0);
+          }
+        } else {
+          dps = Number(f.dps ?? 0);
+          payoutRatio = Number(f.payout_ratio ?? 0);
+          if (payoutRatio <= 0 && dps > 0 && eps > 0) {
+            const pr = (dps / eps) * 100.0;
+            if (pr > 0 && pr <= 300) payoutRatio = pr;
+          }
+          if (dps <= 0 && payoutRatio > 0 && eps > 0) {
+            dps = Math.round(eps * (payoutRatio / 100.0));
+          }
+          divYield = dps > 0 && curPrice > 0 ? (dps / curPrice) * 100.0 : Number(f.div_yield ?? 0);
+        }
+
+        return {
+          ...f,
+          _singleOp: singleOp,
+          _singleNp: singleNp,
+          _op: op,
+          _np: np,
+          _eq: eq,
+          _eps: eps,
+          _bps: bps,
+          _per: per,
+          _pbr: pbr,
+          _roe: roe,
+          _dps: dps,
+          _divYield: divYield,
+          _payoutRatio: payoutRatio,
+        };
+      });
+    };
+
+    return {
+      curPrice,
+      outShares,
+      annualRows: buildRows(false),
+      quarterlyRows: buildRows(true),
+    };
+  }, [stockDetails, livePrices]);
+
+  // 재무제표 로드 및 분기/연간 전환 시 가로 스크롤바를 자동으로 맨 오른쪽(최신 연도·분기)에 고정
+  useEffect(() => {
+    const el = finTableScrollRef.current;
+    if (!el) return;
+    const raf = requestAnimationFrame(() => {
+      el.scrollLeft = el.scrollWidth;
+    });
+    const timer = setTimeout(() => {
+      if (finTableScrollRef.current) {
+        finTableScrollRef.current.scrollLeft = finTableScrollRef.current.scrollWidth;
+      }
+    }, 80);
+    return () => {
+      cancelAnimationFrame(raf);
+      clearTimeout(timer);
+    };
+  }, [
+    stockDetails?.stock?.ticker,
+    financialPeriod,
+    computedFinancials.annualRows.length,
+    computedFinancials.quarterlyRows.length,
+  ]);
 
   useEffect(() => {
     const rawTk = String(stockDetails?.stock?.ticker || '').replace('KRX:', '').trim();
@@ -420,7 +623,7 @@ export default function StockDashboard({ stocks = [], globalStocks = [], globalS
               </div>
             </div>
 
-            <div className="bg-[#111] border border-gray-800 p-4 rounded overflow-x-auto">
+            <div className="bg-[#111] border border-gray-800 p-4 rounded">
               <div className="flex justify-between items-center mb-3 border-b border-gray-700 pb-2">
                 <h3 className="font-bold">재무제표 {financialPeriod === 'quarterly' ? '(분기 4Q 롤링 TTM)' : '(연간)'}</h3>
                 <div className="flex gap-2">
@@ -434,184 +637,18 @@ export default function StockDashboard({ stocks = [], globalStocks = [], globalS
                   : '(단위: 억원, 원, %, 배 · 연도별 실제 배당성향 기반 현주가 감안 배당수익률 산정)'}
               </div>
               {(() => {
-                const s = stockDetails.stock || {};
-                const curPrice = Number(livePrices[s.ticker] || s.price || s.currentPrice || 0);
-                const rawShares = Number(s.outstanding_shares || s.shares || 0);
-                const mcap = Number(s.marketCap || s.market_cap || (curPrice * rawShares) || 0);
-                const outShares = rawShares > 0 ? rawShares : (mcap > 0 && curPrice > 0 ? Math.floor(mcap / curPrice) : 0);
                 const isQuarterly = financialPeriod === 'quarterly';
-
-                // 확정 연간 실적에서 연도별 실제 배당성향(%) 맵 구축
-                const annualPayoutByYear: Record<string, number> = {};
-                const confirmedYearsList: Array<{ yr: string; pr: number }> = [];
-                (stockDetails.financials || [])
-                  .filter((a: any) => !String(a.period || '').includes('Q') && !String(a.period || '').includes('(E)') && !a.is_estimate)
-                  .forEach((a: any) => {
-                    const yr = String(a.period || '').slice(0, 4);
-                    if (!/^\d{4}$/.test(yr)) return;
-                    let pr = Number(a.payout_ratio ?? 0);
-                    const aDps = Number(a.dps ?? 0);
-                    const aEps = Number(a.eps ?? 0);
-                    if (pr <= 0 && aDps > 0 && aEps > 0) {
-                      const c = (aDps / aEps) * 100;
-                      if (c > 0 && c <= 300) pr = c;
-                    }
-                    if (pr > 0) {
-                      annualPayoutByYear[yr] = pr;
-                      confirmedYearsList.push({ yr, pr });
-                    }
-                  });
-                confirmedYearsList.sort((a, b) => a.yr.localeCompare(b.yr));
-                const normalConfirmed = confirmedYearsList.filter((x) => x.pr <= 150);
-                const latestConfirmedAnnualPayout =
-                  normalConfirmed.length > 0
-                    ? normalConfirmed[normalConfirmed.length - 1].pr
-                    : confirmedYearsList.length > 0
-                    ? confirmedYearsList[confirmedYearsList.length - 1].pr
-                    : Number(s.payout_ratio || 0);
-
-                const resolveAnnualActualPayout = (periodStr: string): number => {
-                  const yr = String(periodStr || '').slice(0, 4);
-                  if (yr && annualPayoutByYear[yr] && annualPayoutByYear[yr] <= 200) {
-                    return annualPayoutByYear[yr];
-                  }
-                  if (/^\d{4}$/.test(yr) && confirmedYearsList.length > 0) {
-                    const prior = confirmedYearsList.filter((x) => x.yr <= yr && x.pr <= 200);
-                    if (prior.length > 0) return prior[prior.length - 1].pr;
-                  }
-                  return latestConfirmedAnnualPayout;
-                };
-
-                const rawFiltered = (stockDetails.financials || [])
-                  .filter((f: any) => (isQuarterly ? String(f.period).includes('Q') : !String(f.period).includes('Q')));
-
-                const filteredFins = rawFiltered.map((f: any, idx: number) => {
-                  const singleOp = Number(f.operating_profit ?? 0);
-                  const singleNp = Number(f.net_profit ?? 0);
-                  let eq = Number(f.equity ?? 0);
-                  let singleEps = Number(f.eps ?? 0);
-                  let bps = Number(f.bps ?? 0);
-
-                  if (!singleEps && singleNp !== 0 && outShares > 0) {
-                    singleEps = singleNp / outShares;
-                  }
-                  // 자본(equity) 및 BPS는 해당 분기말 시점 값 그대로 사용 (절대 4분기 합산하지 않음)
-                  if (eq <= 0 && bps > 0 && outShares > 0) {
-                    eq = bps * outShares;
-                  }
-                  if (bps <= 0 && eq > 0 && outShares > 0) {
-                    bps = eq / outShares;
-                  }
-                  if (bps <= 0 && Number(s.bps) > 0) {
-                    bps = Number(s.bps);
-                    if (eq <= 0 && outShares > 0) eq = bps * outShares;
-                  }
-
-                  // 분기 모드에서는 이익(영업이익, 순이익, EPS)을 직전 4분기 롤링 합계(TTM)로 계산
-                  let op = singleOp;
-                  let np = singleNp;
-                  let eps = singleEps;
-                  if (isQuarterly) {
-                    if (f.net_profit_ttm !== undefined && Number(f.net_profit_ttm) !== 0) {
-                      np = Number(f.net_profit_ttm);
-                    } else {
-                      const win = rawFiltered.slice(Math.max(0, idx - 3), idx + 1);
-                      const vals = win.map((w: any) => Number(w.net_profit ?? 0));
-                      np = vals.length >= 2 ? vals.reduce((a: number, b: number) => a + b, 0) * (4.0 / vals.length) : singleNp * 4.0;
-                    }
-                    if (f.operating_profit_ttm !== undefined && Number(f.operating_profit_ttm) !== 0) {
-                      op = Number(f.operating_profit_ttm);
-                    } else {
-                      const win = rawFiltered.slice(Math.max(0, idx - 3), idx + 1);
-                      const vals = win.map((w: any) => Number(w.operating_profit ?? 0));
-                      op = vals.length >= 2 ? vals.reduce((a: number, b: number) => a + b, 0) * (4.0 / vals.length) : singleOp * 4.0;
-                    }
-                    if (f.eps_ttm !== undefined && Number(f.eps_ttm) !== 0) {
-                      eps = Number(f.eps_ttm);
-                    } else if (outShares > 0 && np !== 0) {
-                      eps = np / outShares;
-                    } else {
-                      const win = rawFiltered.slice(Math.max(0, idx - 3), idx + 1);
-                      const vals = win.map((w: any) => Number(w.eps ?? 0));
-                      eps = vals.length >= 2 ? vals.reduce((a: number, b: number) => a + b, 0) * (4.0 / vals.length) : singleEps * 4.0;
-                    }
-                  }
-
-                  // PBR: 현재 주가 / 해당 분기말 BPS
-                  let pbr = Number(f.pbr ?? 0);
-                  if (curPrice > 0 && bps > 0) {
-                    pbr = curPrice / bps;
-                  }
-
-                  // ROE(%): (4분기 롤링 합산 순이익 / 해당 분기말 자본) * 100
-                  let roe = Number(f.roe ?? 0);
-                  if (np !== 0 && eq > 0) {
-                    roe = (np / eq) * 100.0;
-                  } else if (eps !== 0 && bps > 0) {
-                    roe = (eps / bps) * 100.0;
-                  }
-
-                  // PER: 현재 주가 / 4분기 롤링 합산 EPS
-                  let per = Number(f.per ?? 0);
-                  if (curPrice > 0 && eps !== 0) {
-                    per = curPrice / eps;
-                  } else if (pbr > 0 && roe !== 0) {
-                    per = pbr / (roe / 100.0);
-                  }
-
-                  // ★ 연도별 실제 배당성향 기반 → 이익(EPS) 기반 추정 DPS → 현주가 감안 배당수익률 산정
-                  const isEstPeriod = Boolean(f.is_estimate) || String(f.period || '').includes('(E)');
-                  let payoutRatio = 0;
-                  let dps = 0;
-                  let divYield = 0;
-
-                  if (isQuarterly || isEstPeriod) {
-                    // 분기(4Q 롤링 TTM) 및 미확정 추정 연도: 해당 연도(또는 직전 확정 연도) 실제 연간 배당성향을 일정 적용
-                    payoutRatio = resolveAnnualActualPayout(String(f.period || ''));
-                    if (payoutRatio > 0) {
-                      dps = eps > 0 ? Math.round(eps * (payoutRatio / 100.0)) : 0;
-                      divYield = dps > 0 && curPrice > 0 ? (dps / curPrice) * 100.0 : 0;
-                    } else {
-                      dps = Number(f.dps ?? 0);
-                      divYield = dps > 0 && curPrice > 0 ? (dps / curPrice) * 100.0 : Number(f.div_yield ?? 0);
-                    }
-                  } else {
-                    // 확정 연간: 해당 연도 실제 배당성향 및 실제 DPS 유지 + 현주가 감안 배당수익률 산정
-                    dps = Number(f.dps ?? 0);
-                    payoutRatio = Number(f.payout_ratio ?? 0);
-                    if (payoutRatio <= 0 && dps > 0 && eps > 0) {
-                      const pr = (dps / eps) * 100.0;
-                      if (pr > 0 && pr <= 300) payoutRatio = pr;
-                    }
-                    if (dps <= 0 && payoutRatio > 0 && eps > 0) {
-                      dps = Math.round(eps * (payoutRatio / 100.0));
-                    }
-                    divYield = dps > 0 && curPrice > 0 ? (dps / curPrice) * 100.0 : Number(f.div_yield ?? 0);
-                  }
-
-                  return {
-                    ...f,
-                    _singleOp: singleOp,
-                    _singleNp: singleNp,
-                    _op: op,
-                    _np: np,
-                    _eq: eq,
-                    _eps: eps,
-                    _bps: bps,
-                    _per: per,
-                    _pbr: pbr,
-                    _roe: roe,
-                    _dps: dps,
-                    _divYield: divYield,
-                    _payoutRatio: payoutRatio,
-                  };
-                });
+                const { curPrice, outShares, annualRows, quarterlyRows } = computedFinancials;
+                const filteredFins = isQuarterly ? quarterlyRows : annualRows;
 
                 const latestRow = filteredFins[filteredFins.length - 1];
                 const hasOneOffGain =
                   latestRow &&
                   latestRow._op > 0 &&
                   Math.abs(latestRow._np) > Math.abs(latestRow._op) * 5;
+
+                const stickyCellClass =
+                  'sticky left-0 z-10 bg-[#111] pr-3 shadow-[2px_0_6px_rgba(0,0,0,0.65)]';
 
                 return (
                   <div className="space-y-1.5">
@@ -628,117 +665,119 @@ export default function StockDashboard({ stocks = [], globalStocks = [], globalS
                         </span>
                       </div>
                     )}
-                    <table className="w-full text-xs text-right whitespace-nowrap">
-                    <thead>
-                      <tr className="text-gray-500 border-b border-gray-800">
-                        <th className="py-2 text-left">항목</th>
-                        {filteredFins.map((f: any) => (
-                          <th key={f.period} className="py-2 px-1">{f.period}</th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody className="font-mono">
-                      <tr className="border-b border-gray-800">
-                        <td className="py-2 text-left text-gray-400">{isQuarterly ? '영업이익(4Q합)' : '영업이익'}</td>
-                        {filteredFins.map((f: any) => (
-                          <td key={f.period} className="px-1">
-                            {f._op !== 0 ? (f._op / 100000000).toFixed(1) : '-'}
-                          </td>
-                        ))}
-                      </tr>
-                      <tr className="border-b border-gray-800">
-                        <td className="py-2 text-left text-gray-400">{isQuarterly ? '순이익(4Q합)' : '순이익'}</td>
-                        {filteredFins.map((f: any) => (
-                          <td key={f.period} className="px-1">
-                            <div>{f._np !== 0 ? (f._np / 100000000).toFixed(1) : '-'}</div>
-                            {isQuarterly && f._singleNp !== 0 && (
-                              <div className={`text-[9px] ${f._singleNp < 0 ? 'text-rose-400' : 'text-gray-500'}`} title="해당 분기 단일(3개월) 순이익">
-                                (당분기 {(f._singleNp / 100000000).toFixed(0)}억)
-                              </div>
-                            )}
-                          </td>
-                        ))}
-                      </tr>
-                      <tr className="border-b border-gray-800">
-                        <td className="py-2 text-left text-gray-400">{isQuarterly ? '자본(분기말)' : '자본'}</td>
-                        {filteredFins.map((f: any) => (
-                          <td key={f.period} className="px-1">
-                            {f._eq > 0 ? Math.round(f._eq / 100000000).toLocaleString() : '-'}
-                          </td>
-                        ))}
-                      </tr>
-                      <tr className="border-b border-gray-800">
-                        <td className="py-2 text-left text-gray-400">{isQuarterly ? 'EPS(4Q합)' : 'EPS'}</td>
-                        {filteredFins.map((f: any) => (
-                          <td key={f.period} className="px-1 text-green-400">
-                            {f._eps !== 0 ? Math.round(f._eps).toLocaleString() : '-'}
-                          </td>
-                        ))}
-                      </tr>
-                      <tr className="border-b border-gray-800">
-                        <td className="py-2 text-left text-gray-400">{isQuarterly ? 'BPS(분기말)' : 'BPS'}</td>
-                        {filteredFins.map((f: any) => (
-                          <td key={f.period} className="px-1">
-                            {f._bps > 0 ? Math.round(f._bps).toLocaleString() : '-'}
-                          </td>
-                        ))}
-                      </tr>
-                      <tr className="border-b border-gray-800">
-                        <td className="py-2 text-left text-gray-400">PER</td>
-                        {filteredFins.map((f: any) => (
-                          <td key={f.period} className="px-1 text-red-400">
-                            {f._per !== 0 ? f._per.toFixed(2) : '-'}
-                          </td>
-                        ))}
-                      </tr>
-                      <tr className="border-b border-gray-800">
-                        <td className="py-2 text-left text-gray-400">PBR</td>
-                        {filteredFins.map((f: any) => (
-                          <td key={f.period} className="px-1 text-amber-300">
-                            {f._pbr > 0 ? f._pbr.toFixed(2) : '-'}
-                          </td>
-                        ))}
-                      </tr>
-                      <tr className="border-b border-gray-800">
-                        <td className="py-2 text-left text-gray-400">ROE (%)</td>
-                        {filteredFins.map((f: any) => (
-                          <td key={f.period} className="px-1 text-blue-400">
-                            {f._roe !== 0 ? f._roe.toFixed(2) : '-'}
-                          </td>
-                        ))}
-                      </tr>
-                      <tr className="border-b border-gray-800">
-                        <td className="py-2 text-left text-emerald-400 font-semibold">
-                          {isQuarterly ? '배당수익률 (현주가추정, %)' : '배당수익률 (현주가, %)'}
-                        </td>
-                        {filteredFins.map((f: any) => (
-                          <td key={f.period} className="px-1 text-emerald-400 font-bold">
-                            {f._divYield > 0 ? `${f._divYield.toFixed(2)}%` : '-'}
-                          </td>
-                        ))}
-                      </tr>
-                      <tr className="border-b border-gray-800">
-                        <td className="py-2 text-left text-gray-400">
-                          {isQuarterly ? '주당배당금 (이익추정)' : '주당배당금'}
-                        </td>
-                        {filteredFins.map((f: any) => (
-                          <td key={f.period} className="px-1 text-amber-300">
-                            {f._dps > 0 ? Math.round(f._dps).toLocaleString() : '-'}
-                          </td>
-                        ))}
-                      </tr>
-                      <tr>
-                        <td className="py-2 text-left text-gray-400">
-                          {isQuarterly ? '배당성향 (연간실제, %)' : '배당성향 (%)'}
-                        </td>
-                        {filteredFins.map((f: any) => (
-                          <td key={f.period} className="px-1 text-cyan-300">
-                            {f._payoutRatio > 0 ? `${f._payoutRatio.toFixed(1)}%` : '-'}
-                          </td>
-                        ))}
-                      </tr>
-                    </tbody>
-                  </table>
+                    <div ref={finTableScrollRef} className="overflow-x-auto pb-1">
+                      <table className="w-full text-xs text-right whitespace-nowrap border-separate border-spacing-0">
+                        <thead>
+                          <tr className="text-gray-500 border-b border-gray-800">
+                            <th className={`py-2 text-left border-b border-gray-800 ${stickyCellClass}`}>항목</th>
+                            {filteredFins.map((f: any) => (
+                              <th key={f.period} className="py-2 px-2 border-b border-gray-800">{f.period}</th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody className="font-mono">
+                          <tr>
+                            <td className={`py-2 text-left text-gray-400 border-b border-gray-800 ${stickyCellClass}`}>{isQuarterly ? '영업이익(4Q합)' : '영업이익'}</td>
+                            {filteredFins.map((f: any) => (
+                              <td key={f.period} className="px-2 py-2 border-b border-gray-800">
+                                {f._op !== 0 ? (f._op / 100000000).toFixed(1) : '-'}
+                              </td>
+                            ))}
+                          </tr>
+                          <tr>
+                            <td className={`py-2 text-left text-gray-400 border-b border-gray-800 ${stickyCellClass}`}>{isQuarterly ? '순이익(4Q합)' : '순이익'}</td>
+                            {filteredFins.map((f: any) => (
+                              <td key={f.period} className="px-2 py-2 border-b border-gray-800">
+                                <div>{f._np !== 0 ? (f._np / 100000000).toFixed(1) : '-'}</div>
+                                {isQuarterly && f._singleNp !== 0 && (
+                                  <div className={`text-[9px] ${f._singleNp < 0 ? 'text-rose-400' : 'text-gray-500'}`} title="해당 분기 단일(3개월) 순이익">
+                                    (당분기 {(f._singleNp / 100000000).toFixed(0)}억)
+                                  </div>
+                                )}
+                              </td>
+                            ))}
+                          </tr>
+                          <tr>
+                            <td className={`py-2 text-left text-gray-400 border-b border-gray-800 ${stickyCellClass}`}>{isQuarterly ? '자본(분기말)' : '자본'}</td>
+                            {filteredFins.map((f: any) => (
+                              <td key={f.period} className="px-2 py-2 border-b border-gray-800">
+                                {f._eq > 0 ? Math.round(f._eq / 100000000).toLocaleString() : '-'}
+                              </td>
+                            ))}
+                          </tr>
+                          <tr>
+                            <td className={`py-2 text-left text-gray-400 border-b border-gray-800 ${stickyCellClass}`}>{isQuarterly ? 'EPS(4Q합)' : 'EPS'}</td>
+                            {filteredFins.map((f: any) => (
+                              <td key={f.period} className="px-2 py-2 border-b border-gray-800 text-green-400">
+                                {f._eps !== 0 ? Math.round(f._eps).toLocaleString() : '-'}
+                              </td>
+                            ))}
+                          </tr>
+                          <tr>
+                            <td className={`py-2 text-left text-gray-400 border-b border-gray-800 ${stickyCellClass}`}>{isQuarterly ? 'BPS(분기말)' : 'BPS'}</td>
+                            {filteredFins.map((f: any) => (
+                              <td key={f.period} className="px-2 py-2 border-b border-gray-800">
+                                {f._bps > 0 ? Math.round(f._bps).toLocaleString() : '-'}
+                              </td>
+                            ))}
+                          </tr>
+                          <tr>
+                            <td className={`py-2 text-left text-gray-400 border-b border-gray-800 ${stickyCellClass}`}>PER</td>
+                            {filteredFins.map((f: any) => (
+                              <td key={f.period} className="px-2 py-2 border-b border-gray-800 text-red-400">
+                                {f._per !== 0 ? f._per.toFixed(2) : '-'}
+                              </td>
+                            ))}
+                          </tr>
+                          <tr>
+                            <td className={`py-2 text-left text-gray-400 border-b border-gray-800 ${stickyCellClass}`}>PBR</td>
+                            {filteredFins.map((f: any) => (
+                              <td key={f.period} className="px-2 py-2 border-b border-gray-800 text-amber-300">
+                                {f._pbr > 0 ? f._pbr.toFixed(2) : '-'}
+                              </td>
+                            ))}
+                          </tr>
+                          <tr>
+                            <td className={`py-2 text-left text-gray-400 border-b border-gray-800 ${stickyCellClass}`}>ROE (%)</td>
+                            {filteredFins.map((f: any) => (
+                              <td key={f.period} className="px-2 py-2 border-b border-gray-800 text-blue-400">
+                                {f._roe !== 0 ? f._roe.toFixed(2) : '-'}
+                              </td>
+                            ))}
+                          </tr>
+                          <tr>
+                            <td className={`py-2 text-left text-emerald-400 font-semibold border-b border-gray-800 ${stickyCellClass}`}>
+                              {isQuarterly ? '배당수익률 (현주가추정, %)' : '배당수익률 (현주가, %)'}
+                            </td>
+                            {filteredFins.map((f: any) => (
+                              <td key={f.period} className="px-2 py-2 border-b border-gray-800 text-emerald-400 font-bold">
+                                {f._divYield > 0 ? `${f._divYield.toFixed(2)}%` : '-'}
+                              </td>
+                            ))}
+                          </tr>
+                          <tr>
+                            <td className={`py-2 text-left text-gray-400 border-b border-gray-800 ${stickyCellClass}`}>
+                              {isQuarterly ? '주당배당금 (이익추정)' : '주당배당금'}
+                            </td>
+                            {filteredFins.map((f: any) => (
+                              <td key={f.period} className="px-2 py-2 border-b border-gray-800 text-amber-300">
+                                {f._dps > 0 ? Math.round(f._dps).toLocaleString() : '-'}
+                              </td>
+                            ))}
+                          </tr>
+                          <tr>
+                            <td className={`py-2 text-left text-gray-400 ${stickyCellClass}`}>
+                              {isQuarterly ? '배당성향 (연간실제, %)' : '배당성향 (%)'}
+                            </td>
+                            {filteredFins.map((f: any) => (
+                              <td key={f.period} className="px-2 py-2 text-cyan-300">
+                                {f._payoutRatio > 0 ? `${f._payoutRatio.toFixed(1)}%` : '-'}
+                              </td>
+                            ))}
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
                   </div>
                 );
               })()}
@@ -961,7 +1000,15 @@ export default function StockDashboard({ stocks = [], globalStocks = [], globalS
               )}
             </div>
 
-            <FundamentalAnalysisView ticker={stockDetails.stock.ticker} />
+            {/* OpenDART 펀더멘탈 분석 + 연도별 PBR·ROE 추이 2열 동시 비교 */}
+            <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
+              <FundamentalAnalysisView ticker={stockDetails.stock.ticker} compact />
+              <AnnualPbrRoeChart
+                annualRows={computedFinancials.annualRows}
+                quarterlyRows={computedFinancials.quarterlyRows}
+                stockName={stockDetails.stock.name}
+              />
+            </div>
           </div>
 
         </div>

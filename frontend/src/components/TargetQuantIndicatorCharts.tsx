@@ -4,9 +4,7 @@ import React, { useMemo, useState } from 'react';
 import {
   ComposedChart,
   Area,
-  Bar,
   Line,
-  Cell,
   XAxis,
   YAxis,
   CartesianGrid,
@@ -192,12 +190,12 @@ export default function TargetQuantIndicatorCharts({
       } else if (act.includes('하향') || act.includes('cut') || act.includes('down') || act.includes('under')) {
         dir = -1;
       } else if (prevBrokerVal && prevBrokerVal > 0) {
-        if (ev.value > prevBrokerVal * 1.01) dir = 1;
-        else if (ev.value < prevBrokerVal * 0.99) dir = -1;
+        if (ev.value > prevBrokerVal * 1.005) dir = 1;
+        else if (ev.value < prevBrokerVal * 0.995) dir = -1;
         else dir = 0;
       } else if (refMa5 > 0) {
-        if (ev.value > refMa5 * 1.03) dir = 1;
-        else if (ev.value < refMa5 * 0.97) dir = -1;
+        if (ev.value > refMa5 * 1.02) dir = 1;
+        else if (ev.value < refMa5 * 0.98) dir = -1;
         else dir = 0;
       }
 
@@ -224,6 +222,10 @@ export default function TargetQuantIndicatorCharts({
       dispLow: number | null;
       dispSampleCount: number;
       revisionRatio: number;
+      revPos: number;
+      revNeg: number;
+      revUpSharePct: number;
+      revWindowDays: number;
       revUpCount: number;
       revDownCount: number;
       revTotalCount: number;
@@ -301,28 +303,44 @@ export default function TargetQuantIndicatorCharts({
         dispSampleCount = Math.max(dispSampleCount, 2);
       }
 
-      // C) ② 30일 수정 모멘텀 (Revision Ratio): 최근 30일 상향 vs 하향 리포트 비율
-      const window30 = events
-        .slice(0, evCursor)
-        .filter((e) => barTs - e.ts <= 30 * DAY_MS);
-      const broker30 = window30.filter((e) => !e.isConsensus);
-      const revPool = broker30.length > 0 ? broker30 : window30;
+      // C) ② 30일 수정 모멘텀 (Revision Ratio): 최근 30일(공백 시 60일 확장) 상향 vs 하향 리포트 비율
+      const countWindow = (winDays: number) => {
+        const wEvents = events.slice(0, evCursor).filter((e) => barTs - e.ts <= winDays * DAY_MS);
+        const wBroker = wEvents.filter((e) => !e.isConsensus);
+        const pool = wBroker.length > 0 ? wBroker : wEvents;
+        let u = 0;
+        let d = 0;
+        let fu = 0;
+        let fd = 0;
+        for (const re of pool) {
+          if (re.direction > 0) {
+            u += 1;
+            if (re.isForeign) fu += 1;
+          } else if (re.direction < 0) {
+            d += 1;
+            if (re.isForeign) fd += 1;
+          }
+        }
+        return { u, d, fu, fd, total: u + d };
+      };
 
-      let upCnt = 0;
-      let downCnt = 0;
-      let fUpCnt = 0;
-      let fDownCnt = 0;
-      for (const re of revPool) {
-        if (re.direction > 0) {
-          upCnt += 1;
-          if (re.isForeign) fUpCnt += 1;
-        } else if (re.direction < 0) {
-          downCnt += 1;
-          if (re.isForeign) fDownCnt += 1;
+      let revWindowDays = 30;
+      let rc = countWindow(30);
+      if (rc.total === 0) {
+        const rc60 = countWindow(60);
+        if (rc60.total > 0) {
+          rc = rc60;
+          revWindowDays = 60;
         }
       }
-      const totalRev = upCnt + downCnt;
+
+      const upCnt = rc.u;
+      const downCnt = rc.d;
+      const fUpCnt = rc.fu;
+      const fDownCnt = rc.fd;
+      const totalRev = rc.total;
       const revisionRatio = totalRev > 0 ? Number((((upCnt - downCnt) / totalRev) * 100).toFixed(1)) : 0;
+      const revUpSharePct = totalRev > 0 ? Number(((upCnt / totalRev) * 100).toFixed(1)) : 50;
 
       series.push({
         date: barDate,
@@ -336,6 +354,10 @@ export default function TargetQuantIndicatorCharts({
         dispLow,
         dispSampleCount,
         revisionRatio,
+        revPos: revisionRatio > 0 ? revisionRatio : 0,
+        revNeg: revisionRatio < 0 ? revisionRatio : 0,
+        revUpSharePct,
+        revWindowDays,
         revUpCount: upCnt,
         revDownCount: downCnt,
         revTotalCount: totalRev,
@@ -806,20 +828,51 @@ export default function TargetQuantIndicatorCharts({
 
         {/* 차트 ②: 30일 수정 모멘텀(Revision Ratio) vs 주가 */}
         {activeCharts.includes('revision') && (
-          <div className="bg-[#090c12] border border-rose-500/30 rounded-xl p-2.5 flex flex-col">
-            <div className="flex flex-wrap items-center justify-between gap-1 mb-1.5">
+          <div className="bg-[#090c12] border border-rose-500/40 rounded-xl p-2.5 flex flex-col">
+            <div className="flex flex-wrap items-center justify-between gap-1 mb-1">
               <div className="text-xs font-extrabold text-rose-200">
-                ② 주가(좌) vs 최근 30일 수정 모멘텀 Revision Ratio(우 · %)
+                ② 주가(좌) vs 최근 {latest.revWindowDays}일 수정 모멘텀 Revision Ratio(우 · %)
               </div>
               <div className="flex items-center gap-2 text-[10px]">
                 <span className="text-sky-400 font-bold">━ 주가</span>
-                <span className="text-rose-400 font-bold">▮ 상향우위(+)</span>
-                <span className="text-blue-400 font-bold">▮ 하향우위(-)</span>
+                <span className="text-rose-400 font-bold">▲ 상향우위(+)</span>
+                <span className="text-blue-400 font-bold">▼ 하향우위(-)</span>
               </div>
             </div>
+
+            {/* 최근 30일 상향 vs 하향 비율 게이지 바 */}
+            <div className="mb-1.5 flex items-center gap-2 text-[10px] font-mono">
+              <span className="text-rose-300 font-bold whitespace-nowrap">
+                ▲상향 {latest.revUpCount}건 ({latest.revTotalCount > 0 ? latest.revUpSharePct.toFixed(0) : 0}%)
+              </span>
+              <div className="flex-1 h-2 bg-slate-800 rounded-full overflow-hidden flex">
+                <div
+                  className="bg-rose-500 h-full transition-all"
+                  style={{ width: `${latest.revTotalCount > 0 ? latest.revUpSharePct : 50}%` }}
+                />
+                <div
+                  className="bg-blue-500 h-full transition-all"
+                  style={{ width: `${latest.revTotalCount > 0 ? 100 - latest.revUpSharePct : 50}%` }}
+                />
+              </div>
+              <span className="text-blue-300 font-bold whitespace-nowrap">
+                ▼하향 {latest.revDownCount}건 ({latest.revTotalCount > 0 ? (100 - latest.revUpSharePct).toFixed(0) : 0}%)
+              </span>
+            </div>
+
             <div className="h-[220px] w-full">
               <ResponsiveContainer width="100%" height="100%">
                 <ComposedChart data={series} margin={{ top: 8, right: 6, left: 2, bottom: 2 }}>
+                  <defs>
+                    <linearGradient id="revPosAreaGrad" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor="#f43f5e" stopOpacity={0.55} />
+                      <stop offset="95%" stopColor="#f43f5e" stopOpacity={0.05} />
+                    </linearGradient>
+                    <linearGradient id="revNegAreaGrad" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor="#3b82f6" stopOpacity={0.08} />
+                      <stop offset="95%" stopColor="#3b82f6" stopOpacity={0.58} />
+                    </linearGradient>
+                  </defs>
                   <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" vertical={false} />
                   <XAxis
                     dataKey="date"
@@ -844,9 +897,9 @@ export default function TargetQuantIndicatorCharts({
                     tickFormatter={(v) => `${v > 0 ? '+' : ''}${v}%`}
                     width={46}
                   />
-                  <ReferenceLine yAxisId="metric" y={0} stroke="#64748b" strokeWidth={1.2} />
-                  <ReferenceLine yAxisId="metric" y={50} stroke="#f43f5e" strokeDasharray="3 3" strokeOpacity={0.5} />
-                  <ReferenceLine yAxisId="metric" y={-50} stroke="#3b82f6" strokeDasharray="3 3" strokeOpacity={0.5} />
+                  <ReferenceLine yAxisId="metric" y={0} stroke="#94a3b8" strokeWidth={1.2} />
+                  <ReferenceLine yAxisId="metric" y={50} stroke="#f43f5e" strokeDasharray="3 3" strokeOpacity={0.55} />
+                  <ReferenceLine yAxisId="metric" y={-50} stroke="#3b82f6" strokeDasharray="3 3" strokeOpacity={0.55} />
                   <Tooltip
                     content={({ active, payload, label }) => {
                       if (!active || !payload || payload.length === 0) return null;
@@ -854,7 +907,7 @@ export default function TargetQuantIndicatorCharts({
                       return (
                         <div className="bg-[#0b1120]/95 border border-rose-500/50 rounded-lg p-2.5 text-[11px] shadow-xl space-y-1">
                           <div className="font-mono font-bold text-slate-300 border-b border-slate-700 pb-1">
-                            {symbol} · {label}
+                            {symbol} · {label} ({pt.revWindowDays}일 기준)
                           </div>
                           <div className="text-sky-300 font-mono font-bold">주가: {formatPrice(pt.price)}</div>
                           <div
@@ -866,8 +919,8 @@ export default function TargetQuantIndicatorCharts({
                                 : 'text-slate-300'
                             }`}
                           >
-                            30일 수정 모멘텀: {pt.revisionRatio > 0 ? '+' : ''}
-                            {pt.revisionRatio}%
+                            수정 모멘텀(Net): {pt.revisionRatio > 0 ? '+' : ''}
+                            {pt.revisionRatio}% (상향비율 {pt.revUpSharePct}%)
                           </div>
                           <div className="text-slate-300 font-mono text-[10px]">
                             상향 ▲{pt.revUpCount}건 vs 하향 ▼{pt.revDownCount}건 (총 {pt.revTotalCount}건)
@@ -881,20 +934,36 @@ export default function TargetQuantIndicatorCharts({
                       );
                     }}
                   />
-                  <Bar yAxisId="metric" dataKey="revisionRatio" barSize={4} isAnimationActive={false}>
-                    {series.map((entry, idx) => (
-                      <Cell
-                        key={`rev-${idx}`}
-                        fill={
-                          entry.revisionRatio > 0
-                            ? 'rgba(244, 63, 94, 0.72)'
-                            : entry.revisionRatio < 0
-                            ? 'rgba(59, 130, 246, 0.72)'
-                            : 'rgba(100, 116, 139, 0.35)'
-                        }
-                      />
-                    ))}
-                  </Bar>
+                  <Area
+                    yAxisId="metric"
+                    type="monotone"
+                    dataKey="revPos"
+                    baseValue={0}
+                    stroke="#f43f5e"
+                    strokeWidth={1.6}
+                    fill="url(#revPosAreaGrad)"
+                    isAnimationActive={false}
+                  />
+                  <Area
+                    yAxisId="metric"
+                    type="monotone"
+                    dataKey="revNeg"
+                    baseValue={0}
+                    stroke="#3b82f6"
+                    strokeWidth={1.6}
+                    fill="url(#revNegAreaGrad)"
+                    isAnimationActive={false}
+                  />
+                  <Line
+                    yAxisId="metric"
+                    type="monotone"
+                    dataKey="revisionRatio"
+                    stroke="#fda4af"
+                    strokeWidth={1.5}
+                    strokeDasharray="2 2"
+                    dot={false}
+                    isAnimationActive={false}
+                  />
                   <Line
                     yAxisId="price"
                     type="monotone"
