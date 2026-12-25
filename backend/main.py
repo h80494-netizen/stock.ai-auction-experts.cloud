@@ -34,6 +34,7 @@ from database import (
     create_user_request,
     get_all_user_requests,
     update_user_request_status,
+    delete_user_request,
     verify_user_password,
     change_user_password,
     admin_update_user_password,
@@ -53,8 +54,27 @@ from database import (
     save_menu_access_policy,
     get_user_menu_permissions,
     issue_admin_session_token,
+    revoke_admin_session_token,
     verify_admin_credential,
+    record_user_login_session,
+    touch_user_heartbeat,
+    close_user_session,
+    get_admin_access_analytics,
 )
+
+
+def _extract_client_ip(request: Optional[Request]) -> str:
+    if request is None:
+        return "-"
+    xff = (request.headers.get("x-forwarded-for") or "").strip()
+    if xff:
+        return xff.split(",")[0].strip()
+    xri = (request.headers.get("x-real-ip") or "").strip()
+    if xri:
+        return xri
+    if request.client and request.client.host:
+        return str(request.client.host)
+    return "-"
 
 
 def _resolve_uid(user_id: Optional[str] = None, request: Optional[Request] = None) -> str:
@@ -4516,14 +4536,89 @@ class LoginRequestModel(BaseModel):
 
 
 @app.post("/api/auth/login")
-def check_user_login(req: LoginRequestModel):
+def check_user_login(req: LoginRequestModel, request: Request):
     res = verify_user_password(req.password.strip(), req.login_id.strip() if req.login_id else "")
     if not res["authenticated"]:
         detail_msg = res.get("detail") or "아이디(ID) 또는 비밀번호가 일치하지 않거나 승인되지 않은 계정입니다."
         raise HTTPException(status_code=401, detail=detail_msg)
     if res.get("is_admin"):
         res["admin_token"] = issue_admin_session_token()
+    try:
+        client_ip = _extract_client_ip(request)
+        user_agent = (request.headers.get("user-agent") or "").strip()
+        session_id = record_user_login_session(
+            user_id=res.get("user_id") or ("admin" if res.get("is_admin") else "guest"),
+            login_id=res.get("login_id") or "",
+            user_name=res.get("name") or "",
+            is_admin=bool(res.get("is_admin")),
+            ip_address=client_ip,
+            user_agent=user_agent,
+        )
+        res["session_id"] = session_id
+    except Exception as e:
+        print(f"[Auth Login Presence Notice] {e}")
     return res
+
+
+class VerifyAdminSessionModel(BaseModel):
+    admin_token: str = ""
+
+
+@app.post("/api/auth/verify-admin-session")
+def api_verify_admin_session(req: VerifyAdminSessionModel):
+    """클라이언트 관리자 토큰이 서버에서 발급한 유효한 관리자 세션인지 엄격 검증합니다."""
+    is_valid = bool((req.admin_token or "").strip()) and verify_admin_credential("", req.admin_token)
+    return {"status": "success", "is_admin": is_valid}
+
+
+class UserHeartbeatModel(BaseModel):
+    session_id: str = ""
+    user_id: str = ""
+    login_id: str = ""
+    user_name: str = ""
+    admin_token: str = ""
+    current_tab: str = ""
+
+
+@app.post("/api/auth/heartbeat")
+def api_user_heartbeat(req: UserHeartbeatModel, request: Request):
+    """로그인된 유저의 실시간 접속 상태 및 일별 접속 로그를 갱신합니다."""
+    clean_uid = (req.user_id or "").strip()
+    if not clean_uid or clean_uid.lower() == "guest":
+        return {"ok": False, "force_logout": False}
+    is_verified_admin = bool((req.admin_token or "").strip()) and verify_admin_credential("", req.admin_token)
+    if clean_uid == "admin" and not is_verified_admin:
+        return {"ok": False, "force_logout": True, "reason": "invalid_admin_session"}
+    client_ip = _extract_client_ip(request)
+    user_agent = (request.headers.get("user-agent") or "").strip()
+    return touch_user_heartbeat(
+        session_id=req.session_id,
+        user_id=clean_uid,
+        login_id=req.login_id,
+        user_name=req.user_name,
+        is_admin=is_verified_admin,
+        ip_address=client_ip,
+        user_agent=user_agent,
+        current_tab=req.current_tab,
+    )
+
+
+class UserLogoutModel(BaseModel):
+    session_id: str = ""
+    user_id: str = ""
+    admin_token: str = ""
+
+
+@app.post("/api/auth/logout")
+def api_user_logout(req: UserLogoutModel):
+    """로그아웃 또는 브라우저 종료 시 활성 세션을 즉시 종료하고 관리자 토큰을 폐기합니다."""
+    try:
+        close_user_session(req.session_id, req.user_id)
+        if (req.admin_token or "").strip():
+            revoke_admin_session_token(req.admin_token)
+    except Exception as e:
+        print(f"[Auth Logout Notice] {e}")
+    return {"status": "success"}
 
 
 class ChangePasswordModel(BaseModel):
@@ -4697,6 +4792,38 @@ def approve_user_request_admin(req: AdminApproveModel):
     }
 
 
+class AdminDeleteUserModel(BaseModel):
+    admin_password: str = ""
+    admin_token: str = ""
+    request_id: int
+
+
+@app.post("/api/auth/admin/delete-user")
+def api_admin_delete_user(req: AdminDeleteUserModel):
+    if not verify_admin_credential(req.admin_password, req.admin_token):
+        raise HTTPException(status_code=403, detail="관리자 접근 권한이 없습니다.")
+    try:
+        res = delete_user_request(req.request_id)
+        return {"status": "success", **res}
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+
+
+class AdminAccessAnalyticsModel(BaseModel):
+    admin_password: str = ""
+    admin_token: str = ""
+    selected_date: str = ""
+    days: int = 30
+
+
+@app.post("/api/auth/admin/access-analytics")
+def api_admin_access_analytics(req: AdminAccessAnalyticsModel):
+    if not verify_admin_credential(req.admin_password, req.admin_token):
+        raise HTTPException(status_code=403, detail="관리자 접근 권한이 없습니다.")
+    data = get_admin_access_analytics(selected_date=req.selected_date, days=req.days)
+    return {"status": "success", "data": data}
+
+
 class AdminPasswordResetModel(BaseModel):
     admin_password: str = ""
     admin_token: str = ""
@@ -4808,7 +4935,13 @@ def api_get_menu_permissions(request: Request, user_id: Optional[str] = None, is
     if not raw_uid or raw_uid.lower() == "guest":
         data = get_user_menu_permissions("guest", is_admin=False)
         return {"success": True, "data": data}
-    effective_admin = bool(is_admin and raw_uid in ("admin", "user_1")) or (raw_uid in ("admin", "user_1"))
+    # 관리자 권한은 반드시 서버가 발급한 X-Admin-Token 헤더 검증을 통과한 경우에만 부여 (일반회원 파라미터 조작 차단)
+    admin_token_hdr = (request.headers.get("X-Admin-Token") or "").strip() if request is not None else ""
+    token_verified_admin = bool(admin_token_hdr) and verify_admin_credential("", admin_token_hdr)
+    effective_admin = bool(token_verified_admin and raw_uid in ("admin", "user_1"))
+    if raw_uid in ("admin", "user_1") and not effective_admin:
+        data = get_user_menu_permissions("guest", is_admin=False)
+        return {"success": True, "data": data}
     data = get_user_menu_permissions(raw_uid, is_admin=effective_admin)
     return {"success": True, "data": data}
 

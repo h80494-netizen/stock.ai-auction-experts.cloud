@@ -6,9 +6,10 @@ interface ChangePasswordModalProps {
   isOpen: boolean;
   onClose: () => void;
   defaultName?: string;
+  isAdmin?: boolean;
 }
 
-export default function ChangePasswordModal({ isOpen, onClose, defaultName = '' }: ChangePasswordModalProps) {
+export default function ChangePasswordModal({ isOpen, onClose, defaultName = '', isAdmin = false }: ChangePasswordModalProps) {
   const [isAdminSession, setIsAdminSession] = useState(false);
   const [loginId, setLoginId] = useState('');
   const [phone, setPhone] = useState('');
@@ -21,8 +22,10 @@ export default function ChangePasswordModal({ isOpen, onClose, defaultName = '' 
   useEffect(() => {
     if (isOpen) {
       const adminFlag =
+        Boolean(isAdmin) &&
         typeof window !== 'undefined' &&
         sessionStorage.getItem('stock_terminal_is_admin') === 'true' &&
+        Boolean(sessionStorage.getItem('stock_terminal_admin_token')) &&
         sessionStorage.getItem('stock_terminal_auth') === 'true';
       setIsAdminSession(adminFlag);
       if (!adminFlag && defaultName) {
@@ -35,7 +38,7 @@ export default function ChangePasswordModal({ isOpen, onClose, defaultName = '' 
       setConfirmPassword('');
       setMsg(null);
     }
-  }, [isOpen, defaultName]);
+  }, [isOpen, defaultName, isAdmin]);
 
   if (!isOpen) return null;
 

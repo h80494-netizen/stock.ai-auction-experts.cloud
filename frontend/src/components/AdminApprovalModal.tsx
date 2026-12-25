@@ -78,12 +78,94 @@ interface MenuAccessPolicy {
   updated_at?: string;
 }
 
+interface OnlineUserItem {
+  user_id: string;
+  login_id: string;
+  user_name: string;
+  is_admin: boolean;
+  ip_address: string;
+  device_summary: string;
+  current_tab: string;
+  login_at: string;
+  last_seen_at: string;
+  idle_seconds: number;
+  active_sessions: number;
+}
+
+interface DailySummaryItem {
+  access_date: string;
+  total_users: number;
+  admin_users: number;
+  member_users: number;
+  total_logins: number;
+  latest_activity_at: string;
+}
+
+interface DailyUserItem {
+  access_date: string;
+  user_id: string;
+  login_id: string;
+  user_name: string;
+  is_admin: boolean;
+  is_online_now: boolean;
+  first_seen_at: string;
+  last_seen_at: string;
+  login_count: number;
+  heartbeat_count: number;
+  last_ip: string;
+  device_summary: string;
+  last_tab: string;
+}
+
+interface AccessAnalyticsData {
+  server_time_kst: string;
+  today_date: string;
+  selected_date: string;
+  online_window_sec: number;
+  online_count: number;
+  online_admin_count: number;
+  online_member_count: number;
+  today_unique_users: number;
+  today_member_users: number;
+  today_total_logins: number;
+  online_users: OnlineUserItem[];
+  daily_summary: DailySummaryItem[];
+  selected_date_users: DailyUserItem[];
+}
+
 interface AdminApprovalModalProps {
   isOpen: boolean;
+  isAdminVerified?: boolean;
   onClose: () => void;
+  onUnauthorized?: () => void;
   onInspectUser?: (userId: string, userName: string) => void;
   onPolicyUpdated?: () => void;
 }
+
+const TAB_LABEL_MAP: Record<string, string> = {
+  integrated_pnl: '📋 통합관리',
+  futures_sim: '🚀 선물오버나잇',
+  order: '🚨 매수주문',
+  etf_strategy: '⚡ ETF 로테이션',
+  etf_history: '📜 시뮬히스토리',
+  etf: '🗺️ ETF/ETN 맵',
+  sector_rs: '📈 섹터 상대강도',
+  tetris: '🧱 종목 필터링',
+  catalyst: '⚡ 뉴스·테마 모멘텀',
+  target: '🎯 AI 목표가',
+  dartlab: '📊 재무분석(DartLab)',
+  reports: '📑 증권사 리포트',
+  price: '📈 시세/차트',
+  search: '🔍 종목조회',
+  globalnews: '🌐 글로벌 뉴스',
+  heatmap: '🟩 AI 힛맵',
+  trending: '🔥 핫 주식',
+  sector: '🏭 업종 분석',
+  competitor: '⚔️ 경쟁업체 분석',
+  global: '🌍 글로벌 지수',
+  derivatives: '📊 파생/수급 랩',
+  scanner: '🕷️ DB크롤링 스캐너',
+};
 
 const RESTRICTED_MENU_META = [
   { id: 'integrated_pnl', label: '📋 통합관리 (통합손익관리표)', shortLabel: '통합관리', mini: '통합' },
@@ -116,14 +198,21 @@ const CORE_GENERAL_MENU_IDS = ['etf', 'sector_rs', 'tetris', 'target', 'dartlab'
 
 export default function AdminApprovalModal({
   isOpen,
+  isAdminVerified = false,
   onClose,
+  onUnauthorized,
   onInspectUser,
   onPolicyUpdated,
 }: AdminApprovalModalProps) {
   const [adminPassword, setAdminPassword] = useState('');
-  const [activeTab, setActiveTab] = useState<'requests' | 'trading' | 'settings'>('requests');
+  const [activeTab, setActiveTab] = useState<'requests' | 'presence' | 'trading' | 'settings'>('requests');
   const [requests, setRequests] = useState<UserRequestItem[]>([]);
   const [tradingOverview, setTradingOverview] = useState<UserTradingOverviewItem[]>([]);
+  const [accessAnalytics, setAccessAnalytics] = useState<AccessAnalyticsData | null>(null);
+  const [selectedAccessDate, setSelectedAccessDate] = useState<string>('');
+  const [loadingAnalytics, setLoadingAnalytics] = useState<boolean>(false);
+  const [deleteTarget, setDeleteTarget] = useState<UserRequestItem | null>(null);
+  const [deletingUser, setDeletingUser] = useState<boolean>(false);
   const [msg, setMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [showPasswordMap, setShowPasswordMap] = useState<Record<number, boolean>>({});
@@ -182,14 +271,60 @@ export default function AdminApprovalModal({
     is_configured: false,
   });
 
-  // 모달 열릴 때 관리자 세션 토큰(또는 입력된 마스터 암호)으로 전체 DB·정책 즉시 로드
+  // 모달 열릴 때 관리자 세션 토큰(또는 입력된 마스터 암호)으로 전체 DB·정책·접속현황 즉시 로드
   useEffect(() => {
-    if (isOpen) {
+    if (isOpen && isAdminVerified) {
       if (hasAdminCreds()) {
         fetchAllAdminData();
       }
     }
-  }, [isOpen]);
+  }, [isOpen, isAdminVerified]);
+
+  // 실시간 접속 현황 탭 열려 있을 때 15초마다 자동 새로고침
+  useEffect(() => {
+    if (!isOpen || !isAdminVerified || activeTab !== 'presence') return;
+    const timer = setInterval(() => {
+      if (!document.hidden && hasAdminCreds()) {
+        fetchAccessAnalytics(selectedAccessDate);
+      }
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [isOpen, isAdminVerified, activeTab, selectedAccessDate]);
+
+  const fetchAccessAnalytics = async (dateOverride?: string, pwd?: string) => {
+    const creds = getAdminCreds(pwd);
+    if (!creds.admin_password && !creds.admin_token) return;
+    setLoadingAnalytics(true);
+    try {
+      const targetDate = dateOverride !== undefined ? dateOverride : selectedAccessDate;
+      const res = await fetch('/api/auth/admin/access-analytics', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...creds,
+          selected_date: targetDate || '',
+          days: 30,
+        }),
+      });
+      if (res.status === 403) {
+        if (onUnauthorized) onUnauthorized();
+        return;
+      }
+      if (res.ok) {
+        const json = await res.json();
+        if (json.status === 'success' && json.data) {
+          setAccessAnalytics(json.data);
+          if (!targetDate && json.data.selected_date) {
+            setSelectedAccessDate(json.data.selected_date);
+          }
+        }
+      }
+    } catch {
+      // ignore
+    } finally {
+      setLoadingAnalytics(false);
+    }
+  };
 
   const fetchMenuPolicyOnly = async (pwd?: string) => {
     const creds = getAdminCreds(pwd);
@@ -227,7 +362,7 @@ export default function AdminApprovalModal({
 
       await fetchMenuPolicyOnly(pwd);
 
-      const [reqRes, ovRes, smtpRes] = await Promise.all([
+      const [reqRes, ovRes, smtpRes, analyticsRes] = await Promise.all([
         fetch('/api/auth/admin/requests', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -243,13 +378,25 @@ export default function AdminApprovalModal({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(creds),
         }),
+        fetch('/api/auth/admin/access-analytics', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...creds, selected_date: selectedAccessDate || '', days: 30 }),
+        }),
       ]);
+
+      if (reqRes.status === 403) {
+        setMsg({ type: 'error', text: '관리자 접근 권한이 없습니다.' });
+        setIsLoading(false);
+        if (onUnauthorized) onUnauthorized();
+        return;
+      }
 
       const reqData = await reqRes.json();
       if (reqRes.ok && reqData.status === 'success') {
         setRequests(reqData.data || []);
       } else {
-        setMsg({ type: 'error', text: reqData.detail || '관리자 마스터 암호가 일치하지 않습니다.' });
+        setMsg({ type: 'error', text: reqData.detail || '관리자 인증에 실패했습니다.' });
         setIsLoading(false);
         return;
       }
@@ -258,6 +405,16 @@ export default function AdminApprovalModal({
         const ovData = await ovRes.json();
         if (ovData.status === 'success') {
           setTradingOverview(ovData.data || []);
+        }
+      }
+
+      if (analyticsRes.ok) {
+        const anData = await analyticsRes.json();
+        if (anData.status === 'success' && anData.data) {
+          setAccessAnalytics(anData.data);
+          if (!selectedAccessDate && anData.data.selected_date) {
+            setSelectedAccessDate(anData.data.selected_date);
+          }
         }
       }
 
@@ -286,7 +443,7 @@ export default function AdminApprovalModal({
   const persistMenuPolicy = async (nextPolicy: MenuAccessPolicy, showToast: boolean = true) => {
     const creds = getAdminCreds();
     if (!creds.admin_password && !creds.admin_token) {
-      setMsg({ type: 'error', text: '우측 상단 [마스터 암호]를 입력하거나 관리자 계정으로 다시 로그인해 주세요.' });
+      setMsg({ type: 'error', text: '관리자 세션이 만료되었습니다. 관리자 계정으로 다시 로그인해 주세요.' });
       return;
     }
     setMenuPolicy(nextPolicy);
@@ -486,7 +643,7 @@ export default function AdminApprovalModal({
   const handleChangeAdminMasterPassword = async () => {
     const creds = getAdminCreds();
     if (!creds.admin_password && !creds.admin_token) {
-      setMsg({ type: 'error', text: '상단의 현재 관리자 마스터 암호를 입력해 주세요.' });
+      setMsg({ type: 'error', text: '관리자 세션이 유효하지 않습니다. 관리자 계정으로 다시 로그인해 주세요.' });
       return;
     }
     if (!newAdminMasterPw.trim() || newAdminMasterPw.trim().length < 4) {
@@ -526,7 +683,7 @@ export default function AdminApprovalModal({
   const handleSaveSmtpConfig = async () => {
     const creds = getAdminCreds();
     if (!creds.admin_password && !creds.admin_token) {
-      setMsg({ type: 'error', text: '상단의 관리자 마스터 암호를 먼저 입력해 주세요.' });
+      setMsg({ type: 'error', text: '관리자 세션이 유효하지 않습니다. 관리자 계정으로 다시 로그인해 주세요.' });
       return;
     }
     try {
@@ -562,7 +719,7 @@ export default function AdminApprovalModal({
   ) => {
     const creds = getAdminCreds();
     if (!creds.admin_password && !creds.admin_token) {
-      setMsg({ type: 'error', text: '우측 상단 [관리자 마스터 암호]를 먼저 입력해 주세요.' });
+      setMsg({ type: 'error', text: '관리자 세션이 유효하지 않습니다. 관리자 계정으로 다시 로그인해 주세요.' });
       return;
     }
 
@@ -627,6 +784,49 @@ export default function AdminApprovalModal({
     }
   };
 
+  const handleDeleteUser = async () => {
+    if (!deleteTarget) return;
+    const creds = getAdminCreds();
+    if (!creds.admin_password && !creds.admin_token) {
+      setMsg({ type: 'error', text: '관리자 인증이 필요합니다.' });
+      setDeleteTarget(null);
+      return;
+    }
+
+    setDeletingUser(true);
+    try {
+      const res = await fetch('/api/auth/admin/delete-user', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...creds,
+          request_id: deleteTarget.id,
+        }),
+      });
+      if (res.status === 403) {
+        setDeleteTarget(null);
+        if (onUnauthorized) onUnauthorized();
+        return;
+      }
+      const data = await res.json();
+      if (res.ok && data.status === 'success') {
+        setMsg({ type: 'success', text: data.message || '🗑️ 가입자 정보가 영구 삭제되었습니다.' });
+        setDeleteTarget(null);
+        await fetchAllAdminData();
+        if (onPolicyUpdated) onPolicyUpdated();
+      } else {
+        setMsg({ type: 'error', text: data.detail || data.message || '가입자 삭제에 실패했습니다.' });
+        setDeleteTarget(null);
+      }
+    } catch (err) {
+      console.error(err);
+      setMsg({ type: 'error', text: '서버 통신 오류로 가입자를 삭제하지 못했습니다.' });
+      setDeleteTarget(null);
+    } finally {
+      setDeletingUser(false);
+    }
+  };
+
   const toggleShowPassword = (id: number) => {
     setShowPasswordMap((prev) => ({
       ...prev,
@@ -634,7 +834,10 @@ export default function AdminApprovalModal({
     }));
   };
 
-  if (!isOpen) return null;
+  // 이중 보안 가드: 서버 검증된 관리자 세션이 아니면 모달 자체를 렌더링하지 않음
+  const hasToken =
+    typeof window !== 'undefined' && Boolean(sessionStorage.getItem('stock_terminal_admin_token'));
+  if (!isOpen || !isAdminVerified || !hasToken) return null;
 
   return (
     <div className="fixed inset-0 z-[130] bg-[#070b14]/95 backdrop-blur-md flex items-center justify-center p-2 sm:p-4 overflow-y-auto">
@@ -652,28 +855,22 @@ export default function AdminApprovalModal({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {/* 관리자 마스터 암호 입력 & 동기화 */}
-            <div className="flex items-center gap-1.5 bg-[#111927] border border-slate-700 rounded-lg px-2.5 py-1">
-              <span className="text-[11px] text-slate-400 font-bold">마스터 암호:</span>
-              <input
-                type="password"
-                placeholder="암호 입력 (기본 h80494)"
-                value={adminPassword}
-                onChange={(e) => setAdminPassword(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') fetchAllAdminData();
-                }}
-                className="bg-transparent text-white text-xs font-mono outline-none w-32"
-              />
+            {/* 관리자 보안 세션 인증 상태 표시 */}
+            <div className="flex items-center gap-1.5 bg-emerald-950/60 border border-emerald-500/50 rounded-lg px-2.5 py-1.5 text-[11px] text-emerald-300 font-bold">
+              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+              <span>관리자 전용 세션 인증됨</span>
             </div>
 
             <button
               type="button"
-              onClick={() => setActiveTab('trading')}
+              onClick={() => {
+                setActiveTab('presence');
+                fetchAccessAnalytics(selectedAccessDate);
+              }}
               className="px-3 py-1.5 rounded-lg bg-emerald-950/90 hover:bg-emerald-900 border border-emerald-500/60 text-emerald-300 text-xs font-extrabold flex items-center gap-1.5 cursor-pointer transition"
             >
               <span>📡</span>
-              <span>계좌·접속 모니터</span>
+              <span>실시간·일별 접속 현황</span>
             </button>
 
             <button
@@ -697,20 +894,28 @@ export default function AdminApprovalModal({
           </div>
         </div>
 
-        {/* 📊 상단 5대 KPI 요약 카드 그리드 (첨부 이미지와 동일한 레이아웃) */}
+        {/* 📊 상단 5대 KPI 요약 카드 그리드 */}
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
-          {/* 카드 1: 실시간 접속자 / 활성 세션 */}
-          <div className="bg-[#0f1c24] border border-emerald-500/50 rounded-xl p-4 flex items-center gap-3.5 shadow-lg">
+          {/* 카드 1: 실시간 접속자 / 오늘 일별 누적 접속 */}
+          <div
+            onClick={() => {
+              setActiveTab('presence');
+              fetchAccessAnalytics(selectedAccessDate);
+            }}
+            title="클릭하여 실시간·일별 접속 유저 현황을 확인합니다"
+            className="bg-[#0f1c24] hover:bg-[#13252f] border border-emerald-500/50 rounded-xl p-4 flex items-center gap-3.5 shadow-lg cursor-pointer transition"
+          >
             <div className="w-10 h-10 rounded-full bg-emerald-500/20 border border-emerald-400/40 flex items-center justify-center text-emerald-300 text-lg shrink-0">
-              📞
+              📡
             </div>
             <div>
-              <div className="text-[11px] text-slate-400 font-semibold">실시간 접속 · 활성 계좌</div>
-              <div className="text-xl font-black text-emerald-400 mt-0.5">
-                {Math.max(1, tradingOverview.filter((x) => x.account?.is_connected).length)}명 접속중
+              <div className="text-[11px] text-slate-400 font-semibold">실시간 접속 · 오늘 방문</div>
+              <div className="text-xl font-black text-emerald-400 mt-0.5 flex items-center gap-1.5">
+                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse inline-block" />
+                <span>{accessAnalytics ? accessAnalytics.online_count : 1}명 접속중</span>
               </div>
               <div className="text-[10px] text-slate-400 mt-0.5">
-                관리자 1명 · 계좌연결 {tradingOverview.filter((x) => x.account?.is_connected).length}계정
+                오늘 누적 {accessAnalytics ? accessAnalytics.today_unique_users : 1}명 · 일반회원 {accessAnalytics ? accessAnalytics.online_member_count : 0}명
               </div>
             </div>
           </div>
@@ -1083,7 +1288,25 @@ export default function AdminApprovalModal({
                   : 'bg-[#131b2e] text-slate-400 hover:text-white border border-slate-800'
               }`}
             >
-              👥 회원 승인 · 비밀번호 · 메뉴권한 상세 관리 ({requests.length}명)
+              👥 회원 승인 · 삭제 · 메뉴권한 관리 ({requests.length}명)
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('presence');
+                fetchAccessAnalytics(selectedAccessDate);
+              }}
+              className={`px-3.5 py-2 rounded-xl text-xs font-extrabold transition-all cursor-pointer flex items-center gap-1.5 ${
+                activeTab === 'presence'
+                  ? 'bg-emerald-600 text-white shadow-lg'
+                  : 'bg-[#131b2e] text-emerald-300 hover:text-white border border-slate-800'
+              }`}
+            >
+              <span>📡</span>
+              <span>실시간 · 일별 접속 현황</span>
+              <span className="px-1.5 py-0.5 rounded-full bg-black/30 text-[10px] font-mono">
+                🟢 {accessAnalytics ? accessAnalytics.online_count : 0}
+              </span>
             </button>
             <button
               type="button"
@@ -1119,7 +1342,7 @@ export default function AdminApprovalModal({
               </div>
             ) : requests.length === 0 ? (
               <div className="p-10 text-center text-xs text-gray-400">
-                등록된 회원 신청 내역이 없습니다. (우측 상단에 관리자 마스터 암호를 입력하고 [전체 DB 동기화]를 누르면 상세 비밀번호 관리까지 활성화됩니다.)
+                등록된 회원 신청 내역이 없습니다. 우측 상단 [전체 DB 동기화] 버튼을 눌러 최신 내역을 확인해 주세요.
               </div>
             ) : (
               <table className="w-full text-left text-xs">
@@ -1358,6 +1581,16 @@ export default function AdminApprovalModal({
                               대기
                             </button>
                           )}
+                          {!isAdminRow && (
+                            <button
+                              type="button"
+                              onClick={() => setDeleteTarget(req)}
+                              title="이 가입자 계정과 권한·연동 데이터를 영구 삭제합니다"
+                              className="bg-rose-950 hover:bg-rose-700 border border-rose-500/70 text-rose-200 hover:text-white px-2 py-1 rounded text-[11px] font-extrabold transition-all shadow cursor-pointer"
+                            >
+                              🗑️ 삭제
+                            </button>
+                          )}
                         </td>
                       </tr>
                     );
@@ -1365,6 +1598,243 @@ export default function AdminApprovalModal({
                 </tbody>
               </table>
             )}
+          </div>
+        ) : activeTab === 'presence' ? (
+          /* 탭 2: 실시간 접속 중인 유저 & 일별 접속 유저 현황 */
+          <div className="flex-1 overflow-y-auto border border-slate-800 rounded-xl bg-[#090d16] min-h-[300px] p-4 space-y-5">
+            {/* 상단 컨트롤 바 */}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-950/90 border border-emerald-500/60 text-emerald-300 text-xs font-extrabold">
+                  <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                  현재 실시간 접속중: {accessAnalytics?.online_count ?? 0}명 (관리자 {accessAnalytics?.online_admin_count ?? 0} · 회원 {accessAnalytics?.online_member_count ?? 0})
+                </span>
+                <span className="px-2.5 py-1 rounded-full bg-sky-950/80 border border-sky-600/50 text-sky-200 text-xs font-bold">
+                  오늘 누적 접속자: {accessAnalytics?.today_unique_users ?? 0}명 · 로그인 {accessAnalytics?.today_total_logins ?? 0}회
+                </span>
+                {accessAnalytics?.server_time_kst && (
+                  <span className="text-[11px] text-slate-400 font-mono">
+                    기준시각(KST): {accessAnalytics.server_time_kst}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                disabled={loadingAnalytics}
+                onClick={() => fetchAccessAnalytics(selectedAccessDate)}
+                className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 disabled:bg-slate-700 text-white text-xs font-extrabold cursor-pointer transition"
+              >
+                {loadingAnalytics ? '조회 중...' : '🔄 실시간 새로고침'}
+              </button>
+            </div>
+
+            {/* 1) 현재 실시간 접속 중인 유저 테이블 */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <h4 className="text-sm font-extrabold text-emerald-300 flex items-center gap-2">
+                  <span>🟢</span>
+                  <span>현재 실시간 접속 중인 유저 (최근 2분 이내 활성 세션 · 15초 자동 갱신)</span>
+                </h4>
+              </div>
+              <div className="border border-emerald-800/50 rounded-xl overflow-x-auto bg-[#0b1319]">
+                {!accessAnalytics || accessAnalytics.online_users.length === 0 ? (
+                  <div className="p-6 text-center text-xs text-slate-400">
+                    현재 감지된 활성 세션이 없습니다. (로그인 후 몇 초 내 자동으로 집계됩니다.)
+                  </div>
+                ) : (
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-[#0e1c24] text-emerald-200 font-mono border-b border-emerald-900/60">
+                      <tr>
+                        <th className="p-2.5">상태</th>
+                        <th className="p-2.5">구분</th>
+                        <th className="p-2.5">로그인 ID / 성함</th>
+                        <th className="p-2.5">현재 보고 있는 화면</th>
+                        <th className="p-2.5">접속 IP</th>
+                        <th className="p-2.5">기기 · 브라우저</th>
+                        <th className="p-2.5">접속 시작</th>
+                        <th className="p-2.5">최근 활동</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/70 font-mono text-gray-200">
+                      {accessAnalytics.online_users.map((u) => (
+                        <tr key={u.user_id} className="hover:bg-emerald-950/25">
+                          <td className="p-2.5 whitespace-nowrap">
+                            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-emerald-950 border border-emerald-500/70 text-emerald-300 text-[11px] font-extrabold">
+                              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                              접속중
+                              {u.active_sessions > 1 ? ` (${u.active_sessions}탭)` : ''}
+                            </span>
+                          </td>
+                          <td className="p-2.5 whitespace-nowrap font-sans">
+                            {u.is_admin ? (
+                              <span className="px-2 py-0.5 rounded bg-amber-950 border border-amber-500/60 text-amber-300 text-[11px] font-extrabold">
+                                👑 관리자
+                              </span>
+                            ) : (
+                              <span className="px-2 py-0.5 rounded bg-sky-950 border border-sky-600/60 text-sky-300 text-[11px] font-bold">
+                                👤 일반회원
+                              </span>
+                            )}
+                          </td>
+                          <td className="p-2.5">
+                            <span className="font-bold text-white">{u.user_name}</span>
+                            <span className="text-slate-400 ml-1.5 text-[11px]">({u.login_id})</span>
+                          </td>
+                          <td className="p-2.5 font-sans text-cyan-300 font-bold">
+                            {TAB_LABEL_MAP[u.current_tab] || u.current_tab || '-'}
+                          </td>
+                          <td className="p-2.5 text-slate-300">{u.ip_address}</td>
+                          <td className="p-2.5 font-sans text-slate-300">{u.device_summary}</td>
+                          <td className="p-2.5 text-slate-400 text-[11px] whitespace-nowrap">{u.login_at}</td>
+                          <td className="p-2.5 text-emerald-300 text-[11px] whitespace-nowrap">
+                            {u.idle_seconds <= 10 ? '방금 전' : `${u.idle_seconds}초 전`}
+                            <span className="text-slate-500 ml-1">({u.last_seen_at.slice(11)})</span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            </div>
+
+            {/* 2) 일별 접속 현황 요약 + 선택 일자 접속 유저 상세 */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+              {/* 좌측: 일별 접속 요약 (최근 30일) */}
+              <div className="lg:col-span-5 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <h4 className="text-sm font-extrabold text-sky-300 flex items-center gap-1.5">
+                    <span>📅</span>
+                    <span>일별 접속 요약 (최근 30일)</span>
+                  </h4>
+                  <input
+                    type="date"
+                    value={selectedAccessDate || accessAnalytics?.today_date || ''}
+                    onChange={(e) => {
+                      const nextDate = e.target.value;
+                      setSelectedAccessDate(nextDate);
+                      fetchAccessAnalytics(nextDate);
+                    }}
+                    className="bg-[#111927] border border-slate-700 rounded-lg px-2 py-1 text-xs text-white font-mono outline-none focus:border-sky-500"
+                  />
+                </div>
+                <div className="border border-slate-800 rounded-xl overflow-y-auto max-h-[340px] bg-[#0b111d]">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-[#111827] text-slate-300 font-mono border-b border-slate-800 sticky top-0">
+                      <tr>
+                        <th className="p-2">일자 (KST)</th>
+                        <th className="p-2 text-right">총 접속자</th>
+                        <th className="p-2 text-right">회원</th>
+                        <th className="p-2 text-right">로그인</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/70 font-mono">
+                      {(accessAnalytics?.daily_summary || []).map((day) => {
+                        const isSelected = day.access_date === (accessAnalytics?.selected_date || selectedAccessDate);
+                        return (
+                          <tr
+                            key={day.access_date}
+                            onClick={() => {
+                              setSelectedAccessDate(day.access_date);
+                              fetchAccessAnalytics(day.access_date);
+                            }}
+                            className={`cursor-pointer transition ${
+                              isSelected
+                                ? 'bg-sky-950/80 text-white font-extrabold'
+                                : 'hover:bg-slate-800/60 text-slate-300'
+                            }`}
+                          >
+                            <td className="p-2 whitespace-nowrap">
+                              {day.access_date}
+                              {day.access_date === accessAnalytics?.today_date && (
+                                <span className="ml-1.5 px-1.5 py-0.5 rounded bg-emerald-950 border border-emerald-600/60 text-emerald-300 text-[10px]">
+                                  오늘
+                                </span>
+                              )}
+                            </td>
+                            <td className="p-2 text-right text-sky-300 font-bold">{day.total_users}명</td>
+                            <td className="p-2 text-right text-emerald-300">{day.member_users}명</td>
+                            <td className="p-2 text-right text-slate-400">{day.total_logins}회</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              {/* 우측: 선택 일자 접속 유저 상세 목록 */}
+              <div className="lg:col-span-7 space-y-2">
+                <div className="flex items-center justify-between">
+                  <h4 className="text-sm font-extrabold text-amber-300 flex items-center gap-1.5">
+                    <span>🧾</span>
+                    <span>
+                      [{accessAnalytics?.selected_date || selectedAccessDate || '오늘'}] 일별 접속 유저 상세 (
+                      {accessAnalytics?.selected_date_users.length ?? 0}명)
+                    </span>
+                  </h4>
+                </div>
+                <div className="border border-slate-800 rounded-xl overflow-x-auto max-h-[340px] bg-[#0b111d]">
+                  {!accessAnalytics || accessAnalytics.selected_date_users.length === 0 ? (
+                    <div className="p-8 text-center text-xs text-slate-400">
+                      선택한 날짜에 기록된 유저 접속 이력이 없습니다.
+                    </div>
+                  ) : (
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-[#111827] text-slate-300 font-mono border-b border-slate-800 sticky top-0">
+                        <tr>
+                          <th className="p-2">현재</th>
+                          <th className="p-2">유저 (ID)</th>
+                          <th className="p-2">최초 접속</th>
+                          <th className="p-2">최종 활동</th>
+                          <th className="p-2 text-center">로그인</th>
+                          <th className="p-2">마지막 화면</th>
+                          <th className="p-2">접속 IP / 기기</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/70 font-mono text-gray-300">
+                        {accessAnalytics.selected_date_users.map((du) => (
+                          <tr key={`${du.access_date}_${du.user_id}`} className="hover:bg-slate-900/70">
+                            <td className="p-2 whitespace-nowrap">
+                              {du.is_online_now ? (
+                                <span className="px-1.5 py-0.5 rounded-full bg-emerald-950 border border-emerald-500/70 text-emerald-300 text-[10px] font-extrabold">
+                                  🟢 온라인
+                                </span>
+                              ) : (
+                                <span className="px-1.5 py-0.5 rounded-full bg-slate-900 border border-slate-700 text-slate-400 text-[10px]">
+                                  ⚪ 종료
+                                </span>
+                              )}
+                            </td>
+                            <td className="p-2">
+                              <div className="font-bold text-white flex items-center gap-1">
+                                <span>{du.is_admin ? '👑' : '👤'}</span>
+                                <span>{du.user_name}</span>
+                              </div>
+                              <div className="text-[10px] text-slate-400">{du.login_id} ({du.user_id})</div>
+                            </td>
+                            <td className="p-2 text-[11px] text-slate-300 whitespace-nowrap">
+                              {du.first_seen_at.slice(11) || du.first_seen_at}
+                            </td>
+                            <td className="p-2 text-[11px] text-sky-300 whitespace-nowrap">
+                              {du.last_seen_at.slice(11) || du.last_seen_at}
+                            </td>
+                            <td className="p-2 text-center font-bold text-amber-300">{du.login_count}회</td>
+                            <td className="p-2 font-sans text-[11px] text-cyan-200">
+                              {TAB_LABEL_MAP[du.last_tab] || du.last_tab || '-'}
+                            </td>
+                            <td className="p-2 text-[11px]">
+                              <div className="text-slate-300">{du.last_ip}</div>
+                              <div className="text-[10px] text-slate-500 font-sans">{du.device_summary}</div>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              </div>
+            </div>
           </div>
         ) : activeTab === 'trading' ? (
           /* 탭 2: 전 회원 개별 증권사 계좌 및 트레이딩 현황 감독 */
@@ -1375,7 +1845,7 @@ export default function AdminApprovalModal({
               </div>
             ) : tradingOverview.length === 0 ? (
               <div className="p-12 text-center text-xs text-gray-400">
-                우측 상단 [마스터 암호]를 입력하고 [전체 DB 동기화] 버튼을 눌러주세요.
+                우측 상단 [전체 DB 동기화] 버튼을 눌러 회원 계좌 현황을 불러와 주세요.
               </div>
             ) : (
               tradingOverview.map((item) => {
@@ -1614,6 +2084,57 @@ export default function AdminApprovalModal({
                   className="bg-cyan-600 hover:bg-cyan-500 text-black font-extrabold py-2 px-4 rounded-lg shadow transition-all cursor-pointer"
                 >
                   ✉️ 이메일 인증 SMTP 설정 저장
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* 🗑️ 가입자 영구 삭제 확인 모달 */}
+        {deleteTarget && (
+          <div className="fixed inset-0 z-[150] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+            <div className="bg-[#111622] border border-rose-500/70 rounded-2xl p-6 max-w-md w-full space-y-4 shadow-2xl">
+              <div className="flex items-center gap-2 text-rose-400">
+                <span className="text-xl">⚠️</span>
+                <h4 className="text-base font-extrabold">가입자 영구 삭제 확인</h4>
+              </div>
+              <div className="bg-rose-950/30 border border-rose-800/60 rounded-xl p-3.5 text-xs space-y-1.5 text-slate-200">
+                <div>
+                  <span className="text-slate-400">성함:</span>{' '}
+                  <strong className="text-white">{deleteTarget.name}</strong>
+                </div>
+                <div>
+                  <span className="text-slate-400">로그인 ID:</span>{' '}
+                  <strong className="text-purple-300 font-mono">{deleteTarget.login_id || `user_${deleteTarget.id}`}</strong>
+                </div>
+                <div>
+                  <span className="text-slate-400">이메일:</span>{' '}
+                  <span className="font-mono text-slate-300">{deleteTarget.email || '-'}</span>
+                </div>
+                <div>
+                  <span className="text-slate-400">현재 상태:</span>{' '}
+                  <span className="font-bold text-amber-300">{deleteTarget.status}</span>
+                </div>
+              </div>
+              <p className="text-xs text-rose-200/90 leading-relaxed">
+                삭제하면 해당 가입자의 계정 정보, 메뉴 권한, 개별 증권사 연동 설정이 <strong>영구 삭제</strong>되며 현재 접속 중인 세션도 <strong>즉시 강제 로그아웃</strong>됩니다. 계속하시겠습니까?
+              </p>
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={deletingUser}
+                  onClick={() => setDeleteTarget(null)}
+                  className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold cursor-pointer"
+                >
+                  취소
+                </button>
+                <button
+                  type="button"
+                  disabled={deletingUser}
+                  onClick={handleDeleteUser}
+                  className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:bg-slate-700 text-white text-xs font-extrabold cursor-pointer shadow-lg"
+                >
+                  {deletingUser ? '삭제 처리 중...' : '🗑️ 영구 삭제 실행'}
                 </button>
               </div>
             </div>

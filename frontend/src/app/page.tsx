@@ -79,15 +79,29 @@ export default function Home() {
     const targetUid = uidParam !== undefined ? uidParam : userId;
     const targetAdmin = adminParam !== undefined ? adminParam : isAdmin;
     try {
+      const adminToken =
+        typeof window !== 'undefined' ? sessionStorage.getItem('stock_terminal_admin_token') || '' : '';
+      const headers: Record<string, string> = {};
+      if (targetAdmin && adminToken) {
+        headers['X-Admin-Token'] = adminToken;
+      }
       const res = await fetch(
         `/api/auth/menu-permissions?user_id=${encodeURIComponent(targetUid || 'guest')}&is_admin=${targetAdmin ? 'true' : 'false'}`,
-        { cache: 'no-store' }
+        { cache: 'no-store', headers }
       );
       if (res.ok) {
         const json = await res.json();
         if (json.success && json.data) {
           setMenuPermissions(json.data.permissions || {});
-          setAccountApproved(Boolean(json.data.account_approved ?? targetAdmin));
+          setAccountApproved(Boolean(json.data.account_approved ?? false));
+          if (targetAdmin && !json.data.is_admin) {
+            setIsAdmin(false);
+            setShowAdminModal(false);
+            if (typeof window !== 'undefined') {
+              sessionStorage.removeItem('stock_terminal_is_admin');
+              sessionStorage.removeItem('stock_terminal_admin_token');
+            }
+          }
           if (json.data.mode) setMenuPolicyMode(json.data.mode);
           if (json.data.notice_message) setMenuNoticeMessage(json.data.notice_message);
           if (json.data.general_notice_message) setGeneralNoticeMessage(json.data.general_notice_message);
@@ -188,26 +202,134 @@ export default function Home() {
   const [news, setNews] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
 
-  // 초기 인증 상태 확인 (sessionStorage 사용: 브라우저 닫으면 세션 종료)
+  // 초기 인증 상태 확인 (sessionStorage 사용 + 관리자는 반드시 서버 토큰 검증 통과 시에만 허용)
   useEffect(() => {
-    if (typeof window !== 'undefined') {
-      // 레거시 localStorage 데이터 정리
-      localStorage.removeItem('stock_terminal_auth');
+    let active = true;
+    const verifyInitialSession = async () => {
+      if (typeof window !== 'undefined') {
+        localStorage.removeItem('stock_terminal_auth');
 
-      const auth = sessionStorage.getItem('stock_terminal_auth');
-      if (auth === 'true') {
-        setIsAuthenticated(true);
-        const adminFlag = sessionStorage.getItem('stock_terminal_is_admin') === 'true';
-        if (adminFlag) {
-          setIsAdmin(true);
+        const auth = sessionStorage.getItem('stock_terminal_auth');
+        if (auth === 'true') {
+          const rawAdminFlag = sessionStorage.getItem('stock_terminal_is_admin') === 'true';
+          const adminToken = sessionStorage.getItem('stock_terminal_admin_token') || '';
+          let verifiedAdmin = false;
+
+          if (rawAdminFlag && adminToken) {
+            try {
+              const vRes = await fetch('/api/auth/verify-admin-session', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ admin_token: adminToken }),
+              });
+              if (vRes.ok) {
+                const vJson = await vRes.json();
+                verifiedAdmin = Boolean(vJson?.is_admin);
+              }
+            } catch {
+              verifiedAdmin = false;
+            }
+          }
+
+          if (!active) return;
+          if (!verifiedAdmin) {
+            sessionStorage.removeItem('stock_terminal_is_admin');
+            sessionStorage.removeItem('stock_terminal_admin_token');
+          }
+          const storedUid = sessionStorage.getItem('stock_terminal_user_id') || '';
+          // 일반 회원이 user_id='admin'으로 위조한 경우 즉시 로그아웃 차단
+          if (!verifiedAdmin && (storedUid === 'admin' || storedUid === 'user_1')) {
+            sessionStorage.removeItem('stock_terminal_auth');
+            sessionStorage.removeItem('stock_terminal_user_id');
+            setIsAuthenticated(false);
+            setIsAdmin(false);
+            setAuthChecked(true);
+            return;
+          }
+          setIsAdmin(verifiedAdmin);
+          setUserName(sessionStorage.getItem('stock_terminal_user_name') || '');
+          setUserId(storedUid || (verifiedAdmin ? 'admin' : 'guest'));
+          setIsAuthenticated(true);
         }
-        setUserName(sessionStorage.getItem('stock_terminal_user_name') || '');
-        const storedUid = sessionStorage.getItem('stock_terminal_user_id');
-        setUserId(storedUid || (adminFlag ? 'admin' : 'guest'));
       }
-    }
-    setAuthChecked(true);
+      if (active) setAuthChecked(true);
+    };
+    verifyInitialSession();
+    return () => {
+      active = false;
+    };
   }, []);
+
+  // 실시간 접속 상태 하트비트 (30초 주기 + 탭 변경 시) & 브라우저 종료 시 세션 해제
+  useEffect(() => {
+    if (!isAuthenticated || !userId || userId === 'guest') return;
+    let active = true;
+
+    const sendHeartbeat = async () => {
+      if (typeof window === 'undefined') return;
+      const sid = sessionStorage.getItem('stock_terminal_session_id') || '';
+      const loginId = sessionStorage.getItem('stock_terminal_login_id') || '';
+      const adminToken = isAdmin ? sessionStorage.getItem('stock_terminal_admin_token') || '' : '';
+      try {
+        const res = await fetch('/api/auth/heartbeat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            session_id: sid,
+            user_id: userId,
+            login_id: loginId,
+            user_name: userName || loginId || userId,
+            admin_token: adminToken,
+            current_tab: activeTab,
+          }),
+        });
+        if (!active || !res.ok) return;
+        const data = await res.json();
+        if (data?.session_id && !sid) {
+          sessionStorage.setItem('stock_terminal_session_id', String(data.session_id));
+        }
+        if (data?.force_logout) {
+          sessionStorage.removeItem('stock_terminal_auth');
+          sessionStorage.removeItem('stock_terminal_is_admin');
+          sessionStorage.removeItem('stock_terminal_admin_token');
+          sessionStorage.removeItem('stock_terminal_session_id');
+          sessionStorage.removeItem('stock_terminal_login_id');
+          sessionStorage.removeItem('stock_terminal_user_name');
+          sessionStorage.removeItem('stock_terminal_user_id');
+          setIsAdmin(false);
+          setShowAdminModal(false);
+          setInspectingUser(null);
+          setIsAuthenticated(false);
+        }
+      } catch {
+        // ignore transient network error
+      }
+    };
+
+    sendHeartbeat();
+    const hbTimer = setInterval(() => {
+      if (!document.hidden) sendHeartbeat();
+    }, 30000);
+
+    const handlePageHide = () => {
+      try {
+        const sid = sessionStorage.getItem('stock_terminal_session_id') || '';
+        const payload = JSON.stringify({ session_id: sid, user_id: userId });
+        if (navigator.sendBeacon) {
+          navigator.sendBeacon('/api/auth/logout', new Blob([payload], { type: 'application/json' }));
+        }
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener('pagehide', handlePageHide);
+
+    return () => {
+      active = false;
+      clearInterval(hbTimer);
+      window.removeEventListener('pagehide', handlePageHide);
+    };
+  }, [isAuthenticated, userId, userName, isAdmin, activeTab]);
 
   useEffect(() => {
     let isMounted = true;
@@ -286,16 +408,21 @@ export default function Home() {
         onAuthenticate={() => {
           setIsAuthenticated(true);
           if (typeof window !== 'undefined') {
-            const adminFlag = sessionStorage.getItem('stock_terminal_is_admin') === 'true';
+            const adminFlag =
+              sessionStorage.getItem('stock_terminal_is_admin') === 'true' &&
+              Boolean(sessionStorage.getItem('stock_terminal_admin_token'));
             if (adminFlag) {
               setIsAdmin(true);
             } else {
+              sessionStorage.removeItem('stock_terminal_is_admin');
+              sessionStorage.removeItem('stock_terminal_admin_token');
               setIsAdmin(false);
             }
             setUserName(sessionStorage.getItem('stock_terminal_user_name') || '');
             const storedUid = sessionStorage.getItem('stock_terminal_user_id');
             setUserId(storedUid || (adminFlag ? 'admin' : 'guest'));
             setInspectingUser(null);
+            setShowAdminModal(false);
           }
         }}
       />
@@ -498,14 +625,24 @@ export default function Home() {
                       onClick={() => {
                         setShowAdminDropdown(false);
                         if (typeof window !== 'undefined') {
+                          const sid = sessionStorage.getItem('stock_terminal_session_id') || '';
+                          const tok = sessionStorage.getItem('stock_terminal_admin_token') || '';
+                          fetch('/api/auth/logout', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ session_id: sid, user_id: userId, admin_token: tok }),
+                          }).catch(() => {});
                           sessionStorage.removeItem('stock_terminal_auth');
                           sessionStorage.removeItem('stock_terminal_is_admin');
                           sessionStorage.removeItem('stock_terminal_admin_token');
+                          sessionStorage.removeItem('stock_terminal_session_id');
+                          sessionStorage.removeItem('stock_terminal_login_id');
                           sessionStorage.removeItem('stock_terminal_user_name');
                           sessionStorage.removeItem('stock_terminal_user_id');
                           localStorage.removeItem('stock_terminal_auth');
                         }
                         setIsAdmin(false);
+                        setShowAdminModal(false);
                         setInspectingUser(null);
                         setIsAuthenticated(false);
                       }}
@@ -1051,11 +1188,20 @@ export default function Home() {
         <div>MARKET OPEN</div>
       </footer>
 
-      {/* 관리자 승인 관리 및 회원별 개별 계좌 감독 모달 (오직 관리자일 때만 렌더) */}
+      {/* 관리자 승인 관리 및 회원별 개별 계좌 감독 모달 (서버 검증된 관리자만 렌더) */}
       {isAdmin && (
         <AdminApprovalModal
           isOpen={showAdminModal}
+          isAdminVerified={isAdmin}
           onClose={() => setShowAdminModal(false)}
+          onUnauthorized={() => {
+            setShowAdminModal(false);
+            setIsAdmin(false);
+            if (typeof window !== 'undefined') {
+              sessionStorage.removeItem('stock_terminal_is_admin');
+              sessionStorage.removeItem('stock_terminal_admin_token');
+            }
+          }}
           onPolicyUpdated={() => fetchUserMenuPermissions(userId, isAdmin)}
           onInspectUser={(targetUid, targetName) => {
             if (targetUid === 'admin') {
@@ -1081,6 +1227,7 @@ export default function Home() {
         isOpen={showChangePasswordModal}
         onClose={() => setShowChangePasswordModal(false)}
         defaultName={userName}
+        isAdmin={isAdmin}
       />
     </div>
   );

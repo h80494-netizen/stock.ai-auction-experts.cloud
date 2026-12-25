@@ -202,6 +202,45 @@ def init_db():
         )
     ''')
 
+    # 실시간 접속 세션 테이블 (현재 접속 중인 유저 추적)
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS user_presence_sessions (
+            session_id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            login_id TEXT,
+            user_name TEXT,
+            is_admin INTEGER DEFAULT 0,
+            ip_address TEXT,
+            user_agent TEXT,
+            current_tab TEXT,
+            login_at TEXT,
+            last_seen_at TEXT,
+            last_seen_epoch REAL DEFAULT 0,
+            is_active INTEGER DEFAULT 1
+        )
+    ''')
+    c.execute('CREATE INDEX IF NOT EXISTS idx_presence_active_epoch ON user_presence_sessions (is_active, last_seen_epoch)')
+
+    # 일별 접속 유저 집계 테이블 (KST 날짜별 접속 현황)
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS user_daily_access_logs (
+            access_date TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            login_id TEXT,
+            user_name TEXT,
+            is_admin INTEGER DEFAULT 0,
+            first_seen_at TEXT,
+            last_seen_at TEXT,
+            login_count INTEGER DEFAULT 1,
+            heartbeat_count INTEGER DEFAULT 1,
+            last_ip TEXT,
+            last_user_agent TEXT,
+            last_tab TEXT,
+            PRIMARY KEY (access_date, user_id)
+        )
+    ''')
+    c.execute('CREATE INDEX IF NOT EXISTS idx_daily_access_date ON user_daily_access_logs (access_date)')
+
     # 회원별 개별 증권사 계좌 연동 및 운용 설정 테이블 (관리자 및 개별 회원 비밀 계좌 분리)
     c.execute('''
         CREATE TABLE IF NOT EXISTS user_trading_accounts (
@@ -2624,8 +2663,91 @@ def update_user_request_status(request_id: int, status: str):
         SET status = ?, approved_at = ?
         WHERE id = ?
     ''', (status, approved_at, request_id))
+    if status in ('rejected', 'pending'):
+        c.execute('UPDATE user_presence_sessions SET is_active = 0 WHERE user_id = ?', (f"user_{request_id}",))
     conn.commit()
     conn.close()
+
+
+def delete_user_request(request_id: int) -> dict:
+    """
+    [관리자 전용] 가입자(회원)를 완전 삭제하고 연관된 권한 정책·계좌·보유 데이터·활성 세션을 정리합니다.
+    관리자(주인장) 계정은 삭제 불가로 보호됩니다.
+    """
+    conn = get_db_connection()
+    c = conn.cursor()
+    c.execute(
+        'SELECT id, login_id, name, email, status FROM user_access_requests WHERE id = ?',
+        (request_id,),
+    )
+    row = c.fetchone()
+    if not row:
+        conn.close()
+        raise ValueError("해당 가입자 정보를 찾을 수 없습니다.")
+
+    clean_login = (row["login_id"] or "").strip().lower()
+    clean_email = (row["email"] or "").strip().lower()
+    if int(row["id"]) == 1 or clean_login == "admin" or clean_email == "h80494@gmail.com":
+        conn.close()
+        raise ValueError("관리자(주인장) 계정은 삭제할 수 없습니다.")
+
+    uid = f"user_{row['id']}"
+    display_name = row["name"] or row["login_id"] or uid
+
+    c.execute('DELETE FROM user_access_requests WHERE id = ?', (request_id,))
+    # 연관 활성 세션 즉시 종료 및 개별 트레이딩 설정 정리
+    for sql, params in [
+        ('UPDATE user_presence_sessions SET is_active = 0 WHERE user_id = ?', (uid,)),
+        ('DELETE FROM user_trading_accounts WHERE user_id = ?', (uid,)),
+        ('DELETE FROM holdings WHERE user_id = ?', (uid,)),
+        ('DELETE FROM trade_ledger WHERE user_id = ?', (uid,)),
+        ('DELETE FROM trading_ledger WHERE user_id = ?', (uid,)),
+        ('DELETE FROM pnl_history WHERE user_id = ?', (uid,)),
+        ('DELETE FROM tetris_screener_saved_config WHERE user_id = ?', (uid,)),
+    ]:
+        try:
+            c.execute(sql, params)
+        except Exception:
+            pass
+    if clean_email:
+        try:
+            c.execute('DELETE FROM email_verifications WHERE email = ?', (clean_email,))
+        except Exception:
+            pass
+    conn.commit()
+    conn.close()
+
+    # 메뉴 권한 정책에서도 삭제된 회원 ID 제거
+    try:
+        policy = get_menu_access_policy()
+        allowed_set = set(policy.get("allowed_user_ids") or [])
+        blocked_set = set(policy.get("general_blocked_user_ids") or [])
+        changed = (uid in allowed_set) or (uid in blocked_set)
+        allowed_set.discard(uid)
+        blocked_set.discard(uid)
+        menu_map = dict(policy.get("menu_allowed_users") or {})
+        for m_id in policy.get("restricted_menus") or []:
+            s = set(menu_map.get(m_id) or [])
+            if uid in s:
+                s.discard(uid)
+                changed = True
+            menu_map[m_id] = list(s)
+        if changed:
+            save_menu_access_policy({
+                "allowed_user_ids": list(allowed_set),
+                "menu_allowed_users": menu_map,
+                "general_blocked_user_ids": list(blocked_set),
+            })
+    except Exception:
+        pass
+
+    return {
+        "success": True,
+        "deleted_id": request_id,
+        "deleted_user_id": uid,
+        "deleted_name": display_name,
+        "message": f"🗑️ [{display_name} ({row['login_id'] or uid})] 회원 정보가 영구 삭제되었습니다.",
+    }
 
 def verify_user_password(password: str, login_id: str = ""):
     admin_master = get_admin_master_password()
@@ -3093,23 +3215,451 @@ GENERAL_MENU_ITEMS = [
 ]
 
 
+def _kst_now():
+    import datetime
+    return datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9)))
+
+
+def _parse_ua_summary(ua: str) -> str:
+    s = (ua or "").strip()
+    if not s:
+        return "알 수 없음"
+    low = s.lower()
+    if "iphone" in low or "ipad" in low:
+        device = "iOS"
+    elif "android" in low:
+        device = "Android"
+    elif "windows" in low:
+        device = "Windows"
+    elif "macintosh" in low or "mac os" in low:
+        device = "macOS"
+    elif "linux" in low:
+        device = "Linux"
+    else:
+        device = "기타 기기"
+
+    if "edg/" in low:
+        browser = "Edge"
+    elif "whale/" in low:
+        browser = "Whale"
+    elif "chrome/" in low and "safari/" in low:
+        browser = "Chrome"
+    elif "firefox/" in low:
+        browser = "Firefox"
+    elif "safari/" in low:
+        browser = "Safari"
+    else:
+        browser = "브라우저"
+    return f"{device} · {browser}"
+
+
+def record_user_login_session(
+    user_id: str,
+    login_id: str = "",
+    user_name: str = "",
+    is_admin: bool = False,
+    ip_address: str = "",
+    user_agent: str = "",
+    current_tab: str = "",
+) -> str:
+    """로그인 성공 시 실시간 접속 세션 및 KST 일별 접속 로그를 기록하고 session_id를 반환합니다."""
+    import secrets
+    import time
+
+    now_dt = _kst_now()
+    now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+    today_str = now_dt.strftime("%Y-%m-%d")
+    now_epoch = time.time()
+    session_id = secrets.token_hex(16)
+
+    clean_uid = (user_id or ("admin" if is_admin else "guest")).strip()
+    clean_login = (login_id or clean_uid).strip()
+    clean_name = (user_name or clean_login).strip()
+    clean_ip = (ip_address or "-").strip()[:64]
+    clean_ua = (user_agent or "").strip()[:300]
+    clean_tab = (current_tab or "").strip()[:64]
+    admin_int = 1 if is_admin else 0
+
+    conn = get_db_connection()
+    c = conn.cursor()
+    c.execute(
+        '''
+        INSERT INTO user_presence_sessions
+            (session_id, user_id, login_id, user_name, is_admin, ip_address, user_agent, current_tab, login_at, last_seen_at, last_seen_epoch, is_active)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+        ''',
+        (session_id, clean_uid, clean_login, clean_name, admin_int, clean_ip, clean_ua, clean_tab, now_str, now_str, now_epoch),
+    )
+
+    c.execute(
+        'SELECT login_count, heartbeat_count FROM user_daily_access_logs WHERE access_date = ? AND user_id = ?',
+        (today_str, clean_uid),
+    )
+    existing = c.fetchone()
+    if existing:
+        c.execute(
+            '''
+            UPDATE user_daily_access_logs
+            SET login_id = ?, user_name = ?, is_admin = ?, last_seen_at = ?,
+                login_count = COALESCE(login_count, 0) + 1,
+                heartbeat_count = COALESCE(heartbeat_count, 0) + 1,
+                last_ip = ?, last_user_agent = ?, last_tab = CASE WHEN ? != '' THEN ? ELSE last_tab END
+            WHERE access_date = ? AND user_id = ?
+            ''',
+            (clean_login, clean_name, admin_int, now_str, clean_ip, clean_ua, clean_tab, clean_tab, today_str, clean_uid),
+        )
+    else:
+        c.execute(
+            '''
+            INSERT INTO user_daily_access_logs
+                (access_date, user_id, login_id, user_name, is_admin, first_seen_at, last_seen_at, login_count, heartbeat_count, last_ip, last_user_agent, last_tab)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, ?)
+            ''',
+            (today_str, clean_uid, clean_login, clean_name, admin_int, now_str, now_str, clean_ip, clean_ua, clean_tab),
+        )
+    conn.commit()
+    conn.close()
+    return session_id
+
+
+def touch_user_heartbeat(
+    session_id: str,
+    user_id: str,
+    login_id: str = "",
+    user_name: str = "",
+    is_admin: bool = False,
+    ip_address: str = "",
+    user_agent: str = "",
+    current_tab: str = "",
+) -> dict:
+    """로그인된 유저의 실시간 온라인 상태와 일별 활동 이력을 갱신합니다. 삭제/차단 회원은 force_logout=True를 반환합니다."""
+    import secrets
+    import time
+
+    clean_uid = (user_id or "").strip()
+    if not clean_uid or clean_uid.lower() == "guest":
+        return {"ok": False, "force_logout": False}
+
+    # 일반 회원 계정이 삭제되었거나 거절/대기 상태로 전환되었는지 실시간 확인
+    resolved_login = (login_id or clean_uid).strip()
+    resolved_name = (user_name or resolved_login).strip()
+    if not is_admin and clean_uid.startswith("user_"):
+        try:
+            req_id = int(clean_uid.split("_", 1)[1])
+            conn_chk = get_db_connection()
+            c_chk = conn_chk.cursor()
+            c_chk.execute(
+                "SELECT login_id, name, status FROM user_access_requests WHERE id = ?",
+                (req_id,),
+            )
+            r_chk = c_chk.fetchone()
+            conn_chk.close()
+            if not r_chk or str(r_chk["status"] or "") != "approved":
+                close_user_session(session_id, clean_uid)
+                return {
+                    "ok": False,
+                    "force_logout": True,
+                    "reason": "deleted" if not r_chk else str(r_chk["status"] or "revoked"),
+                }
+            resolved_login = (r_chk["login_id"] or resolved_login).strip()
+            resolved_name = (r_chk["name"] or resolved_name).strip()
+        except Exception:
+            pass
+
+    now_dt = _kst_now()
+    now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+    today_str = now_dt.strftime("%Y-%m-%d")
+    now_epoch = time.time()
+    clean_sid = (session_id or "").strip() or secrets.token_hex(16)
+    clean_ip = (ip_address or "-").strip()[:64]
+    clean_ua = (user_agent or "").strip()[:300]
+    clean_tab = (current_tab or "").strip()[:64]
+    admin_int = 1 if is_admin else 0
+
+    conn = get_db_connection()
+    c = conn.cursor()
+    c.execute('SELECT session_id FROM user_presence_sessions WHERE session_id = ?', (clean_sid,))
+    if c.fetchone():
+        c.execute(
+            '''
+            UPDATE user_presence_sessions
+            SET user_id = ?, login_id = ?, user_name = ?, is_admin = ?,
+                ip_address = CASE WHEN ? != '' AND ? != '-' THEN ? ELSE ip_address END,
+                user_agent = CASE WHEN ? != '' THEN ? ELSE user_agent END,
+                current_tab = CASE WHEN ? != '' THEN ? ELSE current_tab END,
+                last_seen_at = ?, last_seen_epoch = ?, is_active = 1
+            WHERE session_id = ?
+            ''',
+            (
+                clean_uid, resolved_login, resolved_name, admin_int,
+                clean_ip, clean_ip, clean_ip,
+                clean_ua, clean_ua,
+                clean_tab, clean_tab,
+                now_str, now_epoch, clean_sid,
+            ),
+        )
+    else:
+        c.execute(
+            '''
+            INSERT INTO user_presence_sessions
+                (session_id, user_id, login_id, user_name, is_admin, ip_address, user_agent, current_tab, login_at, last_seen_at, last_seen_epoch, is_active)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+            ''',
+            (clean_sid, clean_uid, resolved_login, resolved_name, admin_int, clean_ip, clean_ua, clean_tab, now_str, now_str, now_epoch),
+        )
+
+    c.execute(
+        'SELECT login_count FROM user_daily_access_logs WHERE access_date = ? AND user_id = ?',
+        (today_str, clean_uid),
+    )
+    if c.fetchone():
+        c.execute(
+            '''
+            UPDATE user_daily_access_logs
+            SET login_id = ?, user_name = ?, is_admin = ?, last_seen_at = ?,
+                heartbeat_count = COALESCE(heartbeat_count, 0) + 1,
+                last_ip = CASE WHEN ? != '' AND ? != '-' THEN ? ELSE last_ip END,
+                last_user_agent = CASE WHEN ? != '' THEN ? ELSE last_user_agent END,
+                last_tab = CASE WHEN ? != '' THEN ? ELSE last_tab END
+            WHERE access_date = ? AND user_id = ?
+            ''',
+            (
+                resolved_login, resolved_name, admin_int, now_str,
+                clean_ip, clean_ip, clean_ip,
+                clean_ua, clean_ua,
+                clean_tab, clean_tab,
+                today_str, clean_uid,
+            ),
+        )
+    else:
+        c.execute(
+            '''
+            INSERT INTO user_daily_access_logs
+                (access_date, user_id, login_id, user_name, is_admin, first_seen_at, last_seen_at, login_count, heartbeat_count, last_ip, last_user_agent, last_tab)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, ?)
+            ''',
+            (today_str, clean_uid, resolved_login, resolved_name, admin_int, now_str, now_str, clean_ip, clean_ua, clean_tab),
+        )
+
+    # 24시간 이상 오래된 비활성 세션 정리
+    c.execute('DELETE FROM user_presence_sessions WHERE last_seen_epoch < ?', (now_epoch - 86400.0,))
+    conn.commit()
+    conn.close()
+    return {"ok": True, "session_id": clean_sid, "force_logout": False}
+
+
+def close_user_session(session_id: str = "", user_id: str = ""):
+    clean_sid = (session_id or "").strip()
+    clean_uid = (user_id or "").strip()
+    if not clean_sid and not clean_uid:
+        return
+    conn = get_db_connection()
+    c = conn.cursor()
+    if clean_sid:
+        c.execute('UPDATE user_presence_sessions SET is_active = 0 WHERE session_id = ?', (clean_sid,))
+    elif clean_uid:
+        c.execute('UPDATE user_presence_sessions SET is_active = 0 WHERE user_id = ?', (clean_uid,))
+    conn.commit()
+    conn.close()
+
+
+def get_admin_access_analytics(selected_date: str = "", days: int = 30, online_window_sec: int = 120) -> dict:
+    """
+    [관리자 전용] 실시간 접속 중인 유저 목록 + 최근 N일 일별 접속 요약 + 선택 일자 접속 유저 상세를 반환합니다.
+    """
+    import time
+
+    now_dt = _kst_now()
+    today_str = now_dt.strftime("%Y-%m-%d")
+    target_date = (selected_date or "").strip() or today_str
+    now_epoch = time.time()
+    cutoff_epoch = now_epoch - float(max(30, online_window_sec))
+    days_limit = max(1, min(90, int(days or 30)))
+
+    conn = get_db_connection()
+    c = conn.cursor()
+
+    # 1) 현재 실시간 접속 중인 유저 (최근 online_window_sec 이내 하트비트 + is_active=1)
+    c.execute(
+        '''
+        SELECT session_id, user_id, login_id, user_name, is_admin, ip_address, user_agent, current_tab, login_at, last_seen_at, last_seen_epoch
+        FROM user_presence_sessions
+        WHERE is_active = 1 AND last_seen_epoch >= ?
+        ORDER BY last_seen_epoch DESC
+        ''',
+        (cutoff_epoch,),
+    )
+    raw_online = [dict(r) for r in c.fetchall()]
+
+    # 유저별 최신 세션 기준으로 중복 제거(동시 탭 수 함께 집계)
+    online_by_uid = {}
+    for row in raw_online:
+        uid = row["user_id"]
+        if uid not in online_by_uid:
+            idle_sec = max(0, int(now_epoch - float(row.get("last_seen_epoch") or now_epoch)))
+            online_by_uid[uid] = {
+                "user_id": uid,
+                "login_id": row.get("login_id") or uid,
+                "user_name": row.get("user_name") or row.get("login_id") or uid,
+                "is_admin": bool(row.get("is_admin")),
+                "ip_address": row.get("ip_address") or "-",
+                "device_summary": _parse_ua_summary(row.get("user_agent") or ""),
+                "current_tab": row.get("current_tab") or "-",
+                "login_at": row.get("login_at") or "",
+                "last_seen_at": row.get("last_seen_at") or "",
+                "idle_seconds": idle_sec,
+                "active_sessions": 1,
+            }
+        else:
+            online_by_uid[uid]["active_sessions"] += 1
+
+    online_users = sorted(
+        online_by_uid.values(),
+        key=lambda x: (0 if x["is_admin"] else 1, x["idle_seconds"]),
+    )
+    online_uid_set = set(online_by_uid.keys())
+
+    # 2) 최근 N일 일별 요약
+    c.execute(
+        '''
+        SELECT
+            access_date,
+            COUNT(DISTINCT user_id) AS total_users,
+            SUM(CASE WHEN is_admin = 1 THEN 1 ELSE 0 END) AS admin_users,
+            SUM(CASE WHEN is_admin = 0 THEN 1 ELSE 0 END) AS member_users,
+            SUM(COALESCE(login_count, 1)) AS total_logins,
+            MAX(last_seen_at) AS latest_activity_at
+        FROM user_daily_access_logs
+        GROUP BY access_date
+        ORDER BY access_date DESC
+        LIMIT ?
+        ''',
+        (days_limit,),
+    )
+    daily_summary = [dict(r) for r in c.fetchall()]
+
+    # 오늘 날짜가 비어있더라도 상단 선택지에 포함되도록 보장
+    summary_dates = {d["access_date"] for d in daily_summary}
+    if today_str not in summary_dates:
+        daily_summary.insert(
+            0,
+            {
+                "access_date": today_str,
+                "total_users": 0,
+                "admin_users": 0,
+                "member_users": 0,
+                "total_logins": 0,
+                "latest_activity_at": "",
+            },
+        )
+
+    # 3) 선택된 날짜의 접속 유저 상세 목록
+    c.execute(
+        '''
+        SELECT
+            access_date, user_id, login_id, user_name, is_admin,
+            first_seen_at, last_seen_at, login_count, heartbeat_count,
+            last_ip, last_user_agent, last_tab
+        FROM user_daily_access_logs
+        WHERE access_date = ?
+        ORDER BY last_seen_at DESC
+        ''',
+        (target_date,),
+    )
+    selected_rows = []
+    for r in c.fetchall():
+        d = dict(r)
+        selected_rows.append(
+            {
+                "access_date": d["access_date"],
+                "user_id": d["user_id"],
+                "login_id": d.get("login_id") or d["user_id"],
+                "user_name": d.get("user_name") or d.get("login_id") or d["user_id"],
+                "is_admin": bool(d.get("is_admin")),
+                "is_online_now": d["user_id"] in online_uid_set,
+                "first_seen_at": d.get("first_seen_at") or "",
+                "last_seen_at": d.get("last_seen_at") or "",
+                "login_count": int(d.get("login_count") or 1),
+                "heartbeat_count": int(d.get("heartbeat_count") or 1),
+                "last_ip": d.get("last_ip") or "-",
+                "device_summary": _parse_ua_summary(d.get("last_user_agent") or ""),
+                "last_tab": d.get("last_tab") or "-",
+            }
+        )
+
+    today_row = next((d for d in daily_summary if d["access_date"] == today_str), None)
+    conn.close()
+
+    return {
+        "server_time_kst": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
+        "today_date": today_str,
+        "selected_date": target_date,
+        "online_window_sec": online_window_sec,
+        "online_count": len(online_users),
+        "online_admin_count": sum(1 for u in online_users if u["is_admin"]),
+        "online_member_count": sum(1 for u in online_users if not u["is_admin"]),
+        "today_unique_users": int(today_row["total_users"]) if today_row else 0,
+        "today_member_users": int(today_row["member_users"]) if today_row else 0,
+        "today_total_logins": int(today_row["total_logins"]) if today_row else 0,
+        "online_users": online_users,
+        "daily_summary": daily_summary,
+        "selected_date_users": selected_rows,
+    }
+
+
+def _get_valid_admin_tokens() -> list:
+    import json
+    tokens = []
+    raw_list = get_system_setting("admin_session_tokens_json", "").strip()
+    if raw_list:
+        try:
+            parsed = json.loads(raw_list)
+            if isinstance(parsed, list):
+                tokens.extend([str(t).strip() for t in parsed if str(t).strip()])
+        except Exception:
+            pass
+    legacy = get_system_setting("admin_session_token", "").strip()
+    if legacy and legacy not in tokens:
+        tokens.append(legacy)
+    return tokens
+
+
 def issue_admin_session_token() -> str:
-    """관리자 로그인 시 발급하는 서버 검증용 보안 토큰 (DB 영속 저장, 서버 재기동 후에도 유지)."""
+    """관리자 로그인 시 발급하는 서버 검증용 보안 토큰 (최근 5개 동시 세션 유지, DB 영속 저장)."""
+    import json
     import secrets
     token = secrets.token_hex(24)
+    tokens = _get_valid_admin_tokens()
+    tokens.append(token)
+    tokens = tokens[-5:]
     set_system_setting("admin_session_token", token)
+    set_system_setting("admin_session_tokens_json", json.dumps(tokens))
     return token
+
+
+def revoke_admin_session_token(admin_token: str = "") -> None:
+    """관리자 로그아웃 시 해당 관리자 세션 토큰을 즉시 폐기합니다."""
+    import json
+    clean_tok = (admin_token or "").strip()
+    if not clean_tok:
+        return
+    tokens = [t for t in _get_valid_admin_tokens() if t != clean_tok]
+    set_system_setting("admin_session_tokens_json", json.dumps(tokens))
+    if get_system_setting("admin_session_token", "").strip() == clean_tok:
+        set_system_setting("admin_session_token", tokens[-1] if tokens else "")
 
 
 def verify_admin_credential(admin_password: str = "", admin_token: str = "") -> bool:
     """관리자 마스터 암호 또는 유효한 관리자 세션 토큰 중 하나가 일치하면 True."""
+    import secrets
     clean_pw = (admin_password or "").strip()
     clean_tok = (admin_token or "").strip()
-    if clean_pw and clean_pw == get_admin_master_password():
+    if clean_pw and secrets.compare_digest(clean_pw, get_admin_master_password()):
         return True
-    saved_tok = get_system_setting("admin_session_token", "").strip()
-    if clean_tok and saved_tok and clean_tok == saved_tok:
-        return True
+    if clean_tok:
+        for saved_tok in _get_valid_admin_tokens():
+            if saved_tok and secrets.compare_digest(clean_tok, saved_tok):
+                return True
     return False
 
 
@@ -3261,7 +3811,7 @@ def get_user_menu_permissions(user_id: str = "guest", is_admin: bool = False) ->
         admin_flag = False
     else:
         uid = _norm_uid(raw_uid)
-        admin_flag = bool(is_admin and uid == "admin") or (raw_uid in ("admin", "user_1"))
+        admin_flag = bool(is_admin and uid == "admin")
     mode = policy["mode"]
     g_mode = policy.get("general_mode", "APPROVED_APPLICANTS")
     allowed_global = set(policy.get("allowed_user_ids") or [])
@@ -3324,13 +3874,13 @@ def get_user_menu_permissions(user_id: str = "guest", is_admin: bool = False) ->
         "general_mode": g_mode,
         "restricted_menus": [m[0] for m in RESTRICTED_MENU_ITEMS],
         "general_menus": [m[0] for m in GENERAL_MENU_ITEMS],
-        "general_enabled_menus": list(policy.get("general_enabled_menus") or []),
-        "general_blocked_user_ids": list(policy.get("general_blocked_user_ids") or []),
+        "general_enabled_menus": list(policy.get("general_enabled_menus") or []) if admin_flag else [],
+        "general_blocked_user_ids": list(policy.get("general_blocked_user_ids") or []) if admin_flag else [],
         "has_any_special": has_any_special,
         "has_any_general": has_any_general,
         "permissions": permissions,
-        "allowed_user_ids": policy.get("allowed_user_ids") or [],
-        "menu_allowed_users": menu_map,
+        "allowed_user_ids": (policy.get("allowed_user_ids") or []) if admin_flag else [],
+        "menu_allowed_users": menu_map if admin_flag else {},
         "notice_message": policy.get("notice_message") or "",
         "general_notice_message": policy.get("general_notice_message") or "",
         "updated_at": policy.get("updated_at") or "",
