@@ -1520,6 +1520,9 @@ def execute_etf_us_rebalance_or_order(
                     )
 
         if not sell_plan and not buy_plan:
+            if action == "AUTO_ROTATE":
+                us_today_hold = _get_us_et_now().strftime("%Y-%m-%d")
+                update_kis_etf_us_config({"last_auto_traded_us_date": us_today_hold}, user_id=uid)
             return {
                 "success": True,
                 "skipped": True,
